@@ -6,7 +6,7 @@
 //! runtime default.
 //!
 //! Two providers are supported:
-//!   * **Sourcify** — no API key. Verified sources are served with their file content
+//!   * **Sourcify V2** — no API key. Verified sources are served with their file content
 //!     inline, so multi-file projects come back complete.
 //!   * **Etherscan-family V2 API** — one multichain endpoint keyed by `chainid`. The
 //!     key is read from `ETHERSCAN_API_KEY` (never hardcoded, never logged).
@@ -411,12 +411,14 @@ impl SourceFetcher {
         })
     }
 
-    /// Fetch from Sourcify's server API, which returns file content inline.
+    /// Fetch from Sourcify's V2 lookup API, which returns file content inline.
     fn fetch_sourcify(&self, chain: Chain, address: &str) -> Result<Vec<SourceFile>, OnchainError> {
-        // `/files/any/...` returns both full and partial matches with content.
-        // Reference layout: https://repo.sourcify.dev/contracts/{full_match,partial_match}/{chainId}/{address}/sources/...
+        // V1 `/files/any/...` was shut down on 2026-07-07. Request only sources,
+        // avoiding large bytecode/ABI fields; verification status is always included.
+        // API: https://docs.sourcify.dev/docs/api/
+        // Schema: https://sourcify.dev/server/api-docs/swagger.json
         let url = format!(
-            "https://sourcify.dev/server/files/any/{}/{}",
+            "https://sourcify.dev/server/v2/contract/{}/{}?fields=sources",
             chain.chain_id(),
             address
         );
@@ -448,7 +450,7 @@ impl SourceFetcher {
         self.parse_sourcify_body(&body, address)
     }
 
-    /// Parse Sourcify's `{"status":..,"files":[{"name","path","content"}]}` body.
+    /// Parse V2's verification status and project-relative `sources` map.
     fn parse_sourcify_body(
         &self,
         body: &str,
@@ -457,40 +459,52 @@ impl SourceFetcher {
         let value: serde_json::Value = serde_json::from_str(body)
             .map_err(|e| OnchainError::MalformedResponse(e.to_string()))?;
 
-        let arr = value
-            .get("files")
-            .and_then(|f| f.as_array())
-            // Some deployments return a bare array.
-            .or_else(|| value.as_array())
-            .ok_or_else(|| OnchainError::Unverified {
-                address: address.to_string(),
-                provider: "sourcify",
+        match value.get("match") {
+            Some(serde_json::Value::String(status))
+                if status == "exact_match" || status == "match" => {}
+            Some(serde_json::Value::Null) => {
+                return Err(OnchainError::Unverified {
+                    address: address.to_string(),
+                    provider: "sourcify",
+                });
+            }
+            _ => {
+                return Err(OnchainError::MalformedResponse(
+                    "sourcify V2 response has no valid verification status".to_string(),
+                ));
+            }
+        }
+
+        let sources = value
+            .get("sources")
+            .and_then(|s| s.as_object())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                OnchainError::MalformedResponse(
+                    "sourcify V2 response has no inline sources map".to_string(),
+                )
             })?;
 
         let mut files = Vec::new();
-        for entry in arr {
-            let content = match entry.get("content").and_then(|c| c.as_str()) {
-                Some(c) => c.to_string(),
-                None => continue,
-            };
-            // Prefer the repo-relative `path`; fall back to `name`.
-            let raw_path = entry
-                .get("path")
-                .and_then(|p| p.as_str())
-                .or_else(|| entry.get("name").and_then(|n| n.as_str()))
-                .unwrap_or("contract.sol");
+        for (path, entry) in sources {
+            // A missing file must fail the fetch, rather than silently yielding an
+            // incomplete project. Remote URLs are never followed or executed.
+            let content = entry
+                .get("content")
+                .and_then(|c| c.as_str())
+                .ok_or_else(|| {
+                    OnchainError::MalformedResponse(
+                        "sourcify V2 source entry has no inline content".to_string(),
+                    )
+                })?;
             files.push(SourceFile {
-                path: strip_sourcify_prefix(raw_path, address),
-                content,
+                // V2 paths already use the project's original import layout.
+                // write_sources validates every path before writing any files.
+                path: path.clone(),
+                content: content.to_string(),
             });
         }
 
-        if files.is_empty() {
-            return Err(OnchainError::Unverified {
-                address: address.to_string(),
-                provider: "sourcify",
-            });
-        }
         Ok(files)
     }
 
@@ -576,23 +590,6 @@ impl SourceFetcher {
 
         parse_verified_sources(source_code, &default_name)
     }
-}
-
-/// Strip Sourcify's `contracts/full_match/<chain>/<address>/sources/` prefix so files
-/// land at their natural project-relative locations.
-fn strip_sourcify_prefix(path: &str, address: &str) -> String {
-    let needle_full = format!("/{address}/sources/");
-    let needle_lower = format!("/{}/sources/", address.to_lowercase());
-    for needle in [needle_full.as_str(), needle_lower.as_str()] {
-        if let Some(pos) = path.find(needle) {
-            return path[pos + needle.len()..].to_string();
-        }
-    }
-    // Also handle a leading "sources/" without the address prefix.
-    if let Some(rest) = path.strip_prefix("sources/") {
-        return rest.to_string();
-    }
-    path.to_string()
 }
 
 #[cfg(test)]
@@ -802,15 +799,6 @@ mod tests {
     }
 
     #[test]
-    fn sourcify_prefix_stripping() {
-        let addr = "0xabc0000000000000000000000000000000000001";
-        let full = format!("contracts/full_match/1/{addr}/sources/contracts/Token.sol");
-        assert_eq!(strip_sourcify_prefix(&full, addr), "contracts/Token.sol");
-        assert_eq!(strip_sourcify_prefix("sources/A.sol", addr), "A.sol");
-        assert_eq!(strip_sourcify_prefix("A.sol", addr), "A.sol");
-    }
-
-    #[test]
     fn etherscan_body_parsing_flat_and_unverified() {
         let fetcher = SourceFetcher::new();
         let flat = r#"{"status":"1","message":"OK","result":[{"SourceCode":"contract A {}","ContractName":"A"}]}"#;
@@ -833,15 +821,61 @@ mod tests {
     }
 
     #[test]
-    fn sourcify_body_parsing() {
+    fn sourcify_v2_preserves_project_paths_and_accepts_both_match_types() {
         let fetcher = SourceFetcher::new();
         let addr = "0xabc0000000000000000000000000000000000001";
-        let body = format!(
-            r#"{{"status":"full","files":[{{"name":"Token.sol","path":"contracts/full_match/1/{addr}/sources/contracts/Token.sol","content":"contract Token {{}}"}}]}}"#
-        );
-        let files = fetcher.parse_sourcify_body(&body, addr).unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].path, "contracts/Token.sol");
-        assert!(files[0].content.contains("contract Token"));
+        for status in ["exact_match", "match"] {
+            let body = serde_json::json!({
+                "match": status,
+                "address": addr,
+                "chainId": "1",
+                "sources": {
+                    "sources/Token.sol": {"content": "import {Base} from './Base.sol'; contract Token is Base {}"},
+                    "sources/Base.sol": {"content": "contract Base {}"}
+                }
+            });
+            let mut files = fetcher
+                .parse_sourcify_body(&body.to_string(), addr)
+                .unwrap();
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            assert_eq!(files.len(), 2);
+            assert_eq!(files[0].path, "sources/Base.sol");
+            assert_eq!(files[1].path, "sources/Token.sol");
+            assert!(files[1].content.contains("contract Token"));
+        }
+    }
+
+    #[test]
+    fn sourcify_v2_rejects_unverified_and_incomplete_responses() {
+        let fetcher = SourceFetcher::new();
+        assert!(matches!(
+            fetcher.parse_sourcify_body(r#"{"match":null}"#, "0xabc"),
+            Err(OnchainError::Unverified { .. })
+        ));
+
+        for body in [
+            r#"{}"#,
+            r#"{"match":"unexpected","sources":{"A.sol":{"content":"contract A {}"}}}"#,
+            r#"{"match":"exact_match"}"#,
+            r#"{"match":"match","sources":{}}"#,
+            r#"{"match":"match","sources":[]}"#,
+            r#"{"match":"match","sources":{"A.sol":{"content":"contract A {}"},"B.sol":{"urls":["https://example.com/B.sol"]}}}"#,
+        ] {
+            assert!(matches!(
+                fetcher.parse_sourcify_body(body, "0xabc"),
+                Err(OnchainError::MalformedResponse(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn sourcify_v2_unsafe_source_path_is_rejected_before_writing() {
+        let fetcher = SourceFetcher::new();
+        let body = r#"{"match":"exact_match","sources":{"../../escape.sol":{"content":"contract Evil {}"}}}"#;
+        let files = fetcher.parse_sourcify_body(body, "0xabc").unwrap();
+        assert!(matches!(
+            fetcher.write_sources(Path::new("/tmp/sourcify_v2_path_test"), &files),
+            Err(OnchainError::UnsafePath(_))
+        ));
     }
 }
