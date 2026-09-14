@@ -2307,19 +2307,9 @@ pub fn create_vulnerability_rules() -> Vec<VulnerabilityRule> {
         // 2025 SECURITY PATTERNS - Additional critical vulnerabilities
         // ============================================================================
 
-        // EIP-4337 Account Abstraction - validateUserOp without proper validation
-        VulnerabilityRule::new(
-            VulnerabilityCategory::AccessControl,
-            VulnerabilitySeverity::Critical,
-            r"function\s+validateUserOp\s*\([^)]*\)\s+(external|public)",
-            "EIP-4337 validateUserOp Exposure".to_string(),
-            "Account abstraction entry point must validate signatures and prevent replay"
-                .to_string(),
-            "Verify signature, check nonce, validate gas limits, and ensure proper return value"
-                .to_string(),
-            false,
-        )
-        .unwrap(),
+        // validateUserOp is required to be externally callable by ERC-4337.
+        // EIPAnalyzer checks explicit success-only validation stubs instead of
+        // treating the standard interface itself as an access-control flaw.
 
         // CREATE2 with attacker-controlled salt
         VulnerabilityRule::new(

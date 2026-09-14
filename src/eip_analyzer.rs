@@ -12,7 +12,110 @@
 //! - And many more...
 
 use crate::vulnerabilities::{SwcId, Vulnerability, VulnerabilityCategory, VulnerabilitySeverity};
+use once_cell::sync::Lazy;
 use regex::Regex;
+
+static CONTRACT_BODY: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\b(?:contract|library)\s+[A-Za-z_$][\w$]*[^;{}]*\{").unwrap());
+static PLACEHOLDER: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b_\s*;").unwrap());
+static TRANSIENT_BOOL: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\bbool\s+(?:(?:public|private|internal)\s+)?transient\s+(?:(?:public|private|internal)\s+)?([A-Za-z_$][\w$]*)\s*;").unwrap()
+});
+static TRANSIENT_SET: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\btstore\s*\(\s*([A-Za-z_$][\w$]*|0x[0-9a-fA-F]+|[0-9]+)\s*,\s*(?:1|true)\s*\)")
+        .unwrap()
+});
+
+/// Mask comments and literals while preserving byte offsets and line numbers.
+/// The legacy line-prefix checks missed inline comments and strings containing code.
+fn mask_non_code(content: &str) -> String {
+    let mut bytes = content.as_bytes().to_vec();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        let (end, masked) = match bytes[cursor] {
+            b'/' if bytes.get(cursor + 1) == Some(&b'/') => {
+                let end = bytes[cursor..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(bytes.len(), |end| cursor + end);
+                (end, true)
+            }
+            b'/' if bytes.get(cursor + 1) == Some(&b'*') => {
+                let end = bytes[cursor + 2..]
+                    .windows(2)
+                    .position(|pair| pair == b"*/")
+                    .map_or(bytes.len(), |end| cursor + end + 4);
+                (end, true)
+            }
+            quote @ (b'\'' | b'"') => {
+                let mut end = cursor + 1;
+                while end < bytes.len() {
+                    if bytes[end] == b'\\' {
+                        end = (end + 2).min(bytes.len());
+                    } else if bytes[end] == quote {
+                        end += 1;
+                        break;
+                    } else {
+                        end += 1;
+                    }
+                }
+                (end, true)
+            }
+            _ => (cursor + 1, false),
+        };
+        if masked {
+            for byte in &mut bytes[cursor..end] {
+                if *byte != b'\n' && *byte != b'\r' {
+                    *byte = b' ';
+                }
+            }
+        }
+        cursor = end;
+    }
+    // Complete literals/comments are replaced, so surviving UTF-8 is unchanged.
+    String::from_utf8(bytes).expect("masking preserves UTF-8")
+}
+
+fn closing_delimiter(code: &str, open: usize, left: u8, right: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    for (offset, &byte) in code.as_bytes().get(open..)?.iter().enumerate() {
+        if byte == left {
+            depth += 1;
+        } else if byte == right {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(open + offset);
+            }
+        }
+    }
+    None
+}
+
+fn enclosing_contract(code: &str, offset: usize) -> Option<&str> {
+    CONTRACT_BODY.find_iter(code).find_map(|declaration| {
+        let close = closing_delimiter(code, declaration.end() - 1, b'{', b'}')?;
+        (declaration.start() <= offset && offset < close)
+            .then(|| &code[declaration.start()..=close])
+    })
+}
+
+/// Unknown modifiers can validate signatures or callers. These narrow rules only
+/// diagnose bodies whose authorization behavior can be established locally.
+fn has_unknown_modifiers(header: &str, allow_entry_point: bool) -> bool {
+    static NON_MODIFIERS: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"\b(?:returns|override)\s*\([^)]*\)|\b(?:external|public|internal|private|view|pure|payable|virtual|override)\b").unwrap()
+    });
+    let Some(open) = header.find('(') else {
+        return true;
+    };
+    let Some(close) = closing_delimiter(header, open, b'(', b')') else {
+        return true;
+    };
+    let qualifiers = NON_MODIFIERS.replace_all(&header[close + 1..], " ");
+    qualifiers
+        .split_whitespace()
+        .any(|word| !(word == "nonReentrant" || allow_entry_point && word == "onlyEntryPoint"))
+}
 
 /// An EIP/ERC standard detected in the contract under analysis.
 #[derive(Debug, Clone)]
@@ -63,8 +166,8 @@ impl EIPAnalyzer {
                 eip_number: 20,
                 detection_patterns: vec![
                     Regex::new(r"(?i)(IERC20|ERC20|is\s+ERC20)").unwrap(),
-                    Regex::new(r"function\s+transfer\s*\(\s*address[^,]*,\s*uint").unwrap(),
-                    Regex::new(r"function\s+approve\s*\(\s*address[^,]*,\s*uint").unwrap(),
+                    Regex::new(r"function\s+transfer\s*\(\s*address[^,)]*,\s*uint").unwrap(),
+                    Regex::new(r"function\s+approve\s*\(\s*address[^,)]*,\s*uint").unwrap(),
                     Regex::new(r"function\s+transferFrom\s*\(").unwrap(),
                 ],
             },
@@ -85,7 +188,7 @@ impl EIPAnalyzer {
                     Regex::new(r"(?i)(IERC777|ERC777|is\s+ERC777)").unwrap(),
                     Regex::new(r"tokensReceived").unwrap(),
                     Regex::new(r"tokensToSend").unwrap(),
-                    Regex::new(r"function\s+send\s*\(\s*address[^,]*,\s*uint").unwrap(),
+                    Regex::new(r"function\s+send\s*\(\s*address[^,)]*,\s*uint").unwrap(),
                 ],
             },
             // ERC-1155: Multi Token Standard
@@ -122,9 +225,9 @@ impl EIPAnalyzer {
                 eip_number: 4626,
                 detection_patterns: vec![
                     Regex::new(r"(?i)(IERC4626|ERC4626|is\s+ERC4626)").unwrap(),
-                    Regex::new(r"function\s+deposit\s*\(\s*uint256[^,]*,\s*address").unwrap(),
+                    Regex::new(r"function\s+deposit\s*\(\s*uint256[^,)]*,\s*address").unwrap(),
                     Regex::new(
-                        r"function\s+withdraw\s*\(\s*uint256[^,]*,\s*address[^,]*,\s*address",
+                        r"function\s+withdraw\s*\(\s*uint256[^,)]*,\s*address[^,)]*,\s*address",
                     )
                     .unwrap(),
                     Regex::new(r"function\s+convertToShares").unwrap(),
@@ -135,11 +238,8 @@ impl EIPAnalyzer {
             EIPPattern {
                 eip_number: 4337,
                 detection_patterns: vec![
-                    Regex::new(r"(?i)(IAccount|UserOperation|EntryPoint|is\s+BaseAccount)")
-                        .unwrap(),
-                    Regex::new(r"validateUserOp").unwrap(),
-                    Regex::new(r"function\s+execute\s*\(\s*address[^,]*,\s*uint256[^,]*,\s*bytes")
-                        .unwrap(),
+                    Regex::new(r"\b(?:IAccount|UserOperation|PackedUserOperation|IEntryPoint|EntryPoint|BaseAccount)\b").unwrap(),
+                    Regex::new(r"\bfunction\s+validateUserOp\s*\(").unwrap(),
                 ],
             },
             // ERC-1967: Proxy Storage Slots
@@ -175,17 +275,14 @@ impl EIPAnalyzer {
             EIPPattern {
                 eip_number: 1153,
                 detection_patterns: vec![
-                    Regex::new(r"(?i)(tstore|tload|transient)").unwrap(),
-                    Regex::new(r"assembly\s*\{[^}]*tstore").unwrap(),
-                    Regex::new(r"assembly\s*\{[^}]*tload").unwrap(),
+                    Regex::new(r"\b(?:tstore|tload)\s*\(|\btransient\b").unwrap(),
                 ],
             },
             // EIP-4844: Blob Transactions
             EIPPattern {
                 eip_number: 4844,
                 detection_patterns: vec![
-                    Regex::new(r"(?i)(blobhash|BLOBBASEFEE|blob)").unwrap(),
-                    Regex::new(r"blobhash\s*\(").unwrap(),
+                    Regex::new(r"\bblobhash\s*\(|\bblock\s*\.\s*blobbasefee\b|\bblobbasefee\s*\(").unwrap(),
                 ],
             },
             // EIP-712: Typed Structured Data Hashing
@@ -334,7 +431,7 @@ impl EIPAnalyzer {
                 title: "ERC-4626 First Depositor Inflation Attack".to_string(),
                 description: "The first depositor can inflate the share price by depositing 1 wei, then directly transferring a large amount to the vault. Subsequent depositors receive 0 shares due to rounding.".to_string(),
                 severity: VulnerabilitySeverity::Critical,
-                pattern: Regex::new(r"function\s+(deposit\s*\(\s*uint256[^,]*,\s*address|convertToShares\s*\()").unwrap(),
+                pattern: Regex::new(r"function\s+(deposit\s*\(\s*uint256[^,)]*,\s*address|convertToShares\s*\()").unwrap(),
                 recommendation: "Implement virtual offset/dead shares: In constructor, mint a small amount of shares to address(0) or use virtual assets/shares. See OpenZeppelin ERC4626 for reference implementation.".to_string(),
                 cwe_id: Some("CWE-682".to_string()),
                 real_world_exploit: Some("Multiple vault protocols in 2023-2024".to_string()),
@@ -409,23 +506,23 @@ impl EIPAnalyzer {
             EIPVulnerability {
                 eip_number: 4337,
                 vulnerability_id: "EIP4337-001".to_string(),
-                title: "Insufficient UserOp Validation".to_string(),
-                description: "validateUserOp must properly verify the signature and nonce. Weak validation allows attackers to execute unauthorized operations.".to_string(),
+                title: "UserOp Validation Unconditionally Returns Success".to_string(),
+                description: "This validateUserOp implementation returns successful validation without checking the operation signature. Restricting the caller to EntryPoint does not authenticate the operation's signer. ERC-4337 requires signature validation; EntryPoint manages nonce sequence uniqueness.".to_string(),
                 severity: VulnerabilitySeverity::Critical,
-                pattern: Regex::new(r"function\s+validateUserOp[^{]+\{[^}]*return\s+0").unwrap(),
-                recommendation: "Implement proper signature verification. Return SIG_VALIDATION_FAILED for invalid signatures. Use proper nonce management.".to_string(),
+                pattern: Regex::new(r"\bfunction\s+validateUserOp\s*\([^;{}]*\)\s*[^;{}]*\{").unwrap(),
+                recommendation: "Validate the signature over the EntryPoint-provided userOpHash and return SIG_VALIDATION_FAILED (1) on mismatch. Validate the trusted EntryPoint caller. See https://eips.ethereum.org/EIPS/eip-4337#smart-contract-account-interface.".to_string(),
                 cwe_id: Some("CWE-287".to_string()),
                 real_world_exploit: None,
             },
             EIPVulnerability {
                 eip_number: 4337,
-                vulnerability_id: "EIP4337-002".to_string(),
-                title: "Account Abstraction Execution Reentrancy".to_string(),
-                description: "The execute() function can be re-entered if it makes external calls without proper guards.".to_string(),
-                severity: VulnerabilitySeverity::High,
-                pattern: Regex::new(r"function\s+execute\s*\([^)]*address[^)]*\).*\.call").unwrap(),
-                recommendation: "Use ReentrancyGuard on execute(). Validate caller is EntryPoint.".to_string(),
-                cwe_id: Some("CWE-841".to_string()),
+                vulnerability_id: "EIP4337-003".to_string(),
+                title: "Account Execution Without Caller Authorization".to_string(),
+                description: "An externally callable account execute function forwards arbitrary calls without a caller check or a visible authorization helper. A reentrancy guard alone does not authorize execution.".to_string(),
+                severity: VulnerabilitySeverity::Critical,
+                pattern: Regex::new(r"\bfunction\s+execute\s*\([^;{}]*\)\s*[^;{}]*\{").unwrap(),
+                recommendation: "Authorize account execution through a trusted EntryPoint, account self-call, owner, or validated executor policy before forwarding calls. See https://github.com/eth-infinitism/account-abstraction/blob/develop/contracts/core/BaseAccount.sol.".to_string(),
+                cwe_id: Some("CWE-284".to_string()),
                 real_world_exploit: None,
             },
 
@@ -460,13 +557,13 @@ impl EIPAnalyzer {
             // ============================================
             EIPVulnerability {
                 eip_number: 1153,
-                vulnerability_id: "EIP1153-001".to_string(),
-                title: "Transient Storage Reentrancy".to_string(),
-                description: "Transient storage (tstore/tload) resets at end of transaction but persists across calls within the same tx, creating new reentrancy vectors.".to_string(),
-                severity: VulnerabilitySeverity::High,
-                pattern: Regex::new(r"assembly\s*\{[^}]*(tstore|tload)[^}]*\}").unwrap(),
-                recommendation: "Be aware that transient storage is not a reentrancy guard replacement. Implement proper checks-effects-interactions pattern.".to_string(),
-                cwe_id: Some("CWE-841".to_string()),
+                vulnerability_id: "EIP1153-002".to_string(),
+                title: "Transient Reentrancy Lock Not Cleared After Call".to_string(),
+                description: "This modifier checks and sets a transient lock but has no visible reset after the protected call. Transient state survives successful calls until the transaction ends, so a later guarded call in the same transaction may revert. Review whether this transaction-wide restriction is intentional.".to_string(),
+                severity: VulnerabilitySeverity::Medium,
+                pattern: Regex::new(r"\bmodifier\s+[A-Za-z_$][\w$]*[^;{}]*\{").unwrap(),
+                recommendation: "Transient storage is suitable for reentrancy guards on EIP-1153-compatible chains. Reset the same lock after the modifier placeholder to support repeated calls in one transaction. See https://eips.ethereum.org/EIPS/eip-1153#security-considerations.".to_string(),
+                cwe_id: Some("CWE-664".to_string()),
                 real_world_exploit: None,
             },
 
@@ -524,27 +621,19 @@ impl EIPAnalyzer {
         ]
     }
 
-    /// Detect which EIPs are used in the contract
-    pub fn detect_eips(&self, content: &str) -> Vec<DetectedEIP> {
+    /// Detect EIPs in code whose comments and literals have already been masked.
+    fn detect_eips(&self, content: &str) -> Vec<DetectedEIP> {
         let mut detected = Vec::new();
-        let lines: Vec<&str> = content.lines().collect();
 
         for eip_pattern in &self.eip_patterns {
-            for line in &lines {
-                for pattern in &eip_pattern.detection_patterns {
-                    if pattern.is_match(line) {
-                        // Check for duplicates
-                        if !detected
-                            .iter()
-                            .any(|d: &DetectedEIP| d.eip_number == eip_pattern.eip_number)
-                        {
-                            detected.push(DetectedEIP {
-                                eip_number: eip_pattern.eip_number,
-                            });
-                            break;
-                        }
-                    }
-                }
+            if eip_pattern
+                .detection_patterns
+                .iter()
+                .any(|pattern| pattern.is_match(content))
+            {
+                detected.push(DetectedEIP {
+                    eip_number: eip_pattern.eip_number,
+                });
             }
         }
 
@@ -565,7 +654,8 @@ impl EIPAnalyzer {
     /// Analyze contract for EIP-specific vulnerabilities
     pub fn analyze(&self, content: &str) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
-        let detected_eips = self.detect_eips(content);
+        let code = mask_non_code(content);
+        let detected_eips = self.detect_eips(&code);
         let lines: Vec<&str> = content.lines().collect();
 
         if detected_eips.is_empty() {
@@ -581,8 +671,11 @@ impl EIPAnalyzer {
             for vuln in &self.eip_vulnerabilities {
                 if vuln.eip_number == detected_eip.eip_number {
                     // Search for the vulnerability pattern in the content
-                    for mat in vuln.pattern.find_iter(content) {
+                    for mat in vuln.pattern.find_iter(&code) {
                         let match_start = mat.start();
+                        if !self.has_actionable_evidence(&code, &vuln.vulnerability_id, &mat) {
+                            continue;
+                        }
                         let line_number = content[..match_start].matches('\n').count() + 1;
 
                         // Skip matches on import statements or comment lines
@@ -656,6 +749,9 @@ impl EIPAnalyzer {
                             code_snippet,
                             vuln.recommendation.clone(),
                         );
+                        if vuln.vulnerability_id == "EIP1153-002" {
+                            vulnerability = vulnerability.with_confidence_percent(75);
+                        }
 
                         // Add SWC/CWE mapping
                         if let Some(ref cwe) = vuln.cwe_id {
@@ -688,6 +784,133 @@ impl EIPAnalyzer {
         vulnerabilities
     }
 
+    /// Modern EVM rules require evidence in the matched function/modifier. Names,
+    /// feature usage and a successful return after signature verification are not
+    /// evidence of a vulnerability.
+    fn has_actionable_evidence(&self, code: &str, rule: &str, mat: &regex::Match<'_>) -> bool {
+        if !matches!(rule, "EIP4337-001" | "EIP4337-003" | "EIP1153-002") {
+            return true;
+        }
+        let open = mat.end() - 1;
+        let Some(close) = closing_delimiter(code, open, b'{', b'}') else {
+            return false;
+        };
+        let body = &code[open + 1..close];
+        let header = &code[mat.start()..open];
+        match rule {
+            "EIP4337-001" => {
+                // Zero is the correct success result. Only diagnose an explicit
+                // stub (possibly restricted to EntryPoint) with no verification.
+                static SUCCESS_STUB: Lazy<Regex> = Lazy::new(|| {
+                    Regex::new(r"(?s)^\s*(?:_requireFromEntryPoint\s*\(\s*\)\s*;\s*)?return\s+(?:0|SIG_VALIDATION_SUCCESS)\s*;\s*$").unwrap()
+                });
+                static OPERATION: Lazy<Regex> =
+                    Lazy::new(|| Regex::new(r"\b(?:PackedUserOperation|UserOperation)\b").unwrap());
+                static EXTERNAL: Lazy<Regex> =
+                    Lazy::new(|| Regex::new(r"\b(?:external|public)\b").unwrap());
+                OPERATION.is_match(header)
+                    && EXTERNAL.is_match(header)
+                    && !has_unknown_modifiers(header, true)
+                    && SUCCESS_STUB.is_match(body)
+            }
+            "EIP4337-003" => {
+                static ACCOUNT: Lazy<Regex> = Lazy::new(|| {
+                    Regex::new(r"\b(?:IAccount|BaseAccount|PackedUserOperation|UserOperation|validateUserOp)\b").unwrap()
+                });
+                static EXTERNAL: Lazy<Regex> =
+                    Lazy::new(|| Regex::new(r"\b(?:external|public)\b").unwrap());
+                static ADDRESS_PARAM: Lazy<Regex> = Lazy::new(|| {
+                    Regex::new(r"\baddress\s+(?:payable\s+)?([A-Za-z_$][\w$]*)").unwrap()
+                });
+                static CALLS: Lazy<Regex> =
+                    Lazy::new(|| Regex::new(r"\b([A-Za-z_$][\w$]*)\s*\(").unwrap());
+                let Some(contract) = enclosing_contract(code, mat.start()) else {
+                    return false;
+                };
+                if !ACCOUNT.is_match(contract)
+                    || !EXTERNAL.is_match(header)
+                    || has_unknown_modifiers(header, false)
+                    || body.contains("msg.sender")
+                    // Unknown helpers may authorize the operation. Leave these
+                    // to interprocedural analysis instead of claiming a bypass.
+                    || CALLS.captures_iter(body).any(|capture| {
+                        !matches!(&capture[1], "call" | "require" | "assert" | "if" | "revert" | "address" | "payable")
+                    })
+                {
+                    return false;
+                }
+                ADDRESS_PARAM.captures_iter(header).any(|parameter| {
+                    Regex::new(&format!(
+                        r"\b{}\s*\.\s*call\s*(?:\{{[^}}]*\}}\s*)?\(",
+                        regex::escape(&parameter[1])
+                    ))
+                    .unwrap()
+                    .is_match(body)
+                })
+            }
+            "EIP1153-002" => Self::has_uncleared_transient_lock(code, mat.start(), body),
+            _ => true,
+        }
+    }
+
+    fn has_uncleared_transient_lock(code: &str, offset: usize, body: &str) -> bool {
+        let Some(placeholder) = PLACEHOLDER.find(body) else {
+            return false;
+        };
+        let before = &body[..placeholder.start()];
+        let after = &body[placeholder.end()..];
+        // A postlude helper may clear the lock; don't infer that it is missing.
+        static CALLS: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b([A-Za-z_$][\w$]*)\s*\(").unwrap());
+        if CALLS.captures_iter(after).any(|capture| {
+            !matches!(
+                &capture[1],
+                "assembly" | "tstore" | "if" | "iszero" | "tload"
+            )
+        }) {
+            return false;
+        }
+        // Yul locks: require a guard read and a set of the same slot, then check
+        // the reset of that slot, not unrelated transient writes in the file.
+        for set in TRANSIENT_SET.captures_iter(before) {
+            let slot = regex::escape(&set[1]);
+            let guard = Regex::new(&format!(
+                r"\bif\s*tload\s*\(\s*{slot}\s*\)\s*\{{\s*revert\s*\("
+            ))
+            .unwrap();
+            let reset = Regex::new(&format!(
+                r"\btstore\s*\(\s*{slot}\s*,\s*(?:0|false|0x0+)\s*\)"
+            ))
+            .unwrap();
+            if guard.is_match(&before[..set.get(0).unwrap().start()]) && !reset.is_match(after) {
+                return true;
+            }
+        }
+        // Solidity >=0.8.28 high-level transient bool syntax, scoped to this
+        // contract. A transient variable used as ordinary transaction state is
+        // intentionally not reported.
+        let Some(contract) = enclosing_contract(code, offset) else {
+            return false;
+        };
+        for variable in TRANSIENT_BOOL.captures_iter(contract) {
+            let name = regex::escape(&variable[1]);
+            let guard = Regex::new(&format!(
+                r"\b(?:require\s*\(\s*!\s*{name}\s*[,)]|if\s*\(\s*{name}\s*\)\s*\{{?\s*revert\b)"
+            ))
+            .unwrap();
+            let set = Regex::new(&format!(r"\b{name}\s*=\s*true\s*;")).unwrap();
+            let reset = Regex::new(&format!(
+                r"\b(?:{name}\s*=\s*false\s*;|delete\s+{name}\s*;)"
+            ))
+            .unwrap();
+            if let Some(set) = set.find(before) {
+                if guard.is_match(&before[..set.start()]) && !reset.is_match(after) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Map EIP vulnerability to appropriate category
     fn map_eip_to_category(&self, eip_number: u32, vuln_id: &str) -> VulnerabilityCategory {
         match eip_number {
@@ -702,12 +925,335 @@ impl EIPAnalyzer {
             4626 => VulnerabilityCategory::ERC4626Inflation,
             2612 => VulnerabilityCategory::Permit2SignatureReuse,
             2771 => VulnerabilityCategory::TrustedForwarderBypass,
-            4337 => VulnerabilityCategory::AccessControl,
+            4337 if vuln_id == "EIP4337-001" => VulnerabilityCategory::SignatureVerificationBypass,
+            4337 => VulnerabilityCategory::ArbitraryExternalCall,
             1967 | 1822 => VulnerabilityCategory::UnprotectedProxyUpgrade,
-            1153 => VulnerabilityCategory::TransientStorageReentrancy,
+            // An uncleared lock is a composition/liveness issue, not evidence of
+            // exploitable reentrancy (and must not be suppressed by a guard).
+            1153 => VulnerabilityCategory::LogicError,
             3156 => VulnerabilityCategory::FlashLoanAttack,
             712 => VulnerabilityCategory::SignatureVulnerabilities,
             _ => VulnerabilityCategory::LogicError,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_scanner_keeps_proven_account_failures_with_unrelated_guards() {
+        let source = r#"
+            pragma solidity 0.8.28;
+            import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+            contract Wallet is IAccount {
+                address public entryPoint;
+                bool transient locked;
+                modifier onlyEntryPoint() {
+                    require(msg.sender == entryPoint);
+                    _;
+                }
+                modifier nonReentrant() {
+                    require(!locked);
+                    locked = true;
+                    _;
+                }
+                function validateUserOp(PackedUserOperation calldata, bytes32, uint256)
+                    external onlyEntryPoint returns (uint256) {
+                    return 0;
+                }
+                function execute(address target, uint256 value, bytes calldata data)
+                    external nonReentrant {
+                    (bool success,) = target.call{value: value}(data);
+                    require(success);
+                }
+            }
+        "#;
+        let result = crate::scanner::ContractScanner::new(false).scan_content(source);
+        for rule in ["EIP4337-001", "EIP4337-003", "EIP1153-002"] {
+            assert!(
+                result
+                    .vulnerabilities
+                    .iter()
+                    .any(|finding| finding.swc_id.as_ref().is_some_and(|id| id.id == rule)),
+                "normal scanner dropped {rule}: {:?}",
+                result
+                    .vulnerabilities
+                    .iter()
+                    .map(|finding| (&finding.title, &finding.swc_id))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn normal_scanner_does_not_flag_the_erc4337_interface_or_reset_transient_guard() {
+        let source = r#"
+            pragma solidity 0.8.28;
+            contract Wallet is IAccount {
+                address public entryPoint;
+                bool transient locked;
+                modifier onlyEntryPoint() {
+                    require(msg.sender == entryPoint);
+                    _;
+                }
+                modifier nonReentrant() {
+                    require(!locked);
+                    locked = true;
+                    _;
+                    locked = false;
+                }
+                function validateUserOp(PackedUserOperation calldata op, bytes32 hash, uint256)
+                    external onlyEntryPoint returns (uint256) {
+                    require(_validateSignature(op, hash));
+                    return 0;
+                }
+                function execute(address target, uint256 value, bytes calldata data)
+                    external onlyEntryPoint nonReentrant {
+                    (bool success,) = target.call{value: value}(data);
+                    require(success);
+                }
+            }
+        "#;
+        let result = crate::scanner::ContractScanner::new(false).scan_content(source);
+        assert!(!result.vulnerabilities.iter().any(|finding| {
+            finding.title == "EIP-4337 validateUserOp Exposure"
+                || finding.swc_id.as_ref().is_some_and(|id| {
+                    matches!(
+                        id.id.as_str(),
+                        "EIP4337-001" | "EIP4337-003" | "EIP1153-002"
+                    )
+                })
+        }));
+    }
+
+    fn findings_for(source: &str, rule: &str) -> Vec<Vulnerability> {
+        EIPAnalyzer::new(false)
+            .analyze(source)
+            .into_iter()
+            .filter(|finding| finding.swc_id.as_ref().is_some_and(|id| id.id == rule))
+            .collect()
+    }
+
+    #[test]
+    fn erc4337_success_stub_is_not_hidden_by_a_valid_neighbor() {
+        let source = r#"
+            contract Wallet is IAccount {
+                function validateUserOp(PackedUserOperation calldata userOp, bytes32 userOpHash, uint256)
+                    external onlyEntryPoint returns (uint256) {
+                    require(_validateSignature(userOp, userOpHash));
+                    return 0;
+                }
+            }
+            contract UnauthenticatedWallet is IAccount {
+                function validateUserOp(PackedUserOperation calldata, bytes32, uint256)
+                    external onlyEntryPoint returns (uint256) {
+                    return 0;
+                }
+            }
+        "#;
+        let findings = findings_for(source, "EIP4337-001");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].line_number, 10);
+        assert_eq!(findings[0].severity, VulnerabilitySeverity::Critical);
+    }
+
+    #[test]
+    fn erc4337_reference_validation_and_authorized_execution_are_quiet() {
+        // The reference BaseAccount delegates validation and uses EntryPoint nonce
+        // management. Neither return 0 after validation nor an external call is
+        // sufficient evidence of a vulnerability.
+        let source = r#"
+            abstract contract Wallet is BaseAccount {
+                function validateUserOp(PackedUserOperation calldata userOp, bytes32 hash, uint256 funds)
+                    external returns (uint256 validationData) {
+                    _requireFromEntryPoint();
+                    validationData = _validateSignature(userOp, hash);
+                    _validateNonce(userOp.nonce);
+                    _payPrefund(funds);
+                }
+                function execute(address target, uint256 value, bytes calldata data) external {
+                    _requireForExecute();
+                    (bool success,) = target.call{value: value}(data);
+                    require(success);
+                }
+            }
+        "#;
+        assert!(findings_for(source, "EIP4337-001").is_empty());
+        assert!(findings_for(source, "EIP4337-003").is_empty());
+    }
+
+    #[test]
+    fn erc4337_only_entrypoint_does_not_replace_signature_validation() {
+        let source = r#"
+            contract Wallet is IAccount {
+                function validateUserOp(PackedUserOperation calldata, bytes32, uint256)
+                    external returns (uint256) {
+                    _requireFromEntryPoint();
+                    return 0;
+                }
+            }
+        "#;
+        assert_eq!(findings_for(source, "EIP4337-001").len(), 1);
+    }
+
+    #[test]
+    fn erc4337_custom_signature_modifier_is_not_assumed_unsafe() {
+        let source = r#"
+            contract Wallet is IAccount {
+                function validateUserOp(PackedUserOperation calldata op, bytes32 hash, uint256)
+                    external validateSignature(op, hash) returns (uint256) {
+                    return 0;
+                }
+            }
+        "#;
+        assert!(findings_for(source, "EIP4337-001").is_empty());
+    }
+
+    #[test]
+    fn erc4337_unguarded_execution_is_scoped_to_the_account() {
+        let source = r#"
+            contract Forwarder {
+                function execute(address target, uint256 value, bytes calldata data) external {
+                    (bool success,) = target.call{value: value}(data);
+                    require(success);
+                }
+            }
+            contract Wallet is IAccount {
+                function execute(address target, uint256 value, bytes calldata data)
+                    external nonReentrant {
+                    (bool success,) = target.call{value: value}(data);
+                    require(success);
+                }
+            }
+        "#;
+        let findings = findings_for(source, "EIP4337-003");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].line_number, 9);
+    }
+
+    #[test]
+    fn modern_feature_names_in_comments_and_strings_do_not_create_findings() {
+        let source = r#"
+            contract Notes {
+                string constant NOTE = "function validateUserOp() external { return 0; }";
+                /* bool transient locked; modifier nonReentrant() {
+                    require(!locked); locked = true; _;
+                } */
+                uint256 transientCounter;
+                function execute(address target, uint256 value, bytes calldata data) external {
+                    (bool success,) = target.call{value: value}(data);
+                    require(success);
+                }
+            }
+        "#;
+        let analyzer = EIPAnalyzer::new(false);
+        assert!(analyzer.detect_eips(&mask_non_code(source)).is_empty());
+        assert!(analyzer.analyze(source).is_empty());
+    }
+
+    #[test]
+    fn transient_yul_lock_requires_same_slot_reset() {
+        let source = r#"
+            contract Wallet {
+                modifier nonReentrant() {
+                    assembly ("memory-safe") {
+                        if tload(LOCK_SLOT) { revert(0, 0) }
+                        tstore(LOCK_SLOT, 1)
+                    }
+                    _;
+                    assembly { tstore(OTHER_SLOT, 0) }
+                }
+            }
+        "#;
+        let findings = findings_for(source, "EIP1153-002");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, VulnerabilitySeverity::Medium);
+        assert_eq!(findings[0].confidence_percent, 75);
+        assert_eq!(findings[0].category, VulnerabilityCategory::LogicError);
+        assert!(findings_for(
+            &source.replace("tstore(OTHER_SLOT, 0)", "tstore(LOCK_SLOT, 0)"),
+            "EIP1153-002"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn transient_high_level_lock_reset_is_scoped_to_its_modifier() {
+        let source = r#"
+            contract Wallet {
+                bool transient locked;
+                modifier guarded() {
+                    require(!locked, "reentered");
+                    locked = true;
+                    _;
+                    locked = false;
+                }
+                modifier alsoGuarded() {
+                    if (locked) revert Reentered();
+                    locked = true;
+                    _;
+                }
+            }
+        "#;
+        let findings = findings_for(source, "EIP1153-002");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].line_number, 10);
+        assert!(findings_for(
+            &source.replace(
+                "                    _;",
+                "                    _; delete locked;"
+            ),
+            "EIP1153-002"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn transient_usage_and_reset_helpers_are_not_reported_as_reentrancy() {
+        let source = r#"
+            contract Wallet {
+                bool transient locked;
+                modifier guarded() {
+                    require(!locked);
+                    locked = true;
+                    _;
+                    _clearTransientLock();
+                }
+                function setTransactionContext(uint256 context) external {
+                    assembly { tstore(0, context) }
+                }
+                function readTransactionContext() external view returns (uint256 context) {
+                    assembly { context := tload(0) }
+                }
+            }
+        "#;
+        assert!(findings_for(source, "EIP1153-002").is_empty());
+    }
+
+    #[test]
+    fn code_mask_preserves_unicode_offsets_and_escaped_literal_boundaries() {
+        let source = "// λ 🔒\ncontract Wallet is IAccount {\nstring note = \"\\\"{return 0;}\";\nfunction validateUserOp(PackedUserOperation calldata, bytes32, uint256) external returns (uint256) { return 0; }\n}";
+        let masked = mask_non_code(source);
+        assert_eq!(masked.len(), source.len());
+        assert_eq!(masked.matches('\n').count(), source.matches('\n').count());
+        let findings = findings_for(source, "EIP4337-001");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].line_number, 4);
+        assert!(findings[0]
+            .code_snippet
+            .starts_with("function validateUserOp"));
+    }
+
+    #[test]
+    fn packed_user_operation_interface_is_detected_across_lines() {
+        let source = "interface IWallet { function\nvalidateUserOp(PackedUserOperation calldata, bytes32, uint256) external returns (uint256); }";
+        let analyzer = EIPAnalyzer::new(false);
+        assert!(analyzer
+            .detect_eips(&mask_non_code(source))
+            .iter()
+            .any(|eip| eip.eip_number == 4337));
+        assert!(analyzer.analyze(source).is_empty());
     }
 }

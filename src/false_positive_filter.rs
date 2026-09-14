@@ -1422,6 +1422,16 @@ impl FalsePositiveFilter {
             .get_context_window(content, vuln.line_number, 3, 20)
             .to_lowercase();
 
+        // A validateUserOp success stub verifies nothing, so ECDSA being available
+        // elsewhere in the file cannot mitigate it.
+        if vuln
+            .swc_id
+            .as_ref()
+            .is_some_and(|id| id.id == "EIP4337-001")
+        {
+            return true;
+        }
+
         if ctx.uses_openzeppelin && content.contains("ECDSA") {
             return false;
         }
