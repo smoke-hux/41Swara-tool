@@ -1155,13 +1155,13 @@ fn test_cvss_vector_format() {
 // =========================================================================
 
 #[test]
-fn test_json_output_version_0_11() {
+fn test_json_output_version_0_12() {
     let output = scan_file("tests/contracts/reentrancy/classic_reentrancy.sol");
     let parsed: serde_json::Value = serde_json::from_str(&output).unwrap_or_default();
     let version = parsed["version"].as_str().unwrap_or("");
     assert_eq!(
-        version, "0.11.0",
-        "Scanner version in JSON should be 0.11.0, got '{version}'"
+        version, "0.12.0",
+        "Scanner version in JSON should be 0.12.0, got '{version}'"
     );
 }
 

@@ -307,7 +307,7 @@ impl VulnerabilityReporter {
         // are already included via serde Serialize on the Vulnerability struct
         let json_output = serde_json::json!({
             "file": file_path.to_string_lossy(),
-            "scanner_version": "0.8.1",
+            "scanner_version": env!("CARGO_PKG_VERSION"),
             "vulnerabilities": vulnerabilities,
             "total_count": vulnerabilities.len()
         });
