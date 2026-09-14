@@ -1311,75 +1311,10 @@ impl ContractScanner {
         // Detect compiler version for version-specific checks
         let compiler_version = self.parser.get_compiler_version(content);
 
-        // Check for detailed version vulnerabilities — consolidate into a single finding
-        if let Some(detailed_version) = self.parser.get_detailed_version(content) {
-            let version_vulns = self.parser.is_version_vulnerable(&detailed_version);
-            if !version_vulns.is_empty() {
-                // Determine highest severity across all CVEs
-                let severity = if version_vulns.iter().any(|v| v.contains("CRITICAL")) {
-                    crate::vulnerabilities::VulnerabilitySeverity::Critical
-                } else if version_vulns
-                    .iter()
-                    .any(|v| v.contains("0.4.") || v.contains("0.5."))
-                {
-                    crate::vulnerabilities::VulnerabilitySeverity::High
-                } else {
-                    crate::vulnerabilities::VulnerabilitySeverity::Medium
-                };
-
-                // Build a single consolidated description
-                let consolidated_desc = if version_vulns.len() == 1 {
-                    version_vulns[0].clone()
-                } else {
-                    let mut desc = format!("{} known compiler issues:\n", version_vulns.len());
-                    for (i, vuln_desc) in version_vulns.iter().enumerate() {
-                        desc.push_str(&format!("  {}. {}\n", i + 1, vuln_desc));
-                    }
-                    desc
-                };
-
-                let pragma_str = self.parser.get_pragma_version(content).unwrap_or_default();
-                let version_str = pragma_str
-                    .trim()
-                    .replace("pragma solidity ", "")
-                    .replace(';', "");
-
-                // Floating constraints (^0.8.20, >=0.6.2) compile with newer patch
-                // releases in practice, so the floor version's known issues are
-                // advisory, not a defect of the contract. Only exact pins keep the
-                // computed severity.
-                let is_floating = version_str.contains('^') || version_str.contains(">=");
-                let severity = if is_floating
-                    && !matches!(
-                        severity,
-                        crate::vulnerabilities::VulnerabilitySeverity::Critical
-                    ) {
-                    crate::vulnerabilities::VulnerabilitySeverity::Info
-                } else {
-                    severity
-                };
-
-                let title = format!(
-                    "Compiler: {} Known Issue{} for {}",
-                    version_vulns.len(),
-                    if version_vulns.len() > 1 { "s" } else { "" },
-                    if version_str.is_empty() {
-                        "detected version".to_string()
-                    } else {
-                        version_str
-                    }
-                );
-
-                vulnerabilities.push(Vulnerability::high_confidence(
-                    severity,
-                    crate::vulnerabilities::VulnerabilityCategory::CompilerBug,
-                    title,
-                    consolidated_desc,
-                    1,
-                    pragma_str,
-                    "Upgrade to Solidity 0.8.28 or later for the latest security fixes".to_string(),
-                ));
-            }
+        // Official compiler ranges are informational unless a narrow source trigger
+        // is present. Build settings remain explicit prerequisites, not inferred facts.
+        if let Some(info) = compiler_info.as_ref() {
+            vulnerabilities.extend(crate::compiler_advisories::analyze(content, info));
         }
 
         // Scan with general rules (multiline rules use the comment-stripped view)

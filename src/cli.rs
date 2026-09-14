@@ -2012,9 +2012,9 @@ fn print_compiler_info(compiler_info: &Option<parser::CompilerInfo>) {
                 format!("{}", info.age).color(version_color).bold(),
                 if info.known_cves > 0 {
                     format!(
-                        "({} known compiler issue{})",
+                        "({} known compiler advisor{})",
                         info.known_cves,
-                        if info.known_cves > 1 { "s" } else { "" }
+                        if info.known_cves > 1 { "ies" } else { "y" }
                     )
                     .bright_yellow()
                     .to_string()
@@ -2096,10 +2096,13 @@ fn compiler_info_to_json(compiler_info: &Option<parser::CompilerInfo>) -> serde_
             "patch": info.patch,
             "constraint": format!("{}", info.constraint),
             "is_floating": info.is_floating,
+            "version_is_exact": info.version_is_exact,
+            "advisory_database_date": info.advisory_database_date,
             "age": format!("{}", info.age),
             "latest_recommended": info.latest_recommended,
             "upgrade_recommended": info.upgrade_recommended,
             "known_cves": info.known_cves,
+            "known_compiler_advisories": info.known_cves,
             "security_note": info.security_note,
             "evm_features": {
                 "overflow_protection": info.evm_features.overflow_protection,
@@ -2824,6 +2827,14 @@ fn print_version_full() {
     println!("Build Target:  {}", std::env::consts::ARCH);
     println!("OS:            {}", std::env::consts::OS);
     println!("Rust Version:  {}", env!("CARGO_PKG_RUST_VERSION", "1.70+"));
+    println!(
+        "Advisory data: {} (pinned Solidity bug database)",
+        crate::compiler_advisories::DATABASE.checked_at
+    );
+    println!(
+        "Solidity:      {} (latest verified in snapshot)",
+        crate::compiler_advisories::DATABASE.latest_solidity
+    );
     println!();
     println!("{}", "Features:".bright_green().bold());
     println!("  - 150+ vulnerability patterns");

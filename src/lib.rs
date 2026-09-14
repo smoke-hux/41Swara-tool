@@ -28,6 +28,7 @@
 //! this codebase previously accumulated a large vestigial surface.
 
 // Public API — the surface an embedder needs to run a scan and render results.
+pub mod compiler_advisories; // Pinned official Solidity security knowledge
 pub mod config; // TOML-based custom rules and scanner settings
 pub mod cvss; // CVSS 3.1 base score calculator
 pub mod parser; // Solidity source parsing (line splitting, compiler version extraction)
