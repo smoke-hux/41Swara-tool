@@ -175,6 +175,41 @@ contract VaultImplementation { uint256 public totalSupply; }
             .iter()
             .any(|v| v.title.starts_with("Storage Slot Collision:")));
     }
+
+    #[test]
+    fn protocol_invariant_findings_survive_false_positive_filters() {
+        let path = fixture(
+            "bridge-invariants.sol",
+            r#"pragma solidity ^0.8.20;
+contract Bridge {
+    mapping(address => bool) signers;
+    function depositTokens(address from, address recipient, uint256 amount) external whenNotPaused {
+        token.safeTransferFrom(from, address(vault), amount);
+        emit Deposit(from, recipient, amount);
+    }
+    function send(uint8 v, bytes32 r, bytes32 s, bytes memory message) public nonReentrant {
+        address signer = ECDSA.recover(keccak256(message), v, r, s);
+        require(signers[signer]);
+        (address target, uint256 value, bytes memory data) = abi.decode(message, (address, uint256, bytes));
+        (bool success,) = target.call{value: value}(data);
+        require(success);
+    }
+}
+"#,
+        );
+        let result = ContractScanner::new(false)
+            .scan_file(&path)
+            .expect("scan succeeds");
+        let titles: std::collections::HashSet<&str> = result
+            .vulnerabilities
+            .iter()
+            .map(|finding| finding.title.as_str())
+            .collect();
+        assert!(titles.contains("Caller-Controlled Token Source"));
+        assert!(titles.contains("Bridge Deposit Without Asset Movement"));
+        assert!(titles.contains("Signed Action Missing Replay Protection"));
+        assert!(titles.contains("Signed Message Authorizes Arbitrary External Call"));
+    }
 }
 
 /// Strip the affixes that distinguish a proxy from the implementation it delegates into,
@@ -1211,6 +1246,11 @@ impl ContractScanner {
         timed!(
             "detect_known_exploits",
             vulnerabilities.extend(self.advanced_analyzer.detect_known_exploits(stripped))
+        );
+
+        timed!(
+            "analyze_protocol_invariants",
+            vulnerabilities.extend(self.advanced_analyzer.analyze_protocol_invariants(stripped))
         );
 
         // Run REKT.NEWS real-world exploit pattern detection (HIGH PRIORITY)

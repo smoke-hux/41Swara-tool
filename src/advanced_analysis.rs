@@ -107,6 +107,167 @@ impl AdvancedAnalyzer {
         vulnerabilities
     }
 
+    /// Detect protocol invariants that are common to lending pools and token bridges.
+    ///
+    /// These checks are deliberately function-scoped. A nonce, caller check, or balance
+    /// update in an unrelated function must not suppress a finding in the vulnerable path.
+    pub fn analyze_protocol_invariants(&self, content: &str) -> Vec<Vulnerability> {
+        let mut findings = Vec::new();
+        let address_param = re!(r"\baddress(?:\s+payable)?\s+(\w+)");
+        let transfer_from = re!(r"(?:safeTransferFrom|transferFrom)\s*\(\s*(\w+)\s*,");
+        let caller_binding = re!(
+            r"(?:require|if)\s*\([^;{}]{0,160}\b(\w+)\s*==\s*msg\.sender|(?:require|if)\s*\([^;{}]{0,160}msg\.sender\s*==\s*(\w+)"
+        );
+        let auth_modifier = re!(r"\bonly[A-Za-z0-9_]*\b");
+        let replay_guard =
+            re!(r"(?i)\b(?:nonce|nonces|used\w*|consumed\w*|executed\w*|processed\w*)\b");
+        let replay_write = re!(r"(?i)(?:\[[^\]]+\]\s*=\s*true|\+\+|\+=\s*1|_useNonce\s*\()");
+
+        for function in self.extract_functions(content) {
+            if function.body.is_empty() {
+                continue;
+            }
+            let text = format!("{}\n{}", function.signature, function.body);
+
+            // A public entrypoint that takes an arbitrary `from` and spends its allowance
+            // lets any caller steal previously approved tokens. Binding that exact parameter
+            // to msg.sender (in either comparison order) or requiring authorization is safe.
+            let params: HashSet<&str> = address_param
+                .captures_iter(&function.signature)
+                .filter_map(|caps| caps.get(1).map(|m| m.as_str()))
+                .collect();
+            for caps in transfer_from.captures_iter(&function.body) {
+                let Some(source) = caps.get(1).map(|m| m.as_str()) else {
+                    continue;
+                };
+                if source == "msg" || !params.contains(source) {
+                    continue;
+                }
+                let bound_to_caller = caller_binding.captures_iter(&function.body).any(|caps| {
+                    caps.get(1).or_else(|| caps.get(2)).map(|m| m.as_str()) == Some(source)
+                });
+                if !bound_to_caller && !auth_modifier.is_match(&function.signature) {
+                    findings.push(Vulnerability::high_confidence(
+                        VulnerabilitySeverity::Critical,
+                        VulnerabilityCategory::InputValidationFailure,
+                        "Caller-Controlled Token Source".to_string(),
+                        format!("{}() spends allowance from caller-selected address `{source}` without binding it to msg.sender", function.name),
+                        function.start_line,
+                        function.signature.clone(),
+                        "Remove the source parameter and transfer from msg.sender, or explicitly authorize the caller for that source account".to_string(),
+                    ));
+                    break;
+                }
+            }
+
+            // An event-driven bridge must prove that assets actually moved. If source and
+            // destination can be the same address, transferFrom may succeed with zero balance
+            // delta while the event causes off-chain minting.
+            if function.body.contains("emit ")
+                && transfer_from.is_match(&function.body)
+                && re!(r"(?i)\b(?:deposit|lock|bridge)\w*\b").is_match(&function.name)
+                && !function.body.contains("balanceBefore")
+                && !function.body.contains("receivedAmount")
+                && !function.body.contains("beforeBalance")
+            {
+                let same_address_possible = transfer_from
+                    .captures(&function.body)
+                    .and_then(|c| c.get(1))
+                    .map(|source| {
+                        params.contains(source.as_str())
+                            && (function.body.contains("address(vault)")
+                                || function.body.contains("address(pool)")
+                                || function.body.contains("address(this)"))
+                    })
+                    .unwrap_or(false);
+                if same_address_possible {
+                    findings.push(Vulnerability::high_confidence(
+                        VulnerabilitySeverity::High,
+                        VulnerabilityCategory::BridgeVulnerability,
+                        "Bridge Deposit Without Asset Movement".to_string(),
+                        "The deposit event can be emitted when transfer source and destination are identical, enabling unbacked off-chain minting".to_string(),
+                        function.start_line,
+                        function.signature.clone(),
+                        "Bind the source to msg.sender, reject source == vault, and emit the measured destination balance delta".to_string(),
+                    ));
+                }
+            }
+
+            let verifies_signature = text.contains("ECDSA.recover") || text.contains("ecrecover(");
+            if verifies_signature {
+                let has_replay_consumption =
+                    replay_guard.is_match(&text) && replay_write.is_match(&function.body);
+                if !has_replay_consumption {
+                    findings.push(Vulnerability::high_confidence(
+                        VulnerabilitySeverity::Critical,
+                        VulnerabilityCategory::SignatureReplay,
+                        "Signed Action Missing Replay Protection".to_string(),
+                        format!("{}() accepts a recovered signer but does not consume a nonce or message hash in the same execution path", function.name),
+                        function.start_line,
+                        function.signature.clone(),
+                        "Include chain ID, contract, action, nonce, and deadline in the signed digest; mark the nonce or digest consumed before interaction".to_string(),
+                    ));
+                }
+
+                let decodes_call =
+                    re!(r"abi\.decode\s*\([^;]{0,240}\baddress\b[^;]{0,240}\bbytes\b")
+                        .is_match(&function.body);
+                let low_level_call = re!(r"\b\w+\.call\s*(?:\{|\()").is_match(&function.body);
+                let target_restricted = re!(r"(?:require|if)\s*\([^;{}]{0,180}\btarget\s*==|(?:require|if)\s*\([^;{}]{0,180}(?:allowlist|allowedTarget|trustedTarget)").is_match(&function.body);
+                if decodes_call && low_level_call && !target_restricted {
+                    findings.push(Vulnerability::high_confidence(
+                        VulnerabilitySeverity::Critical,
+                        VulnerabilityCategory::ArbitraryExternalCall,
+                        "Signed Message Authorizes Arbitrary External Call".to_string(),
+                        "Signer-approved bytes are decoded into an unrestricted target, value, and calldata, turning one valid signature into arbitrary contract execution".to_string(),
+                        function.start_line,
+                        function.signature.clone(),
+                        "Use typed, action-specific messages and restrict target, selector, value, token, recipient, and amount on-chain".to_string(),
+                    ));
+                }
+            }
+
+            // A flash lender must distinguish repayment from deposits/donations. Merely
+            // observing that the vault balance rose lets callback code repay through a
+            // share-minting path and later redeem the same assets.
+            if re!(r"(?i)flash\w*(?:loan|borrow)").is_match(&function.name)
+                && re!(r"\bstartingBalance\b|\bbalanceBefore\b").is_match(&function.body)
+                && re!(r"\bendingBalance\b|\bbalanceAfter\b").is_match(&function.body)
+                && re!(r"(?:functionCall|\.call\s*\(|executeOperation|onFlashLoan)")
+                    .is_match(&function.body)
+                && !re!(r"(?i)\b(?:debt|outstanding|repaid|repayment)\w*\s*(?:=|\[)")
+                    .is_match(&function.body)
+            {
+                findings.push(Vulnerability::high_confidence(
+                    VulnerabilitySeverity::Critical,
+                    VulnerabilityCategory::FlashLoanAttack,
+                    "Flash Loan Repayment Uses Ambiguous Balance Delta".to_string(),
+                    "Repayment is inferred only from the pool's ending token balance, so deposits or donations during the callback can satisfy the check while creating a redeemable claim".to_string(),
+                    function.start_line,
+                    function.signature.clone(),
+                    "Track explicit per-loan debt/repayment and block deposit/share-minting for the borrowed asset during its callback".to_string(),
+                ));
+            }
+
+            if re!(r"(?i)\bdeposit\w*\b").is_match(&function.name)
+                && re!(r"updateExchangeRate\s*\(").is_match(&function.body)
+                && re!(r"(?i)(?:calculated)?fee").is_match(&function.body)
+            {
+                findings.push(Vulnerability::new(
+                    VulnerabilitySeverity::High,
+                    VulnerabilityCategory::LogicError,
+                    "Deposit Incorrectly Accrues Borrowing Fee".to_string(),
+                    "A deposit path increases the share exchange rate using a borrowing/flash-loan fee, distorting depositor accounting and potentially making redemptions insolvent".to_string(),
+                    function.start_line,
+                    function.signature.clone(),
+                    "Accrue exchange-rate fees only when protocol revenue is actually received; deposits should mint shares from the pre-deposit rate".to_string(),
+                ));
+            }
+        }
+
+        findings
+    }
+
     // Checks-Effects-Interactions analysis, scoped per function.
     //
     // For every function without a reentrancy guard, finds control-transferring
@@ -6041,6 +6202,7 @@ impl AdvancedAnalyzer {
 #[cfg(test)]
 mod tests {
     use super::AdvancedAnalyzer;
+    use std::collections::HashSet;
 
     #[test]
     fn extract_functions_skips_interface_prototypes() {
@@ -6128,6 +6290,95 @@ contract ERC4626SlashLiabilityDrift {
         assert!(findings
             .iter()
             .any(|finding| finding.title == "ERC4626 Liability Drift After Slash"));
+    }
+
+    #[test]
+    fn detects_bridge_source_replay_and_arbitrary_call_invariants() {
+        let analyzer = AdvancedAnalyzer::new();
+        let source = r#"
+contract Bridge {
+    function depositTokens(address from, address recipient, uint256 amount) external {
+        token.safeTransferFrom(from, address(vault), amount);
+        emit Deposit(from, recipient, amount);
+    }
+
+    function send(uint8 v, bytes32 r, bytes32 s, bytes memory message) public {
+        address signer = ECDSA.recover(keccak256(message), v, r, s);
+        require(signers[signer]);
+        (address target, uint256 value, bytes memory data) =
+            abi.decode(message, (address, uint256, bytes));
+        (bool success,) = target.call{value: value}(data);
+        require(success);
+    }
+}
+"#;
+
+        let titles: HashSet<String> = analyzer
+            .analyze_protocol_invariants(source)
+            .into_iter()
+            .map(|finding| finding.title)
+            .collect();
+        assert!(titles.contains("Caller-Controlled Token Source"));
+        assert!(titles.contains("Bridge Deposit Without Asset Movement"));
+        assert!(titles.contains("Signed Action Missing Replay Protection"));
+        assert!(titles.contains("Signed Message Authorizes Arbitrary External Call"));
+    }
+
+    #[test]
+    fn protocol_invariants_accept_bound_sources_and_consumed_typed_messages() {
+        let analyzer = AdvancedAnalyzer::new();
+        let source = r#"
+contract SafeBridge {
+    mapping(bytes32 => bool) usedMessages;
+
+    function depositTokens(address recipient, uint256 amount) external {
+        uint256 balanceBefore = token.balanceOf(address(vault));
+        token.safeTransferFrom(msg.sender, address(vault), amount);
+        emit Deposit(msg.sender, recipient, token.balanceOf(address(vault)) - balanceBefore);
+    }
+
+    function withdraw(uint256 nonce, address to, uint256 amount, bytes calldata signature) external {
+        bytes32 digest = keccak256(abi.encode(block.chainid, address(this), nonce, to, amount));
+        address signer = ECDSA.recover(digest, signature);
+        require(signers[signer]);
+        require(!usedMessages[digest]);
+        usedMessages[digest] = true;
+        token.safeTransfer(to, amount);
+    }
+}
+"#;
+
+        let findings = analyzer.analyze_protocol_invariants(source);
+        assert!(findings.is_empty(), "unexpected findings: {findings:#?}");
+    }
+
+    #[test]
+    fn detects_ambiguous_flash_repayment_and_deposit_fee_accrual() {
+        let analyzer = AdvancedAnalyzer::new();
+        let source = r#"
+contract Pool {
+    function deposit(address token, uint256 amount) external {
+        uint256 calculatedFee = getCalculatedFee(token, amount);
+        asset.updateExchangeRate(calculatedFee);
+        token.safeTransferFrom(msg.sender, address(asset), amount);
+    }
+
+    function flashloan(address receiver, address token, uint256 amount) external {
+        uint256 startingBalance = token.balanceOf(address(asset));
+        asset.transferUnderlyingTo(receiver, amount);
+        receiver.functionCall(abi.encodeCall(IReceiver.executeOperation, (token, amount)));
+        uint256 endingBalance = token.balanceOf(address(asset));
+        require(endingBalance >= startingBalance + fee);
+    }
+}
+"#;
+        let titles: HashSet<String> = analyzer
+            .analyze_protocol_invariants(source)
+            .into_iter()
+            .map(|finding| finding.title)
+            .collect();
+        assert!(titles.contains("Flash Loan Repayment Uses Ambiguous Balance Delta"));
+        assert!(titles.contains("Deposit Incorrectly Accrues Borrowing Fee"));
     }
 }
 

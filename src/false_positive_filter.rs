@@ -1384,6 +1384,12 @@ impl FalsePositiveFilter {
             .get_context_window(content, vuln.line_number, 3, 30)
             .to_lowercase();
 
+        // ECDSA libraries prevent malleability and bad recovery, but do not consume a
+        // signed action. A function-scoped replay finding must survive library filtering.
+        if vuln.title == "Signed Action Missing Replay Protection" {
+            return true;
+        }
+
         // Using safe libraries
         if content.contains("ECDSA.recover") || content.contains("ECDSA.tryRecover") {
             return false;
