@@ -552,6 +552,15 @@ impl ProjectIndex {
         built
     }
 
+    /// Files actually consulted by inheritance analysis, using the same import
+    /// resolution, root boundary, and depth/file limits as the scanner. Recompute
+    /// this with a fresh per-scan index before looking up persistent scan results,
+    /// so newly installed or redirected imports change the cache fingerprint.
+    pub(crate) fn dependency_paths(&self, file: &Path) -> Vec<PathBuf> {
+        let (_, _, paths) = self.closure(&canonical_or_lexical(file));
+        paths
+    }
+
     // ---- internals ---------------------------------------------------------
 
     fn parse(&self, path: &Path) -> Arc<ParsedFile> {
@@ -687,10 +696,11 @@ impl ProjectIndex {
     }
 
     /// Depth-first import closure. Cycles and self-imports terminate via `visited`.
-    fn closure(&self, entry: &Path) -> (Vec<Arc<ParsedFile>>, Vec<String>) {
+    fn closure(&self, entry: &Path) -> (Vec<Arc<ParsedFile>>, Vec<String>, Vec<PathBuf>) {
         let mut diagnostics = Vec::new();
         let mut visited: HashSet<PathBuf> = HashSet::new();
         let mut order: Vec<Arc<ParsedFile>> = Vec::new();
+        let mut paths = Vec::new();
         let mut stack: Vec<(PathBuf, usize)> = vec![(entry.to_path_buf(), 0)];
 
         while let Some((path, depth)) = stack.pop() {
@@ -717,12 +727,13 @@ impl ProjectIndex {
                 ));
             }
             order.push(parsed);
+            paths.push(path);
         }
-        (order, diagnostics)
+        (order, diagnostics, paths)
     }
 
     fn build_resolved(&self, path: &Path) -> ResolvedFile {
-        let (files, mut diagnostics) = self.closure(path);
+        let (files, mut diagnostics, _) = self.closure(path);
         let Some(entry_file) = files.first() else {
             return ResolvedFile {
                 path: path.to_path_buf(),

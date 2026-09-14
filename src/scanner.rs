@@ -986,6 +986,17 @@ impl ContractScanner {
         (!resolved.is_empty()).then_some(resolved)
     }
 
+    /// Inputs used by the same bounded import resolver as the actual scan.
+    pub(crate) fn cache_dependency_paths(&self, path: &Path) -> Vec<std::path::PathBuf> {
+        let root = crate::inheritance::root_for(path);
+        let index = self
+            .inheritance_indexes
+            .entry(root.clone())
+            .or_insert_with(|| Arc::new(ProjectIndex::for_root(&root)))
+            .clone();
+        index.dependency_paths(path)
+    }
+
     /// Detect proxy/implementation storage-slot collisions across the inheritance chain.
     ///
     /// This needs cross-file resolution to work at all: the proxy and the implementation

@@ -15,7 +15,7 @@ use walkdir::WalkDir; // Recursive directory traversal // Glob pattern matching 
 // --- Internal modules ---
 // These live in the library root (`src/lib.rs`); imported here as plain names so the
 // bare `parser::`, `config::`, `integrations::` paths used throughout this file resolve.
-use crate::{cache, config, integrations, parser, vulnerabilities};
+use crate::{cache, config, integrations, parser};
 
 // --- Types used across the CLI ---
 use crate::abi_scanner::ABIScanner;
@@ -572,104 +572,98 @@ fn load_scan_config(args: &Args) -> Option<config::ScanConfig> {
     None
 }
 
-/// Convert a cached vulnerability back into a full Vulnerability struct.
-/// Uses string matching to reconstruct severity/category/confidence enums.
-fn convert_cached_to_vulnerability(cv: &cache::CachedVulnerability) -> Option<Vulnerability> {
-    use vulnerabilities::VulnerabilityConfidence;
+/// Fingerprint analysis inputs once per directory scan. The import resolver is
+/// shared with the scanner, so cache checks also see excluded/vendored imports,
+/// transitive bases, newly installed dependencies, and non-.sol import targets.
+/// Any changed input invalidates this scan's cache conservatively.
+fn scan_cache_context(
+    args: &Args,
+    files: &[PathBuf],
+    scanner: &ContractScanner,
+) -> std::io::Result<String> {
+    use std::collections::BTreeSet;
 
-    let severity = match cv.severity.as_str() {
-        "Critical" => VulnerabilitySeverity::Critical,
-        "High" => VulnerabilitySeverity::High,
-        "Medium" => VulnerabilitySeverity::Medium,
-        "Low" => VulnerabilitySeverity::Low,
-        "Info" => VulnerabilitySeverity::Info,
-        _ => return None,
-    };
+    let mut hasher = blake3::Hasher::new();
+    let features = [
+        args.fast,
+        args.no_logic_analysis,
+        args.no_reachability_analysis,
+        args.no_dependency_analysis,
+        args.no_threat_model,
+        args.defi_analysis,
+        args.advanced_detectors,
+        args.no_eip_analysis,
+        args.no_fp_filter,
+    ];
+    for enabled in features {
+        hasher.update(&[u8::from(enabled)]);
+    }
+    hasher.update(&args.max_file_size.to_le_bytes());
 
-    let confidence = match cv.confidence.as_str() {
-        "High" => VulnerabilityConfidence::High,
-        "Medium" => VulnerabilityConfidence::Medium,
-        "Low" => VulnerabilityConfidence::Low,
-        _ => VulnerabilityConfidence::Medium,
-    };
+    let config_path = args
+        .config
+        .clone()
+        .or_else(|| config::ScanConfig::find_config(&args.path));
+    if let Some(path) = config_path {
+        hash_cache_input(&mut hasher, &std::fs::canonicalize(path)?)?;
+    } else {
+        hasher.update(b"no-scan-config");
+    }
 
-    // Default to LogicError for unknown categories; the title/description carry the real info
-    let category = parse_vulnerability_category(&cv.category);
-
-    Some(Vulnerability {
-        severity,
-        category,
-        title: cv.title.clone(),
-        description: cv.description.clone(),
-        line_number: cv.line_number,
-        end_line_number: None,
-        code_snippet: cv.code_snippet.clone(),
-        context_before: None,
-        context_after: None,
-        recommendation: cv.recommendation.clone(),
-        confidence,
-        confidence_percent: match cv.confidence.as_str() {
-            "High" => 85,
-            "Medium" => 65,
-            "Low" => 35,
-            _ => 50,
-        },
-        swc_id: None,
-        fix_suggestion: None,
-        cvss_score: None,
-        cvss_vector: None,
-        exploit_references: Vec::new(),
-        attack_path: None,
-    })
+    let mut roots = BTreeSet::new();
+    let mut inputs = BTreeSet::new();
+    for file in files {
+        roots.insert(crate::inheritance::root_for(file));
+        inputs.extend(scanner.cache_dependency_paths(file));
+    }
+    for root in roots {
+        hash_cache_path(&mut hasher, &root);
+        for name in [
+            "foundry.toml",
+            "remappings.txt",
+            "hardhat.config.js",
+            "hardhat.config.ts",
+            "truffle-config.js",
+            "package.json",
+            "package-lock.json",
+            "yarn.lock",
+            "pnpm-lock.yaml",
+        ] {
+            let path = root.join(name);
+            match std::fs::metadata(&path) {
+                Ok(_) => {
+                    inputs.insert(path);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    for path in inputs {
+        hash_cache_input(&mut hasher, &path)?;
+    }
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// Parse a VulnerabilityCategory from its Debug string representation.
-fn parse_vulnerability_category(s: &str) -> vulnerabilities::VulnerabilityCategory {
-    use vulnerabilities::VulnerabilityCategory::*;
-    match s {
-        "Reentrancy" => Reentrancy,
-        "AccessControl" => AccessControl,
-        "ArithmeticIssues" => ArithmeticIssues,
-        "UnsafeExternalCalls" => UnsafeExternalCalls,
-        "DelegateCalls" => DelegateCalls,
-        "GasOptimization" => GasOptimization,
-        "PragmaIssues" => PragmaIssues,
-        "RandomnessVulnerabilities" => RandomnessVulnerabilities,
-        "FrontRunning" => FrontRunning,
-        "TimeManipulation" => TimeManipulation,
-        "DoSAttacks" => DoSAttacks,
-        "UnusedCode" => UnusedCode,
-        "MagicNumbers" => MagicNumbers,
-        "NamingConventions" => NamingConventions,
-        "StateVariable" => StateVariable,
-        "PrecisionLoss" => PrecisionLoss,
-        "UnusedReturnValues" => UnusedReturnValues,
-        "OracleManipulation" => OracleManipulation,
-        "FlashLoanAttack" => FlashLoanAttack,
-        "LogicError" => LogicError,
-        "MissingEvents" => MissingEvents,
-        "SignatureVulnerabilities" => SignatureVulnerabilities,
-        "ProxyAdminVulnerability" => ProxyAdminVulnerability,
-        "CallbackReentrancy" => CallbackReentrancy,
-        "CompilerBug" => CompilerBug,
-        "ComplexityIssues" => ComplexityIssues,
-        "StorageDoSAttacks" => StorageDoSAttacks,
-        "LowLevelCalls" => LowLevelCalls,
-        "AssemblyUsage" => AssemblyUsage,
-        "ShadowingIssues" => ShadowingIssues,
-        "TxOriginAuth" => TxOriginAuth,
-        "DeprecatedFunctions" => DeprecatedFunctions,
-        "UninitializedVariables" => UninitializedVariables,
-        "UncheckedReturnValues" => UncheckedReturnValues,
-        "ImmutabilityIssues" => ImmutabilityIssues,
-        "IncorrectEquality" => IncorrectEquality,
-        "InputValidationFailure" => InputValidationFailure,
-        "MEVExploitable" => MEVExploitable,
-        "GovernanceAttack" => GovernanceAttack,
-        "BridgeVulnerability" => BridgeVulnerability,
-        "LiquidityManipulation" => LiquidityManipulation,
-        _ => LogicError,
+fn hash_cache_path(hasher: &mut blake3::Hasher, path: &Path) {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn hash_cache_input(hasher: &mut blake3::Hasher, path: &Path) -> std::io::Result<()> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("cache input is not a regular file: {}", path.display()),
+        ));
     }
+    let mut file = std::fs::File::open(path)?;
+    hash_cache_path(hasher, path);
+    let mut content_hash = blake3::Hasher::new();
+    cache::hash_reader(&mut content_hash, &mut file)?;
+    hasher.update(content_hash.finalize().as_bytes());
+    Ok(())
 }
 
 /// Apply CLI filters (confidence threshold, SWC include/exclude, baseline, threat model) to scan results.
@@ -1709,19 +1703,33 @@ fn process_directory(args: &Args, dir: &PathBuf) -> i32 {
             .cache_dir
             .clone()
             .unwrap_or_else(|| dir.join(".41swara_cache"));
-        let cache = cache::ScanCache::persistent(&cache_dir);
-        cache.prune_expired();
-        if !args.quiet && args.format == "text" {
-            let stats = cache.stats();
-            if stats.total_entries > 0 {
-                eprintln!(
-                    "{} Loaded {} cached entries",
-                    "Cache:".cyan(),
-                    stats.total_entries
-                );
+        match scan_cache_context(args, &sol_files, &scanner) {
+            Ok(context) => {
+                let cache = cache::ScanCache::persistent_with_context(&cache_dir, &context);
+                cache.prune_expired();
+                if !args.quiet && args.format == "text" {
+                    let stats = cache.stats();
+                    if stats.total_entries > 0 {
+                        eprintln!(
+                            "{} Loaded {} cached entries",
+                            "Cache:".cyan(),
+                            stats.total_entries
+                        );
+                    }
+                }
+                Some(Arc::new(cache))
+            }
+            Err(error) => {
+                if !args.quiet {
+                    eprintln!(
+                        "{} Cache disabled: could not fingerprint analysis inputs: {}",
+                        "Warning:".yellow(),
+                        error
+                    );
+                }
+                None
             }
         }
-        Some(Arc::new(cache))
     } else {
         None
     };
@@ -1735,11 +1743,7 @@ fn process_directory(args: &Args, dir: &PathBuf) -> i32 {
             if let Ok(content) = std::fs::read_to_string(file_path) {
                 let path_str = file_path.to_string_lossy().to_string();
                 if cache.is_cached(&path_str, &content) {
-                    if let Some(cached_vulns) = cache.get(&path_str) {
-                        let mut vulns: Vec<Vulnerability> = cached_vulns
-                            .into_iter()
-                            .filter_map(|cv| convert_cached_to_vulnerability(&cv))
-                            .collect();
+                    if let Some(mut vulns) = cache.get(&path_str) {
                         vulns.retain(|v| min_severity.matches(&v.severity));
                         if !vulns.is_empty() {
                             all_results.lock().unwrap().push((file_path.clone(), vulns));
@@ -2991,5 +2995,118 @@ fn fetch_onchain_source(args: &Args) -> Result<PathBuf, i32> {
             eprintln!("{} fetch failed: {e}", "Error:".red().bold());
             Err(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::cache::tests::{complete_finding, TestDirectory};
+
+    fn args_for(path: &Path) -> Args {
+        Args::parse_from(["41", path.to_str().unwrap(), "--quiet"])
+    }
+
+    fn project() -> (TestDirectory, Args, Vec<PathBuf>) {
+        let temp = TestDirectory::new();
+        std::fs::write(temp.0.join("foundry.toml"), "[profile.default]\n").unwrap();
+        let file = temp.0.join("Vault.sol");
+        std::fs::write(
+            &file,
+            "pragma solidity ^0.8.28;\nimport './Base.sol';\ncontract Vault is Base {}\n",
+        )
+        .unwrap();
+        let args = args_for(&temp.0);
+        (temp, args, vec![file])
+    }
+
+    #[test]
+    fn cached_findings_survive_the_same_confidence_and_weakness_filters() {
+        let temp = TestDirectory::new();
+        let mut args = args_for(&temp.0);
+        args.confidence_threshold = Some(90);
+        args.include_swc = vec!["41S-086".into()];
+        let finding = complete_finding();
+        {
+            let cache = cache::ScanCache::persistent_with_context(&temp.0, "fixture");
+            cache.put("Delegate.sol", "source", std::slice::from_ref(&finding));
+        }
+        let cache = cache::ScanCache::persistent_with_context(&temp.0, "fixture");
+        let mut warm = cache.get("Delegate.sol").unwrap();
+        let mut cold = vec![finding];
+        let baseline = std::collections::HashSet::new();
+        apply_filters(&mut cold, &args, &baseline);
+        apply_filters(&mut warm, &args, &baseline);
+        assert_eq!(cold.len(), 1);
+        assert_eq!(
+            serde_json::to_value(warm).unwrap(),
+            serde_json::to_value(cold).unwrap()
+        );
+    }
+
+    #[test]
+    fn cache_context_tracks_features_and_custom_configuration() {
+        let (temp, mut args, files) = project();
+        let scanner = create_scanner(&args);
+        let initial = scan_cache_context(&args, &files, &scanner).unwrap();
+        args.no_eip_analysis = true;
+        assert_ne!(
+            scan_cache_context(&args, &files, &scanner).unwrap(),
+            initial
+        );
+        args.no_eip_analysis = false;
+        // Reporting filters run after cache lookup and need not invalidate analysis.
+        args.confidence_threshold = Some(90);
+        assert_eq!(
+            scan_cache_context(&args, &files, &scanner).unwrap(),
+            initial
+        );
+        let config = temp.0.join(".41swara.toml");
+        std::fs::write(&config, "[settings]\nmin_confidence = 80\n").unwrap();
+        let configured = scan_cache_context(&args, &files, &scanner).unwrap();
+        assert_ne!(configured, initial);
+        std::fs::write(&config, "[settings]\nmin_confidence = 90\n").unwrap();
+        assert_ne!(
+            scan_cache_context(&args, &files, &scanner).unwrap(),
+            configured
+        );
+    }
+
+    #[test]
+    fn cache_context_tracks_excluded_transitive_non_solidity_dependencies() {
+        let (temp, args, files) = project();
+        std::fs::write(
+            temp.0.join("Base.sol"),
+            "import './Guard.inc';\ncontract Base is Guard {}\n",
+        )
+        .unwrap();
+        let guard = temp.0.join("Guard.inc");
+        std::fs::write(&guard, "contract Guard { modifier lock() { _; } }\n").unwrap();
+        let scanner = create_scanner(&args);
+        // Only Vault.sol is selected for scanning; both bases still affect results.
+        let initial = scan_cache_context(&args, &files, &scanner).unwrap();
+        std::fs::write(
+            &guard,
+            "contract Guard { modifier lock() { require(msg.sender == owner); _; } }\n",
+        )
+        .unwrap();
+        assert_ne!(
+            scan_cache_context(&args, &files, &scanner).unwrap(),
+            initial
+        );
+    }
+
+    #[test]
+    fn cache_context_tracks_newly_resolved_imports_and_remappings() {
+        let (temp, args, files) = project();
+        let initial = scan_cache_context(&args, &files, &create_scanner(&args)).unwrap();
+        std::fs::write(temp.0.join("Base.sol"), "contract Base {}\n").unwrap();
+        let installed = scan_cache_context(&args, &files, &create_scanner(&args)).unwrap();
+        assert_ne!(installed, initial);
+        std::fs::write(temp.0.join("remappings.txt"), "@vendor/=lib/vendor/\n").unwrap();
+        assert_ne!(
+            scan_cache_context(&args, &files, &create_scanner(&args)).unwrap(),
+            installed
+        );
     }
 }
