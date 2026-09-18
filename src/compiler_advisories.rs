@@ -234,7 +234,17 @@ pub fn analyze(source: &str, info: &CompilerInfo) -> Vec<Vulnerability> {
         .iter()
         .filter(|bug| !matched.contains(bug.uid.as_str()))
         .collect();
-    if !remaining.is_empty() {
+    // A RANGE pragma on a file that declares no concrete contract (only abstract
+    // contracts, libraries, interfaces) says nothing about any build: the file is never
+    // compiled on its own, and the range's floor is not the compiler that will be used.
+    // The note below already concedes this ("not the compiler used to build the
+    // contract"); on reusable library code it was one Info finding per file. The concrete
+    // contract that imports the file gets the advisory for its own pragma. An EXACT pin
+    // is kept everywhere -- it does determine the compiler -- as are trigger candidates.
+    static CONCRETE_CONTRACT: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?m)^\s*contract\s+[A-Za-z_$]").unwrap());
+    let is_deployable_unit = CONCRETE_CONTRACT.is_match(&code);
+    if !remaining.is_empty() && (info.version_is_exact || is_deployable_unit) {
         let explanation = if info.version_is_exact {
             "The pinned version falls in these advisory ranges. Source triggers and build settings are not established; version membership alone does not prove a vulnerability."
         } else {

@@ -217,7 +217,7 @@ impl LogicAnalyzer {
                     .captures_iter(&body)
                     .filter_map(|c| c.get(1))
                     .map(|m| m.as_str().to_string())
-                    .collect::<HashSet<_>>()
+                    .collect::<std::collections::BTreeSet<_>>() // sorted: deterministic findings
                     .into_iter()
                     .collect();
 
@@ -226,7 +226,7 @@ impl LogicAnalyzer {
                     .captures_iter(&body)
                     .filter_map(|c| c.get(1))
                     .map(|m| m.as_str().to_string())
-                    .collect::<HashSet<_>>()
+                    .collect::<std::collections::BTreeSet<_>>() // sorted: deterministic findings
                     .into_iter()
                     .collect();
 

@@ -671,6 +671,35 @@ pub enum VulnerabilityCategory {
     /// 41S-092: ERC-7579 executeFromExecutor() reachable without an installed-executor
     /// gate - any caller dispatches arbitrary calls as the account.
     ERC7579UnrestrictedExecutor,
+
+    // --- September-2026 Modern Detections (src/detections_2026.rs) ---
+    // 41S-093/094 are reserved by the declared-but-never-enforced analysis on `main`.
+    /// 41S-095: Uniswap v4 `unlockCallback` callable by anyone (no PoolManager check).
+    UniswapV4UnlockCallbackUnprotected,
+    /// 41S-096: P-256 precompile (EIP-7951 / RIP-7212, 0x100) result accepted on
+    /// `success` alone - the precompile returns EMPTY data for an invalid signature.
+    P256PrecompileUncheckedResult,
+    /// 41S-097: Pyth price read without staleness / confidence-interval validation.
+    PythUnsafePriceRead,
+    /// 41S-098: ERC-2612 `permit()` called bare (no try/catch) before a pull - a
+    /// front-runner consumes the permit and the whole transaction reverts.
+    PermitFrontRunDoS,
+    /// 41S-099: LayerZero v2 `lzCompose` without endpoint / originating-OApp validation.
+    LayerZeroComposeUnvalidated,
+    /// 41S-100: ERC-7540 `requestDeposit`/`requestRedeem` moves `owner` funds without
+    /// requiring `owner == msg.sender` or operator approval.
+    ERC7540UnauthorizedRequest,
+    /// 41S-101: ERC-1363 `onTransferReceived`/`onApprovalReceived` credits state without
+    /// authenticating the calling token.
+    ERC1363CallbackUnauthenticated,
+    /// 41S-102: ERC-7201 storage slot constant / formula does not match the annotated
+    /// namespace id.
+    ERC7201NamespaceMismatch,
+    /// 41S-103: Solidity `transient` state variable is written but never cleared, so the
+    /// value leaks into later calls of the same transaction.
+    TransientStateNotCleared,
+    /// 41S-104: gas amount above the EIP-7825 per-transaction cap (2^24).
+    EIP7825GasCapExceeded,
 }
 
 impl VulnerabilityCategory {
@@ -1220,6 +1249,56 @@ impl VulnerabilityCategory {
                 "ERC-7579 Unrestricted Executor Dispatch",
                 Some("CWE-284"),
             )),
+            VulnerabilityCategory::UniswapV4UnlockCallbackUnprotected => Some(SwcId::new(
+                "41S-095",
+                "Uniswap v4 Unprotected unlockCallback",
+                Some("CWE-284"),
+            )),
+            VulnerabilityCategory::P256PrecompileUncheckedResult => Some(SwcId::new(
+                "41S-096",
+                "P-256 Precompile Unchecked Result",
+                Some("CWE-347"),
+            )),
+            VulnerabilityCategory::PythUnsafePriceRead => Some(SwcId::new(
+                "41S-097",
+                "Pyth Unsafe Price Read",
+                Some("CWE-672"),
+            )),
+            VulnerabilityCategory::PermitFrontRunDoS => Some(SwcId::new(
+                "41S-098",
+                "Permit Front-Run Denial of Service",
+                Some("CWE-362"),
+            )),
+            VulnerabilityCategory::LayerZeroComposeUnvalidated => Some(SwcId::new(
+                "41S-099",
+                "LayerZero lzCompose Unvalidated",
+                Some("CWE-346"),
+            )),
+            VulnerabilityCategory::ERC7540UnauthorizedRequest => Some(SwcId::new(
+                "41S-100",
+                "ERC-7540 Unauthorized Request",
+                Some("CWE-863"),
+            )),
+            VulnerabilityCategory::ERC1363CallbackUnauthenticated => Some(SwcId::new(
+                "41S-101",
+                "ERC-1363 Callback Unauthenticated",
+                Some("CWE-346"),
+            )),
+            VulnerabilityCategory::ERC7201NamespaceMismatch => Some(SwcId::new(
+                "41S-102",
+                "ERC-7201 Namespace Slot Mismatch",
+                Some("CWE-665"),
+            )),
+            VulnerabilityCategory::TransientStateNotCleared => Some(SwcId::new(
+                "41S-103",
+                "Transient State Not Cleared",
+                Some("CWE-459"),
+            )),
+            VulnerabilityCategory::EIP7825GasCapExceeded => Some(SwcId::new(
+                "41S-104",
+                "EIP-7825 Transaction Gas Cap Exceeded",
+                Some("CWE-400"),
+            )),
 
             // Info/Quality categories (no standard SWC)
             VulnerabilityCategory::GasOptimization
@@ -1282,9 +1361,9 @@ impl VulnerabilityRule {
         multiline: bool,
     ) -> Result<Self, regex::Error> {
         let pattern = if multiline {
-            Regex::new(&format!("(?s){}", pattern))?
+            deferred_compile::regex(&format!("(?s){}", pattern))?
         } else {
-            Regex::new(pattern)?
+            deferred_compile::regex(pattern)?
         };
 
         Ok(VulnerabilityRule {
@@ -1326,6 +1405,12 @@ impl VulnerabilityRule {
 /// Rules intentionally removed due to false-positive history are documented inline with
 /// `// REMOVED:` comments explaining why.
 pub fn create_vulnerability_rules() -> Vec<VulnerabilityRule> {
+    // Same rules, same order; the regexes are compiled on several threads at once.
+    deferred_compile::build_rules(build_vulnerability_rules)
+}
+
+/// Rule definitions for [`create_vulnerability_rules`].
+fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
     vec![
         // --- Reentrancy Rules ---
         VulnerabilityRule::new(
@@ -1358,7 +1443,11 @@ pub fn create_vulnerability_rules() -> Vec<VulnerabilityRule> {
         VulnerabilityRule::new(
             VulnerabilityCategory::AccessControl,
             VulnerabilitySeverity::Critical,
-            r"function\s+(set|update|change|modify|withdraw|transfer|mint|burn|pause|unpause|destroy|kill|upgrade|initialize)\w*\([^)]*\)\s+(external|public)",
+            // `set` needs a word boundary in mixedCase terms: `setOwner`, `set_fee`, `set(`
+            // and `setup` are setters, but a bare `set\w*` also matched `settle()`,
+            // `settlement()` and `setoff()` -- English words that merely begin with "set".
+            // The other verbs keep `\w*` (`withdrawAll`, `withdrawall`, `mintTo`, ...).
+            r"function\s+(set(?:up\w*|[A-Z_0-9]\w*)?|(?:update|change|modify|withdraw|transfer|mint|burn|pause|unpause|destroy|kill|upgrade|initialize)\w*)\([^)]*\)\s+(external|public)",
             "Missing Access Control on State-Changing Function".to_string(),
             "Critical state-changing function without access control modifier".to_string(),
             "Add access control modifiers (onlyOwner, onlyRole, etc.) to protect critical functions".to_string(),
@@ -3566,6 +3655,22 @@ impl VulnerabilityCategory {
             VulnerabilityCategory::ERC7579UnrestrictedExecutor => {
                 "ERC-7579 Unrestricted Executor Dispatch"
             }
+            VulnerabilityCategory::UniswapV4UnlockCallbackUnprotected => {
+                "Uniswap v4 Unprotected unlockCallback"
+            }
+            VulnerabilityCategory::P256PrecompileUncheckedResult => {
+                "P-256 Precompile Unchecked Result"
+            }
+            VulnerabilityCategory::PythUnsafePriceRead => "Pyth Unsafe Price Read",
+            VulnerabilityCategory::PermitFrontRunDoS => "Permit Front-Run Denial of Service",
+            VulnerabilityCategory::LayerZeroComposeUnvalidated => "LayerZero lzCompose Unvalidated",
+            VulnerabilityCategory::ERC7540UnauthorizedRequest => "ERC-7540 Unauthorized Request",
+            VulnerabilityCategory::ERC1363CallbackUnauthenticated => {
+                "ERC-1363 Callback Unauthenticated"
+            }
+            VulnerabilityCategory::ERC7201NamespaceMismatch => "ERC-7201 Namespace Slot Mismatch",
+            VulnerabilityCategory::TransientStateNotCleared => "Transient State Not Cleared",
+            VulnerabilityCategory::EIP7825GasCapExceeded => "EIP-7825 Transaction Gas Cap Exceeded",
         }
     }
 }
@@ -3574,6 +3679,12 @@ impl VulnerabilityCategory {
 /// Pre-0.8 contracts get arithmetic overflow/underflow rules, older versions get
 /// additional known compiler bug checks, and cross-version attack patterns are added.
 pub fn create_version_specific_rules(version: &CompilerVersion) -> Vec<VulnerabilityRule> {
+    // Same rules, same order; the regexes are compiled on several threads at once.
+    deferred_compile::build_rules(|| build_version_specific_rules(version))
+}
+
+/// Rule definitions for [`create_version_specific_rules`].
+fn build_version_specific_rules(version: &CompilerVersion) -> Vec<VulnerabilityRule> {
     let mut rules = Vec::new();
 
     // Add compiler version warnings and known vulnerabilities
@@ -4210,11 +4321,16 @@ fn add_cross_version_attacks(rules: &mut Vec<VulnerabilityRule>, version: &Compi
     rules.push(
         VulnerabilityRule::new(
             VulnerabilityCategory::StateVariable,
-            VulnerabilitySeverity::Critical,
+            // Medium, not Critical. The pattern proves only that the contract is
+            // upgradeable and (after the scanner's context filter) keeps sequential state
+            // with neither a `__gap` nor ERC-7201 namespaced storage. That is a layout
+            // hazard for a FUTURE upgrade, not an exploitable defect in this code; ranking
+            // it alongside reentrancy and unprotected selfdestruct buried real findings.
+            VulnerabilitySeverity::Medium,
             r"contract\s+\w+.*is.*Initializable",
             "Storage Collision in Upgradeable Contracts".to_string(),
-            "Upgradeable contracts are vulnerable to storage collision attacks".to_string(),
-            "Use storage gaps and careful variable ordering in upgradeable contracts".to_string(),
+            "Upgradeable contract keeps sequentially laid-out state with no storage gap or ERC-7201 namespace; a later version or a changed base contract can shift slots and corrupt state".to_string(),
+            "Reserve a `__gap`, or move state into an ERC-7201 namespaced struct (`@custom:storage-location erc7201:<id>`); never reorder or insert variables between upgrades".to_string(),
             false,
         )
         .unwrap(),
@@ -4279,4 +4395,173 @@ fn add_cross_version_attacks(rules: &mut Vec<VulnerabilityRule>, version: &Compi
 
     // REMOVED: Duplicate and too broad - catches ANY tx.origin reference including
     // safe reads. The specific require(tx.origin ==) rules handle real auth issues.
+}
+
+/// Parallel compilation of rule regexes.
+///
+/// Compiling the rule sets is the scanner's dominant fixed start-up cost (hundreds of
+/// milliseconds of CPU before the first file is looked at), and the rule builders are
+/// long literal lists of `VulnerabilityRule::new(..)` calls that compile one regex after
+/// another on a single thread. `build_rules` runs such a builder in *deferred* mode:
+/// `VulnerabilityRule::new` hands out a cheap, uniquely tagged placeholder regex and
+/// records the real pattern source; afterwards all recorded sources are compiled
+/// concurrently and swapped in. Rule order, rule text and the compiled patterns are
+/// exactly what the sequential path produces.
+///
+/// Plain scoped OS threads are used rather than rayon on purpose: the master rule set is
+/// initialised inside a `Lazy` from a rayon worker, and a rayon-based wait could steal an
+/// unrelated job that touches the same `Lazy` re-entrantly.
+mod deferred_compile {
+    use super::VulnerabilityRule;
+    use regex::Regex;
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// `Some(sources)` while a builder runs in deferred mode on this thread.
+        static PENDING: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+
+    /// Marker prefix of placeholder patterns. Starts with NUL so it cannot collide with
+    /// a real rule pattern.
+    const TAG: &str = "\u{0}41S_DEFERRED_";
+
+    /// Compile `source` now, or — in deferred mode — record it and return a placeholder
+    /// whose text encodes the index of the recorded source.
+    pub(super) fn regex(source: &str) -> Result<Regex, regex::Error> {
+        let placeholder = PENDING.with(|pending| {
+            pending.borrow_mut().as_mut().map(|sources| {
+                sources.push(source.to_string());
+                format!("{TAG}{}", sources.len() - 1)
+            })
+        });
+        match placeholder {
+            Some(tagged) => Regex::new(&tagged),
+            None => Regex::new(source),
+        }
+    }
+
+    /// Leaves deferred mode even if the builder panics.
+    struct ExitDeferredMode;
+    impl Drop for ExitDeferredMode {
+        fn drop(&mut self) {
+            PENDING.with(|pending| *pending.borrow_mut() = None);
+        }
+    }
+
+    pub(super) fn build_rules<F>(build: F) -> Vec<VulnerabilityRule>
+    where
+        F: Fn() -> Vec<VulnerabilityRule>,
+    {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
+        let already_deferred = PENDING.with(|pending| pending.borrow().is_some());
+        if workers < 2 || already_deferred {
+            return build();
+        }
+
+        let (mut rules, sources) = {
+            PENDING.with(|pending| *pending.borrow_mut() = Some(Vec::new()));
+            let _exit = ExitDeferredMode;
+            let rules = build();
+            let sources = PENDING
+                .with(|pending| pending.borrow_mut().take())
+                .unwrap_or_default();
+            (rules, sources)
+        };
+
+        // Striped split keeps the per-thread load even when expensive patterns cluster.
+        let mut compiled: Vec<Option<Result<Regex, regex::Error>>> =
+            (0..sources.len()).map(|_| None).collect();
+        let workers = workers.min(sources.len().max(1));
+        std::thread::scope(|scope| {
+            let sources = &sources;
+            let handles: Vec<_> = (0..workers)
+                .map(|w| {
+                    scope.spawn(move || {
+                        (w..sources.len())
+                            .step_by(workers)
+                            .map(|i| (i, Regex::new(&sources[i])))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            for handle in handles {
+                match handle.join() {
+                    Ok(results) => {
+                        for (i, result) in results {
+                            compiled[i] = Some(result);
+                        }
+                    }
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+        });
+
+        for rule in &mut rules {
+            let Some(index) = rule
+                .pattern
+                .as_str()
+                .strip_prefix(TAG)
+                .and_then(|n| n.parse::<usize>().ok())
+            else {
+                continue; // built with an already-compiled regex
+            };
+            match compiled.get(index).and_then(|slot| slot.as_ref()) {
+                Some(Ok(regex)) => rule.pattern = regex.clone(),
+                // The sequential path surfaces an invalid pattern as `Err` from
+                // `VulnerabilityRule::new`, which every built-in builder unwraps.
+                Some(Err(err)) => panic!("invalid rule pattern {:?}: {err}", sources[index]),
+                None => panic!("deferred rule pattern #{index} was never recorded"),
+            }
+        }
+        rules
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use crate::parser::CompilerVersion;
+
+        /// The parallel builders must yield exactly the sequential rule sets.
+        #[test]
+        fn parallel_build_matches_sequential_build() {
+            let describe = |rules: &[super::VulnerabilityRule]| -> Vec<String> {
+                rules
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "{:?}|{:?}|{}|{}|{}|{}|{}",
+                            r.category,
+                            r.severity,
+                            r.pattern.as_str(),
+                            r.title,
+                            r.description,
+                            r.recommendation,
+                            r.multiline
+                        )
+                    })
+                    .collect()
+            };
+            let parallel = super::super::create_vulnerability_rules();
+            let sequential = super::super::build_vulnerability_rules();
+            assert!(parallel.len() > 100);
+            assert_eq!(describe(&parallel), describe(&sequential));
+            assert!(parallel
+                .iter()
+                .all(|r| !r.pattern.as_str().starts_with(super::TAG)));
+
+            for version in [
+                CompilerVersion::V04,
+                CompilerVersion::V05,
+                CompilerVersion::V06,
+                CompilerVersion::V07,
+                CompilerVersion::V08,
+            ] {
+                let parallel = super::super::create_version_specific_rules(&version);
+                let sequential = super::super::build_version_specific_rules(&version);
+                assert_eq!(describe(&parallel), describe(&sequential));
+            }
+        }
+    }
 }

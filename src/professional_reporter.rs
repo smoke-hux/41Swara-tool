@@ -133,7 +133,11 @@ impl ProfessionalReporter {
             impact,
             proof_of_concept,
             recommended_mitigation,
-            tools_used: "41Swara Smart Contract Scanner v0.9.0".to_string(),
+            tools_used: concat!(
+                "41Swara Smart Contract Scanner v",
+                env!("CARGO_PKG_VERSION")
+            )
+            .to_string(),
             line_number,
             code_snippet,
             category,
@@ -660,7 +664,7 @@ function {}(string memory data) external {{
 **Audited By:** {}
 **Audit Period:** {} - {}
 **Report Generated:** {}
-**Scanner Version:** 41Swara Smart Contract Scanner v1.0
+**Scanner Version:** 41Swara Smart Contract Scanner v{}
 
 ---
 
@@ -672,7 +676,8 @@ This report contains the findings from a comprehensive security analysis of the 
             self.audit_info.auditor,
             self.audit_info.start_date,
             self.audit_info.end_date,
-            Utc::now().format("%B %d, %Y")
+            Utc::now().format("%B %d, %Y"),
+            env!("CARGO_PKG_VERSION")
         )
     }
 

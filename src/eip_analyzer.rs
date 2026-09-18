@@ -788,6 +788,12 @@ impl EIPAnalyzer {
     /// feature usage and a successful return after signature verification are not
     /// evidence of a vulnerability.
     fn has_actionable_evidence(&self, code: &str, rule: &str, mat: &regex::Match<'_>) -> bool {
+        if matches!(rule, "EIP721-001" | "EIP1155-001") {
+            return Self::receiver_hook_is_reentrancy_surface(code, mat);
+        }
+        if rule == "EIP1822-001" {
+            return Self::authorize_upgrade_hook_is_unguarded(mat.as_str());
+        }
         if !matches!(rule, "EIP4337-001" | "EIP4337-003" | "EIP1153-002") {
             return true;
         }
@@ -851,6 +857,154 @@ impl EIPAnalyzer {
             "EIP1153-002" => Self::has_uncleared_transient_lock(code, mat.start(), body),
             _ => true,
         }
+    }
+
+    /// The UUPS rule matches `function _authorizeUpgrade(..) <anything> { .. }` over the
+    /// whole file, which is wrong in two ways that only local evidence can settle:
+    ///
+    /// * `function _authorizeUpgrade(address) internal virtual;` -- the abstract hook in
+    ///   `UUPSUpgradeable` itself. `<anything>` (`[^{]*`) runs over the `;` and on to the
+    ///   next function's brace. A body-less declaration cannot be unguarded; it is what
+    ///   FORCES every inheritor to write the guard.
+    /// * a hook that IS guarded -- a modifier on its header, or a caller check in its body.
+    ///
+    /// What remains is the real bug: a hook with a body and no authorization in it,
+    /// e.g. `function _authorizeUpgrade(address) internal override {}`.
+    fn authorize_upgrade_hook_is_unguarded(matched: &str) -> bool {
+        let Some(open) = matched.find('{') else {
+            return false;
+        };
+        let (header, body) = matched.split_at(open);
+        if header.contains(';') {
+            return false; // prototype; the brace belongs to a later function
+        }
+        // Anything on the header after the parameter list that is not a Solidity keyword
+        // is a modifier invocation (`onlyOwner`, `onlyRole(UPGRADER)`, `requiresAuth`...),
+        // whether it is defined in this file or inherited.
+        let after_params = header.find(')').map_or("", |close| &header[close + 1..]);
+        static OVERRIDE_LIST: Lazy<Regex> =
+            Lazy::new(|| Regex::new(r"\boverride\s*\([^)]*\)").unwrap());
+        let after_params = OVERRIDE_LIST.replace_all(after_params, " ");
+        let has_modifier = after_params
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .filter(|t| !t.is_empty() && !t.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            .any(|t| {
+                !matches!(
+                    t,
+                    "internal"
+                        | "private"
+                        | "public"
+                        | "external"
+                        | "virtual"
+                        | "override"
+                        | "view"
+                        | "pure"
+                        | "payable"
+                        | "returns"
+                )
+            });
+        if has_modifier {
+            return false;
+        }
+        static CALLER_CHECK: Lazy<Regex> = Lazy::new(|| {
+            Regex::new(r"msg\.sender|_msgSender\s*\(|_check\w*\s*\(|\bhasRole\s*\(|\brequire\s*\(|\brevert\b|\bonly\w+\s*\(").unwrap()
+        });
+        !CALLER_CHECK.is_match(body)
+    }
+
+    /// The ERC-721/1155 callback rules match the bare identifier `onERC721Received` /
+    /// `onERC1155[Batch]Received`, which appears in three very different shapes:
+    ///
+    /// 1. `this.onERC721Received.selector` -- a constant. Nothing is called.
+    /// 2. `function onERC721Received(...) { ... }` -- this contract is the RECEIVER. The
+    ///    hook is a reentrancy surface only if it does something when invoked. A hook
+    ///    that merely guards and returns the selector (OpenZeppelin `ERC721Holder`,
+    ///    `ERC1155Holder`, `Governor`) has no state to corrupt and makes no calls.
+    /// 3. `IERC721Receiver(to).onERC721Received(...)` -- this contract calls OUT to an
+    ///    untrusted receiver. That is the surface the rule exists for; always kept.
+    ///
+    /// A hook that writes state or makes an external call (NFT staking via the receive
+    /// hook, wrappers that mint on receipt) is kept: that is exactly where a malicious
+    /// token contract can drive the receiver.
+    fn receiver_hook_is_reentrancy_surface(code: &str, mat: &regex::Match<'_>) -> bool {
+        // The 721 pattern has a `safeTransferFrom.*onERC721Received` alternative; a match
+        // beginning at the call name is a call site by construction.
+        if !mat.as_str().starts_with("on") {
+            return true;
+        }
+        if code[mat.end()..].trim_start().starts_with(".selector") {
+            return false;
+        }
+        let before = code[..mat.start()].trim_end();
+        let is_definition = before.ends_with("function")
+            && before[..before.len() - "function".len()]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        if !is_definition {
+            return true;
+        }
+        let rest = &code[mat.end()..];
+        let Some(terminator) = rest.find(['{', ';']) else {
+            return false;
+        };
+        if rest.as_bytes()[terminator] == b';' {
+            // Interface / abstract prototype: no body, nothing to re-enter.
+            return false;
+        }
+        let open = mat.end() + terminator;
+        let Some(close) = closing_delimiter(code, open, b'{', b'}') else {
+            return true;
+        };
+        let body = &code[open + 1..close];
+
+        static STATE_WRITE: Lazy<Regex> = Lazy::new(|| {
+            // `=` that is not part of `==`, `!=`, `<=`, `>=`; compound forms (`+=`) count.
+            Regex::new(r"(?:^|[^=!<>])=(?:[^=]|$)|\+\+|--|\bdelete\b|\.\s*(?:push|pop)\s*\(")
+                .unwrap()
+        });
+        // Any call other than the guard vocabulary: internal helpers may write state,
+        // member calls hand control elsewhere. `_executor()`-style getters inside a guard
+        // condition are calls too, so only statements outside `if`/`require` are judged.
+        static CALL: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b[A-Za-z_$][\w$]*\s*\(").unwrap());
+
+        for statement in body.split(';') {
+            let statement = statement.trim().trim_start_matches(['}', '{']).trim();
+            if statement.is_empty() {
+                continue;
+            }
+            if STATE_WRITE.is_match(statement) {
+                return true;
+            }
+            let is_guard_or_exit = ["return", "revert", "require", "assert", "if", "emit"]
+                .iter()
+                .any(|kw| {
+                    statement.starts_with(kw)
+                        && statement[kw.len()..]
+                            .chars()
+                            .next()
+                            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+                });
+            if !is_guard_or_exit && CALL.is_match(statement) {
+                return true;
+            }
+            // `if (cond) doSomething()` -- a call hidden behind a guard keyword.
+            if statement.starts_with("if") {
+                let after_condition = statement
+                    .find('(')
+                    .and_then(|open| closing_delimiter(statement, open, b'(', b')'))
+                    .map_or("", |close| &statement[close + 1..]);
+                let tail = after_condition.trim().trim_start_matches('{').trim();
+                if !tail.is_empty()
+                    && !tail.starts_with("revert")
+                    && !tail.starts_with("return")
+                    && CALL.is_match(tail)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn has_uncleared_transient_lock(code: &str, offset: usize, body: &str) -> bool {
@@ -1034,6 +1188,33 @@ mod tests {
             .into_iter()
             .filter(|finding| finding.swc_id.as_ref().is_some_and(|id| id.id == rule))
             .collect()
+    }
+
+    #[test]
+    fn uups_hook_is_reported_only_when_it_has_a_body_and_no_guard() {
+        use super::EIPAnalyzer;
+        // The abstract hook: no body. The pattern's `[^{]*` used to run over the `;` to
+        // the next function's brace and report the declaration.
+        assert!(!EIPAnalyzer::authorize_upgrade_hook_is_unguarded(
+            "function _authorizeUpgrade(address newImplementation) internal virtual;\n\n    function _checkProxy() internal view virtual {\n        x;\n    }"
+        ));
+        // Guarded by a modifier (in-file or inherited), with or without an override list.
+        for guarded in [
+            "function _authorizeUpgrade(address) internal override onlyOwner {}",
+            "function _authorizeUpgrade(address impl) internal virtual override(UUPSUpgradeable) onlyRole(UPGRADER_ROLE) {}",
+            "function _authorizeUpgrade(address) internal override requiresAuth {}",
+            "function _authorizeUpgrade(address) internal override {\n require(msg.sender == admin);\n}",
+            "function _authorizeUpgrade(address) internal view override {\n _checkOwner();\n}",
+        ] {
+            assert!(!EIPAnalyzer::authorize_upgrade_hook_is_unguarded(guarded), "{guarded}");
+        }
+        // The canonical bug.
+        for open in [
+            "function _authorizeUpgrade(address) internal override {}",
+            "function _authorizeUpgrade(address newImplementation) internal virtual override(UUPSUpgradeable) {\n emit Upgrading(newImplementation);\n}",
+        ] {
+            assert!(EIPAnalyzer::authorize_upgrade_hook_is_unguarded(open), "{open}");
+        }
     }
 
     #[test]

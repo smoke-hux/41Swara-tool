@@ -347,10 +347,13 @@ impl ProjectScanner {
         // Handle different import formats
         if import_statement.contains(" from ") {
             if let Some(start) = import_statement.find('{') {
-                if let Some(end) = import_statement.find('}') {
-                    let imports = &import_statement[start + 1..end];
+                // Search for the closing brace *after* the opening one. Looking for the
+                // first `}` anywhere panicked ("byte range starts at 15 but ends at 7") on
+                // malformed input such as `import } from { "x";`.
+                let rest = &import_statement[start + 1..];
+                if let Some(end) = rest.find('}') {
                     // Return first imported item for simplicity
-                    return imports.split(',').next().map(|s| s.trim().to_string());
+                    return rest[..end].split(',').next().map(|s| s.trim().to_string());
                 }
             }
         } else if import_statement.contains('"') || import_statement.contains("'") {
@@ -455,7 +458,13 @@ impl ProjectScanner {
         }
 
         // Sort by severity score (descending)
-        hotspots.sort_by(|a, b| b.severity_score.partial_cmp(&a.severity_score).unwrap());
+        // `total_cmp` cannot panic on NaN; the path tie-break keeps the order stable, since
+        // `self.contracts` is a HashMap and equal scores otherwise surface in random order.
+        hotspots.sort_by(|a, b| {
+            b.severity_score
+                .total_cmp(&a.severity_score)
+                .then_with(|| a.file.cmp(&b.file))
+        });
 
         hotspots
     }
@@ -608,5 +617,33 @@ mod skip_regression_tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod robustness_tests {
+    use super::*;
+
+    /// `import } from { "x";` used to panic with "byte range starts at 15 but ends at 7":
+    /// the closing brace was searched from the start of the line, not after the opening one.
+    #[test]
+    fn malformed_import_braces_do_not_panic() {
+        let scanner = ProjectScanner::new(PathBuf::from("."), false);
+        assert_eq!(
+            scanner.extract_imported_contract("import } from { \"./x.sol\";"),
+            None
+        );
+        assert_eq!(
+            scanner.extract_imported_contract("import {A, B} from \"./x.sol\";"),
+            Some("A".to_string())
+        );
+        assert_eq!(
+            scanner.extract_imported_contract("import { from \"./x.sol\";"),
+            None
+        );
+        assert_eq!(
+            scanner.extract_imported_contract("import {日本, B} from \"./x.sol\";"),
+            Some("日本".to_string())
+        );
     }
 }

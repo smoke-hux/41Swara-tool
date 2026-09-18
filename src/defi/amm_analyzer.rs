@@ -4,7 +4,18 @@
 //! Decentralized Exchanges including Uniswap, Curve, and Balancer patterns.
 
 use crate::vulnerabilities::{Vulnerability, VulnerabilityCategory, VulnerabilitySeverity};
+use once_cell::sync::Lazy;
 use regex::Regex;
+
+/// Large-swap call patterns, compiled once per process instead of once per scanned file.
+/// Order is significant: findings are emitted pattern-major, line-minor.
+static LARGE_SWAP_PATTERNS: Lazy<[Regex; 3]> = Lazy::new(|| {
+    [
+        Regex::new(r"swapExactTokensForTokens\([^)]*\)").unwrap(),
+        Regex::new(r"swapTokensForExactTokens\([^)]*\)").unwrap(),
+        Regex::new(r"swapExactETHForTokens\([^)]*\)").unwrap(),
+    ]
+});
 
 /// AMM-specific vulnerability analyzer
 pub struct AMMAnalyzer {
@@ -262,14 +273,7 @@ impl AMMAnalyzer {
         let mut vulnerabilities = Vec::new();
 
         // Look for large swap patterns without protection
-        let large_swap_patterns = [
-            r"swapExactTokensForTokens\([^)]*\)",
-            r"swapTokensForExactTokens\([^)]*\)",
-            r"swapExactETHForTokens\([^)]*\)",
-        ];
-
-        for pattern in large_swap_patterns {
-            let regex = Regex::new(pattern).unwrap();
+        for regex in LARGE_SWAP_PATTERNS.iter() {
             for (idx, line) in content.lines().enumerate() {
                 if regex.is_match(line) {
                     // Check if the swap is protected
