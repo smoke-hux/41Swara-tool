@@ -407,6 +407,23 @@ fn is_assigned(body: &str, ident: &str) -> bool {
             // Not a `>=` / `<=` / `!=` whose operator char we already passed.
             return true;
         }
+        // Yul assignment inside `assembly { ... }`: `valid := ...`, `ok, ret := call(...)`.
+        // Named returns written this way are the norm in low-level helpers (OpenZeppelin
+        // P256, Arrays, Address) and were reported as never assigned.
+        if chars[idx] == ':' && idx + 1 < chars.len() && chars[idx + 1] == '=' {
+            return true;
+        }
+        if chars[idx] == ',' {
+            let mut scan = idx;
+            while scan < chars.len()
+                && (chars[scan] == ',' || chars[scan].is_whitespace() || is_ident_char(chars[scan]))
+            {
+                scan += 1;
+            }
+            if scan + 1 < chars.len() && chars[scan] == ':' && chars[scan + 1] == '=' {
+                return true;
+            }
+        }
         // Tuple destructuring: the identifier sits inside `(...)` followed by `=`.
         if chars[idx] == ',' || chars[idx] == ')' {
             let mut scan = idx;
@@ -642,6 +659,35 @@ mod tests {
             }
         }"#;
         assert!(!categories(src).contains(&VulnerabilityCategory::UnassignedNamedReturn));
+    }
+
+    #[test]
+    fn yul_assignment_counts_as_assigned() {
+        let single = r#"
+contract A {
+    function verify(bytes memory input) internal view returns (bool valid) {
+        assembly {
+            let ok := staticcall(gas(), 0x100, add(input, 0x20), 0xa0, 0x00, 0x20)
+            valid := and(ok, eq(returndatasize(), 0x20))
+        }
+    }
+}"#;
+        assert!(!categories(single).contains(&VulnerabilityCategory::UnassignedNamedReturn));
+        let tuple = r#"
+contract A {
+    function pair() internal pure returns (uint256[] memory array1, uint256[] memory array2) {
+        assembly ("memory-safe") {
+            array1 := mload(0x40)
+            array2 := add(array1, 0x40)
+        }
+    }
+    function multi() internal pure returns (uint256 a, uint256 b) {
+        assembly {
+            a, b := f()
+        }
+    }
+}"#;
+        assert!(!categories(tuple).contains(&VulnerabilityCategory::UnassignedNamedReturn));
     }
 
     #[test]

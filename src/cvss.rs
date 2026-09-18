@@ -437,6 +437,17 @@ pub fn severity_to_cvss(severity: &VulnerabilitySeverity) -> CvssVector {
 /// Enrich a list of vulnerabilities with CVSS scores and vector strings.
 pub fn enrich_with_cvss(vulnerabilities: &mut [Vulnerability]) {
     for vuln in vulnerabilities.iter_mut() {
+        // Version membership and syntax candidates do not establish exploit
+        // impact. Preserve upstream severity in their text without inventing a
+        // category-wide CVSS vector for an unconfirmed compiler advisory.
+        if vuln.category == VulnerabilityCategory::CompilerBug
+            && (vuln.title.starts_with("Compiler advisories for ")
+                || vuln.title.starts_with("Compiler trigger candidate: "))
+        {
+            vuln.cvss_score = None;
+            vuln.cvss_vector = None;
+            continue;
+        }
         let vector =
             category_to_cvss(&vuln.category).unwrap_or_else(|| severity_to_cvss(&vuln.severity));
         vuln.cvss_score = Some(vector.calculate_base_score());

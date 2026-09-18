@@ -1155,13 +1155,14 @@ fn test_cvss_vector_format() {
 // =========================================================================
 
 #[test]
-fn test_json_output_version_0_11() {
+fn test_json_output_version_matches_crate() {
     let output = scan_file("tests/contracts/reentrancy/classic_reentrancy.sol");
     let parsed: serde_json::Value = serde_json::from_str(&output).unwrap_or_default();
     let version = parsed["version"].as_str().unwrap_or("");
+    let expected = env!("CARGO_PKG_VERSION");
     assert_eq!(
-        version, "0.11.0",
-        "Scanner version in JSON should be 0.11.0, got '{version}'"
+        version, expected,
+        "Scanner version in JSON should be {expected}, got '{version}'"
     );
 }
 
@@ -1262,5 +1263,737 @@ fn test_2026_smart_account_mitigations_suppressed() {
     assert!(
         !joined.contains("executeFromExecutor() Without Installed-Module Gate"),
         "Gated executeFromExecutor() should suppress 41S-092; got:\n{joined}"
+    );
+}
+
+// =========================================================================
+// detections_2026: September-2026 modern-standard detections (41S-095 .. 41S-104)
+//
+// One vulnerable fixture and one safe twin per rule, under
+// tests/contracts/modern/d2026/. Every rule is asserted in both directions, and the
+// assertions are on (category, severity) pairs rather than titles so a reworded
+// title cannot silently turn a test into a no-op.
+// =========================================================================
+
+/// `(category, severity)` of every finding in a JSON scan result.
+fn d2026_findings(output: &str) -> Vec<(String, String)> {
+    let parsed: serde_json::Value = serde_json::from_str(output).unwrap_or_default();
+    parsed["results"]
+        .as_array()
+        .map(|results| {
+            results
+                .iter()
+                .flat_map(|r| r["vulnerabilities"].as_array())
+                .flatten()
+                .filter_map(|v| {
+                    Some((
+                        v["category"].as_str()?.to_string(),
+                        v["severity"].as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+const D2026_CATEGORIES: [&str; 10] = [
+    "UniswapV4UnlockCallbackUnprotected",
+    "P256PrecompileUncheckedResult",
+    "PythUnsafePriceRead",
+    "PermitFrontRunDoS",
+    "LayerZeroComposeUnvalidated",
+    "ERC7540UnauthorizedRequest",
+    "ERC1363CallbackUnauthenticated",
+    "ERC7201NamespaceMismatch",
+    "TransientStateNotCleared",
+    "EIP7825GasCapExceeded",
+];
+
+/// Asserts the fixture yields exactly `expected` findings (as severities, in any
+/// order) in `category`, and nothing in any *other* detections_2026 category.
+fn assert_d2026(fixture: &str, category: &str, expected: &[&str]) {
+    let path = format!("tests/contracts/modern/d2026/{fixture}");
+    let findings = d2026_findings(&scan_file(&path));
+
+    let mut got: Vec<&str> = findings
+        .iter()
+        .filter(|(cat, _)| cat == category)
+        .map(|(_, sev)| sev.as_str())
+        .collect();
+    got.sort_unstable();
+    let mut want = expected.to_vec();
+    want.sort_unstable();
+    assert_eq!(
+        got, want,
+        "{fixture}: unexpected {category} findings; all findings: {findings:?}"
+    );
+
+    let strays: Vec<&(String, String)> = findings
+        .iter()
+        .filter(|(cat, _)| cat != category && D2026_CATEGORIES.contains(&cat.as_str()))
+        .collect();
+    assert!(
+        strays.is_empty(),
+        "{fixture}: other detections_2026 rules fired: {strays:?}"
+    );
+}
+
+#[test]
+fn test_d2026_095_v4_unlock_callback() {
+    let cat = "UniswapV4UnlockCallbackUnprotected";
+    assert_d2026("095_unlock_callback_vuln.sol", cat, &["Critical"]);
+    // In-file `onlyPoolManager` modifier, and a guard factored into a helper.
+    assert_d2026("095_unlock_callback_safe.sol", cat, &[]);
+}
+
+#[test]
+fn test_d2026_096_p256_precompile_result() {
+    let cat = "P256PrecompileUncheckedResult";
+    // One Solidity-level and one Yul call site.
+    assert_d2026(
+        "096_p256_precompile_vuln.sol",
+        cat,
+        &["Critical", "Critical"],
+    );
+    // Includes a modexp call that uses 0x100 as a memory offset, not a target.
+    assert_d2026("096_p256_precompile_safe.sol", cat, &[]);
+}
+
+#[test]
+fn test_d2026_097_pyth_unsafe_price() {
+    let cat = "PythUnsafePriceRead";
+    assert_d2026("097_pyth_unsafe_vuln.sol", cat, &["High"]);
+    assert_d2026("097_pyth_conf_vuln.sol", cat, &["Medium"]);
+    // getPriceUnsafe WITH a publishTime bound and a conf bound.
+    assert_d2026("097_pyth_unsafe_safe.sol", cat, &[]);
+}
+
+#[test]
+fn test_d2026_098_permit_front_run_dos() {
+    let cat = "PermitFrontRunDoS";
+    assert_d2026("098_permit_dos_vuln.sol", cat, &["Medium"]);
+    // try/catch, and the allowance-fallback variant.
+    assert_d2026("098_permit_dos_safe.sol", cat, &[]);
+}
+
+#[test]
+fn test_d2026_099_lz_compose() {
+    let cat = "LayerZeroComposeUnvalidated";
+    // No check at all (Critical) + endpoint-only, `_from` never read (High).
+    assert_d2026("099_lz_compose_vuln.sol", cat, &["Critical", "High"]);
+    assert_d2026("099_lz_compose_safe.sol", cat, &[]);
+}
+
+#[test]
+fn test_d2026_100_erc7540_request() {
+    let cat = "ERC7540UnauthorizedRequest";
+    assert_d2026(
+        "100_erc7540_request_vuln.sol",
+        cat,
+        &["Critical", "Critical"],
+    );
+    // Inline owner/operator check, and a check inside a helper whose parameter
+    // is not called `owner`.
+    assert_d2026("100_erc7540_request_safe.sol", cat, &[]);
+}
+
+#[test]
+fn test_d2026_101_erc1363_callback() {
+    let cat = "ERC1363CallbackUnauthenticated";
+    assert_d2026("101_erc1363_callback_vuln.sol", cat, &["High"]);
+    // require(msg.sender == token); credit keyed by msg.sender; log-only; ack-only.
+    assert_d2026("101_erc1363_callback_safe.sol", cat, &[]);
+}
+
+#[test]
+fn test_d2026_102_erc7201_namespace() {
+    let cat = "ERC7201NamespaceMismatch";
+    // Wrong literal (High) + formula without the mask (Medium).
+    assert_d2026("102_erc7201_mismatch_vuln.sol", cat, &["High", "Medium"]);
+    // Correct literals (ERC-7201 reference vector, OZ Initializable), a complete
+    // formula, and an annotation followed only by a role id and a typehash.
+    assert_d2026("102_erc7201_mismatch_safe.sol", cat, &[]);
+}
+
+#[test]
+fn test_d2026_103_transient_not_cleared() {
+    let cat = "TransientStateNotCleared";
+    assert_d2026(
+        "103_transient_not_cleared_vuln.sol",
+        cat,
+        &["Medium", "Medium"],
+    );
+    // Reset after `_;`, `delete`, `= 0`, and the save/restore nested-context pattern.
+    assert_d2026("103_transient_not_cleared_safe.sol", cat, &[]);
+}
+
+#[test]
+fn test_d2026_104_eip7825_gas_cap() {
+    let cat = "EIP7825GasCapExceeded";
+    // Unsatisfiable gasleft() guard via a constant (High) + 25e6 forward (Low).
+    assert_d2026("104_gas_cap_vuln.sol", cat, &["High", "Low"]);
+    // Thresholds under the cap; a 50M constant that is not a gas amount.
+    assert_d2026("104_gas_cap_safe.sol", cat, &[]);
+}
+
+#[test]
+fn test_d2026_rule_ids_are_stable() {
+    let output = scan_file("tests/contracts/modern/d2026/095_unlock_callback_vuln.sol");
+    let parsed: serde_json::Value = serde_json::from_str(&output).unwrap_or_default();
+    let ids: Vec<String> = parsed["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|r| r["vulnerabilities"].as_array())
+        .flatten()
+        .filter(|v| v["category"] == "UniswapV4UnlockCallbackUnprotected")
+        .filter_map(|v| v["swc_id"]["id"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(ids, vec!["41S-095".to_string()], "output: {output}");
+}
+
+#[test]
+fn test_d2026_corpus_twins() {
+    // The four classics promoted to the benchmark corpus: the vulnerable file must
+    // report its EXPECT category, the clean twin must report no detections_2026
+    // category at all.
+    for (vuln, clean, category) in [
+        (
+            "16_v4_unlock_callback.sol",
+            "20_v4_safe_callback.sol",
+            "UniswapV4UnlockCallbackUnprotected",
+        ),
+        (
+            "17_p256_precompile_unchecked.sol",
+            "21_p256_result_validated.sol",
+            "P256PrecompileUncheckedResult",
+        ),
+        (
+            "18_lz_compose_unvalidated.sol",
+            "22_lz_composer_validated.sol",
+            "LayerZeroComposeUnvalidated",
+        ),
+        (
+            "19_erc7540_unauthorized_request.sol",
+            "23_erc7540_authorized_request.sol",
+            "ERC7540UnauthorizedRequest",
+        ),
+    ] {
+        let vuln_path = format!("tests/corpus/vuln/{vuln}");
+        let source = fs::read_to_string(&vuln_path).expect("corpus file");
+        assert!(
+            source.contains(&format!("// EXPECT: {category}")),
+            "{vuln} must declare its expectation"
+        );
+        let found = d2026_findings(&scan_file(&vuln_path));
+        assert!(
+            found.iter().any(|(cat, _)| cat == category),
+            "{vuln}: expected {category}; got {found:?}"
+        );
+
+        let clean_found = d2026_findings(&scan_file(&format!("tests/corpus/clean/{clean}")));
+        let strays: Vec<_> = clean_found
+            .iter()
+            .filter(|(cat, _)| D2026_CATEGORIES.contains(&cat.as_str()))
+            .collect();
+        assert!(strays.is_empty(), "{clean}: false positives {strays:?}");
+    }
+}
+
+// =========================================================================
+// v0.13 accuracy pass: structural false-positive reduction
+//
+// Every suppression below is paired with the vulnerable counterpart that must keep
+// firing. Safe shapes live in tests/corpus/clean/15..19; the over-suppression guards live
+// in tests/contracts/false_positives/guard_*.sol.
+// =========================================================================
+
+/// `(severity, category, title, line)` for every finding in a JSON report.
+fn finding_rows(output: &str) -> Vec<(String, String, String, u64)> {
+    let parsed: serde_json::Value = serde_json::from_str(output).unwrap_or_default();
+    parsed["results"]
+        .as_array()
+        .map(|results| {
+            results
+                .iter()
+                .flat_map(|r| r["vulnerabilities"].as_array())
+                .flatten()
+                .map(|v| {
+                    (
+                        v["severity"].as_str().unwrap_or("").to_string(),
+                        v["category"].as_str().unwrap_or("").to_string(),
+                        v["title"].as_str().unwrap_or("").to_string(),
+                        v["line_number"].as_u64().unwrap_or(0),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn describe(rows: &[(String, String, String, u64)]) -> String {
+    rows.iter()
+        .map(|(sev, cat, title, line)| format!("  {sev:8} L{line:<4} {cat}: {title}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn test_accuracy_new_clean_corpus_cases_have_no_critical_or_high() {
+    for path in [
+        "tests/corpus/clean/15_erc7201_namespaced_storage.sol",
+        "tests/corpus/clean/16_token_self_service_entrypoints.sol",
+        "tests/corpus/clean/17_nft_receiver_hooks.sol",
+        "tests/corpus/clean/18_signature_primitive_and_permit.sol",
+        "tests/corpus/clean/19_reusable_base_floating_pragma.sol",
+    ] {
+        let rows = finding_rows(&scan_file(path));
+        let severe: Vec<_> = rows
+            .iter()
+            .filter(|(sev, ..)| sev == "Critical" || sev == "High")
+            .cloned()
+            .collect();
+        assert!(
+            severe.is_empty(),
+            "{path} is known-good code; Critical/High findings on it are false positives:\n{}",
+            describe(&severe)
+        );
+    }
+}
+
+#[test]
+fn test_accuracy_caller_as_beneficiary_is_still_missing_access_control() {
+    // Line of each `function` declaration in the guard fixture, and why it is a bug.
+    let expected = [
+        (17, "free mint: _mint(msg.sender, ..) credits the caller"),
+        (32, "open drain: payable(msg.sender).transfer(balance)"),
+        (42, "takeover: _transferOwnership(msg.sender)"),
+        (56, "self-grant: admins[msg.sender] = true"),
+        (67, "caller appears only in the event"),
+        (78, "delegates to an INTERNAL helper with no guard"),
+        (91, "require(msg.sender != address(0)) authorizes nobody"),
+    ];
+    let rows = finding_rows(&scan_file(
+        "tests/contracts/false_positives/guard_caller_is_beneficiary.sol",
+    ));
+    for (line, why) in expected {
+        assert!(
+            rows.iter().any(|(sev, cat, _, l)| *l == line
+                && sev == "Critical"
+                && (cat == "AccessControl" || cat == "RoleBasedAccessControl")),
+            "line {line} must stay a Critical access-control finding ({why}); got:\n{}",
+            describe(&rows)
+        );
+    }
+}
+
+#[test]
+fn test_accuracy_replay_obligation_follows_the_state_changing_caller() {
+    let rows = finding_rows(&scan_file(
+        "tests/contracts/false_positives/guard_signed_action_view_helper.sol",
+    ));
+    let replay: Vec<_> = rows
+        .iter()
+        .filter(|(_, cat, ..)| cat == "SignatureReplay")
+        .cloned()
+        .collect();
+    // `redeem` (line 24) acts on a recovered signer and consumes nothing.
+    assert!(
+        replay
+            .iter()
+            .any(|(sev, _, _, line)| sev == "Critical" && *line == 24),
+        "redeem() must be reported for missing replay protection; got:\n{}",
+        describe(&rows)
+    );
+    // Neither view helper (17, 39) nor the fixed `redeemOnce` (44) may be reported.
+    assert_eq!(
+        replay.len(),
+        1,
+        "only the unprotected caller is a replay finding; got:\n{}",
+        describe(&replay)
+    );
+}
+
+#[test]
+fn test_accuracy_receiver_hook_that_acts_is_still_a_callback_surface() {
+    let rows = finding_rows(&scan_file(
+        "tests/contracts/false_positives/guard_receiver_hook_acts.sol",
+    ));
+    assert!(
+        rows.iter()
+            .any(|(_, cat, title, line)| cat == "CallbackReentrancy"
+                && title.contains("onERC721Received")
+                && *line == 32),
+        "a hook that writes state and calls out must stay reported; got:\n{}",
+        describe(&rows)
+    );
+
+    // ...while hooks that only acknowledge receipt are quiet.
+    let holders = finding_rows(&scan_file("tests/corpus/clean/17_nft_receiver_hooks.sol"));
+    assert!(
+        !holders
+            .iter()
+            .any(|(_, cat, ..)| cat == "CallbackReentrancy"),
+        "selector-only receiver hooks are not a reentrancy surface; got:\n{}",
+        describe(&holders)
+    );
+}
+
+#[test]
+fn test_accuracy_upgradeable_layout_needs_sequential_state_and_no_gap() {
+    let rows = finding_rows(&scan_file(
+        "tests/contracts/false_positives/guard_upgradeable_sequential_state.sol",
+    ));
+    let layout = |line: u64| {
+        rows.iter().any(|(_, cat, _, l)| {
+            *l == line && (cat == "MissingStorageGap" || cat == "StateVariable")
+        })
+    };
+    // TreasuryV1 (line 20): sequential state, no gap. The file's header COMMENT mentions
+    // `__gap`, which must not count as one.
+    assert!(
+        layout(20),
+        "TreasuryV1 must be reported; got:\n{}",
+        describe(&rows)
+    );
+    // StatelessModule (line 32): constants and immutables only.
+    assert!(
+        !layout(32),
+        "StatelessModule has no storage; got:\n{}",
+        describe(&rows)
+    );
+
+    // ERC-7201 namespaced storage declares no sequential state at all.
+    let namespaced = finding_rows(&scan_file(
+        "tests/corpus/clean/15_erc7201_namespaced_storage.sol",
+    ));
+    assert!(
+        !namespaced
+            .iter()
+            .any(|(_, cat, ..)| cat == "MissingStorageGap" || cat == "StateVariable"),
+        "namespaced storage cannot collide; got:\n{}",
+        describe(&namespaced)
+    );
+}
+
+#[test]
+fn test_accuracy_floating_pragma_only_for_deployable_units() {
+    let reusable = finding_rows(&scan_file(
+        "tests/corpus/clean/19_reusable_base_floating_pragma.sol",
+    ));
+    assert!(
+        !reusable.iter().any(|(_, cat, ..)| {
+            cat == "PragmaIssues" || cat == "Push0Compatibility" || cat == "CompilerBug"
+        }),
+        "an interface/library/abstract-only file is not a deployable unit; got:\n{}",
+        describe(&reusable)
+    );
+    assert!(
+        !reusable.iter().any(|(_, cat, ..)| cat == "GreedyContract"),
+        "a payable prototype / abstract base cannot be judged greedy; got:\n{}",
+        describe(&reusable)
+    );
+
+    // A concrete contract with a caret pragma is still reported (vuln corpus EXPECT).
+    let deployable = scan_file("tests/corpus/vuln/08_floating_pragma.sol");
+    assert!(
+        has_finding_title(&deployable, "Floating Pragma"),
+        "Floating Pragma must still fire on a deployable contract"
+    );
+}
+
+#[test]
+fn test_accuracy_prototype_anchored_whole_file_findings_survive() {
+    // RektNewsPatterns declares the Chainlink interface and its consumer in one file.
+    let output = scan_file("test_contracts/RektNewsPatterns.sol");
+    // Whole-file claim anchored on the prototype: kept.
+    assert!(
+        has_finding_title(&output, "Chainlink Decimals Not Checked"),
+        "a whole-file finding anchored on an interface prototype must not be dropped"
+    );
+    // Per-call-site claim: reported on the call, not on the body-less prototype.
+    assert!(
+        has_finding_title(&output, "Chainlink Staleness Check Missing"),
+        "staleness must still be reported at the call site"
+    );
+    assert!(
+        !has_finding_title_at_line(&output, "Chainlink Staleness Check Missing", 206),
+        "the prototype at line 206 has no body to be stale in"
+    );
+}
+
+#[test]
+fn test_accuracy_adjacent_functions_are_not_merged_by_dedup() {
+    // `initialize()` (175) and the tx.origin check in `transferAll()` (184) are two bugs
+    // in two functions; a line-distance merge used to drop one of them.
+    let rows = finding_rows(&scan_file("test_contracts/test_2025_exploits.sol"));
+    assert!(
+        rows.iter()
+            .any(|(_, _, title, line)| *line == 184 && title.contains("tx.origin Authentication")),
+        "tx.origin phishing finding at 184 must survive; got:\n{}",
+        describe(&rows)
+    );
+    assert!(
+        rows.iter()
+            .any(|(_, cat, _, line)| *line == 175 && cat == "AccessControl"),
+        "unprotected initialize() at 175 must be reported on its own; got:\n{}",
+        describe(&rows)
+    );
+}
+
+// =========================================================================
+// v0.13 accuracy pass, part 2: safe patterns need evidence LOCAL to the finding
+//
+// "Five setters carry onlyOwner, the sixth forgot it." A guard anywhere in the file used
+// to drop every finding of its category in that file, so the carefully guarded neighbours
+// were exactly what hid the unguarded function.
+// =========================================================================
+
+#[test]
+fn test_accuracy_one_function_forgot_its_modifier_is_reported() {
+    let path = "tests/contracts/false_positives/guard_one_function_forgot_modifier.sol";
+    let rows = finding_rows(&scan_file(path));
+    let severe_at = |line: u64, categories: &[&str]| {
+        rows.iter().any(|(sev, cat, _, l)| {
+            *l == line && (sev == "Critical" || sev == "High") && categories.contains(&cat.as_str())
+        })
+    };
+
+    // The three twins that forgot. Each sits beside correctly guarded siblings.
+    assert!(
+        severe_at(88, &["AccessControl", "RoleBasedAccessControl"]),
+        "setFeeRecipient() (line 88) has no guard while four sibling setters do; got:\n{}",
+        describe(&rows)
+    );
+    assert!(
+        (110..=114).any(|line| severe_at(line, &["Reentrancy"])),
+        "withdrawUnlocked() (lines 110-114) repeats withdrawLocked() without nonReentrant; got:\n{}",
+        describe(&rows)
+    );
+    assert!(
+        severe_at(127, &["UncheckedReturnValues", "UnusedReturnValues"]),
+        "sweepRaw() (line 127) drops transfer()'s result although the contract uses SafeERC20; got:\n{}",
+        describe(&rows)
+    );
+
+    // The guarded siblings stay quiet: header modifier (66), role modifier (71), inline
+    // check through an in-file helper (76), inline caller comparison (82).
+    for guarded in [66_u64, 71, 76, 82] {
+        assert!(
+            !rows.iter().any(|(_, cat, _, l)| *l == guarded
+                && (cat == "AccessControl" || cat == "RoleBasedAccessControl")),
+            "line {guarded} is guarded and must not be an access-control finding; got:\n{}",
+            describe(&rows)
+        );
+    }
+    // withdrawLocked() (102-107) carries nonReentrant; sweepSafe() (122) uses the wrapper.
+    assert!(
+        !rows
+            .iter()
+            .any(|(_, cat, _, l)| (102..=107).contains(l) && cat == "Reentrancy"),
+        "withdrawLocked() is nonReentrant; got:\n{}",
+        describe(&rows)
+    );
+    assert!(
+        !rows.iter().any(|(_, cat, _, l)| (121..=123).contains(l)
+            && (cat == "UncheckedReturnValues" || cat == "UnusedReturnValues")),
+        "sweepSafe() goes through safeTransfer; got:\n{}",
+        describe(&rows)
+    );
+}
+
+#[test]
+fn test_accuracy_guarded_neighbours_no_longer_hide_anything_in_existing_fixtures() {
+    // Local evidence must not cost precision on the fixtures that were quiet before.
+    for (path, category) in [
+        (
+            "tests/contracts/false_positives/fp_ownable_functions.sol",
+            "AccessControl",
+        ),
+        (
+            "tests/contracts/false_positives/fp_reentrancy_guard.sol",
+            "Reentrancy",
+        ),
+        (
+            "tests/contracts/false_positives/safe_erc20_usage.sol",
+            "UncheckedReturnValues",
+        ),
+        (
+            "tests/corpus/clean/01_ownable_two_step.sol",
+            "AccessControl",
+        ),
+        (
+            "tests/corpus/clean/02_access_control_roles.sol",
+            "AccessControl",
+        ),
+        ("tests/corpus/clean/03_reentrancy_guard.sol", "Reentrancy"),
+        (
+            "tests/corpus/clean/04_safe_erc20.sol",
+            "UncheckedReturnValues",
+        ),
+    ] {
+        let rows = finding_rows(&scan_file(path));
+        let hits: Vec<_> = rows
+            .iter()
+            .filter(|(sev, cat, ..)| cat == category && (sev == "Critical" || sev == "High"))
+            .cloned()
+            .collect();
+        assert!(
+            hits.is_empty(),
+            "{path}: every function here is guarded locally, so {category} must stay quiet:\n{}",
+            describe(&hits)
+        );
+    }
+}
+
+// =========================================================================
+// v0.13 accuracy pass, part 3: review regressions of the local-evidence code
+//
+// Each fixture reproduces a case the reviewer verified against v0.12.0. The planted bug
+// MUST be reported; the safe counterpart in the same file must not.
+// =========================================================================
+
+fn severe_at(rows: &[(String, String, String, u64)], line: u64, categories: &[&str]) -> bool {
+    rows.iter().any(|(sev, cat, _, l)| {
+        *l == line && (sev == "Critical" || sev == "High") && categories.contains(&cat.as_str())
+    })
+}
+
+fn category_at(rows: &[(String, String, String, u64)], line: u64, categories: &[&str]) -> bool {
+    rows.iter()
+        .any(|(_, cat, _, l)| *l == line && categories.contains(&cat.as_str()))
+}
+
+const ACCESS: &[&str] = &["AccessControl", "RoleBasedAccessControl"];
+const RETURNS: &[&str] = &["UncheckedReturnValues", "UnusedReturnValues"];
+
+#[test]
+fn test_review_1_recipient_first_argument_is_not_self_service() {
+    let rows = finding_rows(&scan_file(
+        "tests/contracts/false_positives/guard_review_1_recipient_first_arg.sol",
+    ));
+    assert!(
+        severe_at(&rows, 12, ACCESS),
+        "withdraw() -> _withdraw(msg.sender, a) pays the caller; got:\n{}",
+        describe(&rows)
+    );
+    assert!(
+        !category_at(&rows, 36, ACCESS),
+        "SelfServiceVault.withdraw() debits the caller through _withdraw; got:\n{}",
+        describe(&rows)
+    );
+}
+
+#[test]
+fn test_review_2_wrapper_over_internal_overload_is_reported() {
+    let rows = finding_rows(&scan_file(
+        "tests/contracts/false_positives/guard_review_2_internal_overload.sol",
+    ));
+    assert!(
+        severe_at(&rows, 11, ACCESS),
+        "withdraw() forwards to an INTERNAL drain; got:\n{}",
+        describe(&rows)
+    );
+}
+
+#[test]
+fn test_review_3_brace_in_string_literal_does_not_hide_the_setter() {
+    let rows = finding_rows(&scan_file(
+        "tests/contracts/false_positives/guard_review_3_brace_in_string.sol",
+    ));
+    assert!(
+        severe_at(&rows, 25, ACCESS),
+        "setPrice() is unguarded; emit Log(\"{{\") must not unbalance its block; got:\n{}",
+        describe(&rows)
+    );
+    assert!(
+        !category_at(&rows, 21, ACCESS),
+        "setBase() is onlyOwner; got:\n{}",
+        describe(&rows)
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|(_, _, title, _)| title.starts_with("Nested External Calls")),
+        "a mis-closed block used to produce a bogus nested-call finding; got:\n{}",
+        describe(&rows)
+    );
+}
+
+#[test]
+fn test_review_4_parameter_named_lock_is_not_a_guard() {
+    let rows = finding_rows(&scan_file(
+        "tests/contracts/false_positives/guard_review_4_param_named_lock.sol",
+    ));
+    assert!(
+        (24..=30).any(|line| severe_at(&rows, line, &["Reentrancy"])),
+        "release(bool lock, Lock memory mutex) has no guard; got:\n{}",
+        describe(&rows)
+    );
+}
+
+#[test]
+fn test_review_5_parameter_named_auth_is_not_a_modifier() {
+    let rows = finding_rows(&scan_file(
+        "tests/contracts/false_positives/guard_review_5_param_named_auth.sol",
+    ));
+    for (line, why) in [
+        (12, "setAdmin(address auth)"),
+        (17, "setRestricted(address restricted)"),
+        (22, "setOnlyOwnerTarget(address onlyOwnerTarget_)"),
+    ] {
+        assert!(
+            severe_at(&rows, line, ACCESS),
+            "{why} at line {line} is unguarded; the parameter name is not a modifier; got:\n{}",
+            describe(&rows)
+        );
+    }
+}
+
+#[test]
+fn test_review_6_captured_but_unread_return_value_is_reported() {
+    let rows = finding_rows(&scan_file(
+        "tests/contracts/false_positives/guard_review_6_captured_unread.sol",
+    ));
+    assert!(
+        category_at(&rows, 23, RETURNS),
+        "`bool sent = token.transferFrom(..)` with `sent` never read; got:\n{}",
+        describe(&rows)
+    );
+    for (line, why) in [
+        (29, "required afterwards"),
+        (36, "read in a boolean expression"),
+    ] {
+        assert!(
+            !category_at(&rows, line, RETURNS),
+            "line {line}: `sent` is {why}; got:\n{}",
+            describe(&rows)
+        );
+    }
+}
+
+#[test]
+fn test_review_7_indexed_receiver_is_still_an_external_allowance_spend() {
+    let rows = finding_rows(&scan_file(
+        "tests/contracts/false_positives/guard_review_7_indexed_receiver.sol",
+    ));
+    let source_findings = |line: u64| {
+        rows.iter()
+            .any(|(_, _, title, l)| *l == line && title == "Caller-Controlled Token Source")
+    };
+    assert!(
+        source_findings(18),
+        "tokens[i].transferFrom(from, ..); got:\n{}",
+        describe(&rows)
+    );
+    assert!(
+        source_findings(23),
+        "pools[id].token.transferFrom(from, ..); got:\n{}",
+        describe(&rows)
+    );
+    assert!(
+        !source_findings(29),
+        "bound to msg.sender; got:\n{}",
+        describe(&rows)
     );
 }

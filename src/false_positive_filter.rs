@@ -116,6 +116,17 @@ pub struct ContractContext {
     /// Line ranges (1-based, inclusive) of contracts that are themselves mocks or test
     /// helpers. Findings are checked against these per-line; see `mock_contract_spans`.
     pub mock_spans: Vec<(usize, usize)>,
+    /// Line ranges (1-based, inclusive) of the BODIES of `interface` declarations -- from
+    /// the line after `interface X {` to its closing brace. See `interface_body_spans`.
+    pub interface_spans: Vec<(usize, usize)>,
+    /// Titles of the findings that SURVIVED filtering outside every interface body. Filled
+    /// in by `filter()` after its first pass (it depends on the findings, not just the
+    /// source); used to decide whether a finding anchored on a prototype duplicates one
+    /// on real code.
+    pub titles_outside_interfaces: HashSet<String>,
+    /// Brace-matched functions, modifiers and contracts of `code_only`; the basis of
+    /// every local-evidence decision. See [`SourceIndex`].
+    pub(crate) index: SourceIndex,
     /// `true` if any access-control pattern (Ownable, AccessControl, etc.) is detected.
     pub has_access_control: bool,
     /// Names of all `modifier` declarations found in the contract.
@@ -189,6 +200,1126 @@ fn enclosing_function_signature(content: &str, line: usize) -> Option<String> {
         .map(|l| format!(" {} ", l.trim()))
 }
 
+/// Does this code keep its state in ERC-7201 namespaced storage?
+///
+/// The evidence is the accessor's mechanism, not the `@custom:storage-location erc7201:`
+/// NatSpec tag: a tag is a comment (a claim, and invisible in comment-stripped source),
+/// whereas `$.slot := LOCATION` is what actually relocates the struct. The right-hand
+/// side must be a CONSTANT -- a `bytes32 ... constant` declared in the file or a 32-byte
+/// literal. That is what separates a namespaced-storage accessor from OpenZeppelin's
+/// `StorageSlot` helpers (`r.slot := slot`, a parameter), which ordinary proxies with
+/// plain sequential state use all the time.
+pub(crate) fn uses_namespaced_storage(code: &str) -> bool {
+    re!(r"\.slot\s*:=\s*(0x[0-9a-fA-F]{64}|[A-Za-z_]\w*)")
+        .captures_iter(code)
+        .filter_map(|caps| caps.get(1))
+        .any(|rhs| {
+            let rhs = rhs.as_str();
+            if rhs.starts_with("0x") {
+                return true;
+            }
+            // `bytes32 private constant NAME =` / `bytes32 constant internal NAME =`.
+            Regex::new(&format!(
+                r"\bconstant\s+(?:(?:private|internal|public)\s+)?{}\s*=",
+                regex::escape(rhs)
+            ))
+            .is_ok_and(|declaration| declaration.is_match(code))
+        })
+}
+
+/// Does the contract whose declaration is the FIRST line of `lines` declare storage of
+/// its own that is laid out sequentially (and can therefore collide across upgrades)?
+///
+/// Walks the brace-matched contract body and looks only at depth 1, so locals inside
+/// functions and struct members do not count. `constant`/`immutable`/`transient` values
+/// occupy no storage slot and are skipped. The previous test for "has state variables"
+/// was `^\s+(uint|address|...)\s+` over the whole FILE, which every indented local
+/// declaration satisfies -- and so did `address private immutable __self` in
+/// `UUPSUpgradeable`, a contract with no storage at all.
+pub(crate) fn contract_declares_sequential_state<'a>(lines: impl Iterator<Item = &'a str>) -> bool {
+    contract_storage_facts(lines).0
+}
+
+/// `(declares sequential state, reserves a __gap)` for the contract whose declaration is
+/// the first line of `lines`. Both facts are per CONTRACT: in a file with several
+/// contracts, one contract's gap says nothing about its neighbour's layout.
+pub(crate) fn contract_storage_facts<'a>(lines: impl Iterator<Item = &'a str>) -> (bool, bool) {
+    let state_var = re!(
+        r"^\s*(?:mapping\s*\(|(?:u?int\d*|address|bool|string|bytes\d*|[A-Z]\w*(?:\.\w+)?)(?:\s+payable)?(?:\s*\[[^\]]*\])*\s+(?:(?:public|private|internal|override)\s+)*\w+\s*(?:=|;))"
+    );
+    let mut depth: i32 = 0;
+    let mut opened = false;
+    let mut has_state = false;
+    let mut has_gap = false;
+    let masked =
+        crate::parser::strip_comments_and_strings(&lines.take(4000).collect::<Vec<_>>().join("\n"));
+    for line in masked.lines() {
+        // Doc-comment continuation lines (` * {IERC20-approve} ...`) carry prose braces.
+        let head = line.trim_start();
+        if head.starts_with('*') || head.starts_with("/*") {
+            continue;
+        }
+        if opened && depth == 1 && state_var.is_match(line) {
+            if line.contains("__gap") {
+                has_gap = true;
+            } else if !line.contains(" constant ")
+                && !line.contains(" immutable ")
+                && !line.contains(" transient ")
+            {
+                let is_other_member = [
+                    "function",
+                    "event",
+                    "error",
+                    "modifier",
+                    "using",
+                    "struct",
+                    "enum",
+                    "return",
+                    "emit",
+                    "constructor",
+                    "type ",
+                ]
+                .iter()
+                .any(|kw| head.starts_with(kw));
+                if !is_other_member {
+                    has_state = true;
+                }
+            }
+        }
+        for ch in line.chars() {
+            match ch {
+                '{' => {
+                    opened = true;
+                    depth += 1;
+                }
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        if opened && depth <= 0 {
+            break;
+        }
+    }
+    (has_state, has_gap)
+}
+
+/// The full header (from `function` to the opening `{` or terminating `;`, possibly over
+/// several lines) of the function enclosing 0-based line `idx`. `None` at contract level.
+///
+/// Unlike [`enclosing_function_signature`], which returns only the declaration LINE, this
+/// sees mutability and visibility keywords that OpenZeppelin-style formatting puts on
+/// continuation lines (`) internal pure returns (...) {`).
+pub(crate) fn enclosing_function_header(lines: &[&str], idx: usize) -> Option<String> {
+    let decl = re!(r"^\s*(?:function\s+\w+|constructor\s*\(|modifier\s+\w+)");
+    let start = (0..=idx.min(lines.len().checked_sub(1)?))
+        .rev()
+        .take(400)
+        .find(|&i| decl.is_match(lines[i]))?;
+    let mut header = String::new();
+    for line in lines.iter().skip(start).take(25) {
+        let masked = crate::parser::strip_comments_and_strings(line);
+        let code = masked.as_str();
+        if let Some(stop) = code.find(['{', ';']) {
+            header.push_str(&code[..stop]);
+            break;
+        }
+        header.push_str(code);
+        header.push(' ');
+    }
+    Some(header)
+}
+
+// ============================================================================
+// LOCAL EVIDENCE
+//
+// A mitigation may excuse a finding only if it is LOCAL to that finding. The filter
+// used to ask "does `onlyOwner` / `nonReentrant` / `using SafeERC20` occur anywhere in
+// this file?" and, if so, dropped every finding of the category in the whole file. The
+// most common real access-control bug is "five setters carry `onlyOwner`, the sixth
+// forgot it" -- and the five guarded ones are precisely what silenced the sixth.
+//
+// Local means: the enclosing function's header (its modifiers) and brace-matched body,
+// plus the in-file modifiers and internal helpers it demonstrably invokes, resolved
+// only within the same contract and its in-file base contracts. A finding outside any
+// function (a contract declaration, a state variable) is judged against its whole
+// CONTRACT (plus in-file bases and file-level declarations), never the whole file.
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallableKind {
+    Function,
+    Modifier,
+    /// constructor / receive / fallback
+    Special,
+}
+
+/// A function, modifier or special function with a body. Lines are 1-based, inclusive.
+#[derive(Debug, Clone)]
+pub(crate) struct Callable {
+    pub kind: CallableKind,
+    pub name: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// A `contract` / `abstract contract` / `library` body. Lines are 1-based, inclusive.
+#[derive(Debug, Clone)]
+pub(crate) struct ContractSpan {
+    pub name: String,
+    pub bases: Vec<String>,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Brace-matched structure of one comment-stripped source file, built once per file.
+#[derive(Debug, Default)]
+pub(crate) struct SourceIndex {
+    lines: Vec<String>,
+    pub callables: Vec<Callable>,
+    pub contracts: Vec<ContractSpan>,
+}
+
+/// What can be seen from one finding's position.
+#[derive(Debug, Default)]
+pub(crate) struct LocalEvidence {
+    /// `true` when the finding lies inside a function/modifier body or on its header.
+    pub in_function: bool,
+    /// Enclosing function: `function f(...) external onlyOwner returns (...)`.
+    pub header: String,
+    /// The MODIFIER POSITION of the header: what follows the parameter list's closing
+    /// `)`, with the `returns (...)` clause removed. A guard's NAME is evidence only here;
+    /// `function f(bool lock)` or `function setAdmin(address auth)` name a parameter.
+    pub modifiers: String,
+    /// Enclosing function: everything from its opening brace.
+    pub body: String,
+    /// Text of the in-file modifiers and internal helpers reachable from the function
+    /// (or, for a contract-level finding, the contract, its in-file bases and the
+    /// file-level declarations).
+    pub closure: String,
+}
+
+impl LocalEvidence {
+    /// Body plus everything it reaches: where an inline guard may live.
+    pub fn reachable_code(&self) -> String {
+        format!("{}\n{}", self.body, self.closure)
+    }
+}
+
+/// The modifier position of a function header: the text after the parameter list's
+/// closing parenthesis, minus any `returns (...)` clause. Parameters and return values
+/// can be named anything (`lock`, `auth`, `owner`); only this part names modifiers.
+pub(crate) fn modifier_position(header: &str) -> String {
+    let Some(open) = header.find('(') else {
+        return String::new();
+    };
+    let mut depth = 0usize;
+    let mut close = None;
+    for (i, ch) in header[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close) = close else {
+        return String::new();
+    };
+    re!(r"\breturns\s*\([^)]*\)")
+        .replace_all(&header[close + 1..], " ")
+        .into_owned()
+}
+
+/// Last line (0-based index) of the brace-matched block opening at or after `start`.
+/// `None` for a prototype (`;` before any `{`) or an unterminated block.
+fn block_end(lines: &[String], start: usize) -> Option<usize> {
+    let mut depth: i32 = 0;
+    let mut opened = false;
+    for (offset, line) in lines.iter().enumerate().skip(start) {
+        for ch in line.chars() {
+            match ch {
+                '{' => {
+                    opened = true;
+                    depth += 1;
+                }
+                '}' => depth -= 1,
+                ';' if !opened => return None,
+                _ => {}
+            }
+        }
+        if opened && depth <= 0 {
+            return Some(offset);
+        }
+    }
+    None
+}
+
+impl SourceIndex {
+    /// Builds from any source text: comments AND string-literal contents are blanked
+    /// here (line numbers preserved), so prose can never count as a mitigation and a
+    /// brace inside a literal (`emit Log("{")`, on-chain JSON metadata) can never
+    /// unbalance a block. Idempotent on already-stripped input.
+    pub fn new(code: &str) -> Self {
+        let masked = crate::parser::strip_comments_and_strings(code);
+        let lines: Vec<String> = masked.lines().map(str::to_string).collect();
+        let callable_decl = re!(
+            r"^\s*(?:(function)\s+(\w+)|(modifier)\s+(\w+)|(constructor)\s*\(|(receive)\s*\(|(fallback)\s*\()"
+        );
+        let contract_decl =
+            re!(r"^\s*(?:abstract\s+)?(?:contract|library)\s+(\w+)(?:\s+is\s+([^{]*))?");
+
+        let mut callables = Vec::new();
+        let mut contracts = Vec::new();
+        for idx in 0..lines.len() {
+            if let Some(caps) = contract_decl.captures(&lines[idx]) {
+                if let Some(end) = block_end(&lines, idx) {
+                    // The `is` list may continue on following lines up to the `{`.
+                    let mut inheritance = caps.get(2).map_or("", |m| m.as_str()).to_string();
+                    if !lines[idx].contains('{') {
+                        for next in lines.iter().skip(idx + 1).take(12) {
+                            let (head, done) = match next.find('{') {
+                                Some(at) => (&next[..at], true),
+                                None => (next.as_str(), false),
+                            };
+                            inheritance.push(' ');
+                            inheritance.push_str(head);
+                            if done {
+                                break;
+                            }
+                        }
+                    }
+                    let bases = inheritance
+                        .trim_start()
+                        .trim_start_matches("is ")
+                        .split(',')
+                        .filter_map(|b| {
+                            b.trim()
+                                .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+                                .find(|t| !t.is_empty() && *t != "is")
+                                .map(|t| t.rsplit('.').next().unwrap_or(t).to_string())
+                        })
+                        .collect();
+                    contracts.push(ContractSpan {
+                        name: caps.get(1).map_or("", |m| m.as_str()).to_string(),
+                        bases,
+                        start: idx + 1,
+                        end: end + 1,
+                    });
+                }
+                continue;
+            }
+            if let Some(caps) = callable_decl.captures(&lines[idx]) {
+                let (kind, name) = if caps.get(1).is_some() {
+                    (
+                        CallableKind::Function,
+                        caps.get(2).map_or("", |m| m.as_str()),
+                    )
+                } else if caps.get(3).is_some() {
+                    (
+                        CallableKind::Modifier,
+                        caps.get(4).map_or("", |m| m.as_str()),
+                    )
+                } else {
+                    (CallableKind::Special, "")
+                };
+                if let Some(end) = block_end(&lines, idx) {
+                    callables.push(Callable {
+                        kind,
+                        name: name.to_string(),
+                        start: idx + 1,
+                        end: end + 1,
+                    });
+                }
+            }
+        }
+        Self {
+            lines,
+            callables,
+            contracts,
+        }
+    }
+
+    /// The index for a file, memoised on the raw content so the layer-1 filter (which is
+    /// invoked once per rule match) does not rebuild it for every match of the same file.
+    /// One entry per thread: each scanning thread works through one file at a time.
+    pub fn for_source(raw: &str) -> std::rc::Rc<SourceIndex> {
+        use std::cell::RefCell;
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        use std::rc::Rc;
+        thread_local! {
+            static LAST: RefCell<Option<(u64, usize, Rc<SourceIndex>)>> = const { RefCell::new(None) };
+        }
+        let mut hasher = DefaultHasher::new();
+        raw.hash(&mut hasher);
+        let key = (hasher.finish(), raw.len());
+        LAST.with(|slot| {
+            if let Some((h, len, index)) = slot.borrow().as_ref() {
+                if (*h, *len) == key {
+                    return Rc::clone(index);
+                }
+            }
+            let index = Rc::new(SourceIndex::new(raw));
+            *slot.borrow_mut() = Some((key.0, key.1, Rc::clone(&index)));
+            index
+        })
+    }
+
+    fn text(&self, start: usize, end: usize) -> String {
+        let from = start.saturating_sub(1).min(self.lines.len());
+        let to = end.min(self.lines.len());
+        self.lines[from..to.max(from)].join("\n")
+    }
+
+    /// Innermost callable containing `line` (1-based).
+    pub fn callable_at(&self, line: usize) -> Option<&Callable> {
+        self.callables
+            .iter()
+            .filter(|c| line >= c.start && line <= c.end)
+            .min_by_key(|c| c.end - c.start)
+    }
+
+    fn contract_index_at(&self, line: usize) -> Option<usize> {
+        self.contracts
+            .iter()
+            .position(|c| line >= c.start && line <= c.end)
+    }
+
+    /// The contract at `line` plus every in-file contract it inherits from, transitively.
+    fn lineage(&self, line: usize) -> Vec<usize> {
+        let Some(root) = self.contract_index_at(line) else {
+            return Vec::new();
+        };
+        let mut seen = vec![root];
+        let mut cursor = 0;
+        while cursor < seen.len() {
+            let bases = self.contracts[seen[cursor]].bases.clone();
+            for base in bases {
+                if let Some(i) = self.contracts.iter().position(|c| c.name == base) {
+                    if !seen.contains(&i) {
+                        seen.push(i);
+                    }
+                }
+            }
+            cursor += 1;
+        }
+        seen
+    }
+
+    /// Is `callable` visible from `line`: same contract, an in-file base, or file level?
+    fn visible_from(&self, callable: &Callable, lineage: &[usize]) -> bool {
+        match self.contract_index_at(callable.start) {
+            None => true,
+            Some(owner) => lineage.is_empty() || lineage.contains(&owner),
+        }
+    }
+
+    /// File-level declarations: everything outside every contract body (imports, pragma,
+    /// `using ... for ... global`, free functions). These really are file-global facts.
+    fn preamble(&self) -> String {
+        self.lines
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.contract_index_at(i + 1).is_none())
+            .map(|(_, l)| l.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Whole-contract scope for `line`: its contract, in-file bases, and the preamble.
+    /// Falls back to the whole file only when `line` is in no contract at all.
+    pub fn contract_scope(&self, line: usize) -> String {
+        let lineage = self.lineage(line);
+        if lineage.is_empty() {
+            return self.lines.join("\n");
+        }
+        let mut scope = self.preamble();
+        for i in lineage {
+            scope.push('\n');
+            scope.push_str(&self.text(self.contracts[i].start, self.contracts[i].end));
+        }
+        scope
+    }
+
+    /// The contract at `line` and its in-file bases only -- no file-level declarations.
+    /// For TRIGGER conditions ("does this contract make an external call?"), where an
+    /// import line mentioning `.call` or a free function must not count.
+    pub fn contract_body(&self, line: usize) -> String {
+        let lineage = self.lineage(line);
+        if lineage.is_empty() {
+            return self.lines.join("\n");
+        }
+        lineage
+            .into_iter()
+            .map(|i| self.text(self.contracts[i].start, self.contracts[i].end))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Everything that may legitimately excuse a finding at `line`.
+    pub fn local_evidence(&self, line: usize) -> LocalEvidence {
+        let Some(origin) = self.callable_at(line) else {
+            return LocalEvidence {
+                in_function: false,
+                closure: self.contract_scope(line),
+                ..Default::default()
+            };
+        };
+        let full = self.text(origin.start, origin.end);
+        let split = full.find('{').unwrap_or(full.len());
+        let (header, body) = (full[..split].to_string(), full[split..].to_string());
+
+        // Breadth-first over what the function invokes: modifiers named in a header,
+        // internal (non-member) calls in a body. Three levels covers the usual
+        // `onlyOwner` -> `_checkOwner()` -> `owner()` chain; the caps bound the cost.
+        const MAX_DEPTH: usize = 3;
+        const MAX_CALLABLES: usize = 24;
+        let lineage = self.lineage(line);
+        let call = re!(r"(?:^|[^\w.])([A-Za-z_]\w*)\s*\(");
+        let ident = re!(r"[A-Za-z_]\w*");
+        let mut visited: Vec<usize> = Vec::new();
+        let mut frontier: Vec<(String, String)> = vec![(header.clone(), body.clone())];
+        let mut closure = String::new();
+        for _ in 0..MAX_DEPTH {
+            let mut next = Vec::new();
+            for (head, text) in &frontier {
+                // Only the modifier position: a parameter named after a modifier
+                // (`bool lock`) must not pull that modifier's body into the evidence.
+                let position = modifier_position(head);
+                let modifier_names: Vec<&str> =
+                    ident.find_iter(&position).map(|m| m.as_str()).collect();
+                let called: Vec<&str> = call
+                    .captures_iter(text)
+                    .filter_map(|c| c.get(1).map(|m| m.as_str()))
+                    .collect();
+                for (i, candidate) in self.callables.iter().enumerate() {
+                    if visited.len() >= MAX_CALLABLES {
+                        break;
+                    }
+                    if candidate.start == origin.start
+                        || visited.contains(&i)
+                        || candidate.name.is_empty()
+                        || !self.visible_from(candidate, &lineage)
+                    {
+                        continue;
+                    }
+                    let invoked = match candidate.kind {
+                        CallableKind::Modifier => modifier_names.contains(&candidate.name.as_str()),
+                        CallableKind::Function => called.contains(&candidate.name.as_str()),
+                        CallableKind::Special => false,
+                    };
+                    if invoked {
+                        visited.push(i);
+                        let text = self.text(candidate.start, candidate.end);
+                        let split = text.find('{').unwrap_or(text.len());
+                        next.push((text[..split].to_string(), text[split..].to_string()));
+                        closure.push_str(&text);
+                        closure.push('\n');
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+
+        LocalEvidence {
+            in_function: true,
+            modifiers: modifier_position(&header),
+            header,
+            body,
+            closure,
+        }
+    }
+
+    /// Is `line` inside an `unchecked { ... }` block of its enclosing function?
+    pub fn in_unchecked_block(&self, line: usize) -> bool {
+        let Some(origin) = self.callable_at(line) else {
+            return false;
+        };
+        let opener = re!(r"\bunchecked\s*\{");
+        let mut depth: i32 = 0;
+        let mut open_at: Vec<i32> = Vec::new();
+        for number in origin.start..=line.min(origin.end) {
+            let text = &self.lines[number - 1];
+            let starts: Vec<usize> = opener.find_iter(text).map(|m| m.end() - 1).collect();
+            let mut inside_on_this_line = !open_at.is_empty();
+            for (at, ch) in text.char_indices() {
+                match ch {
+                    '{' => {
+                        depth += 1;
+                        if starts.contains(&at) {
+                            open_at.push(depth);
+                            inside_on_this_line = true;
+                        }
+                    }
+                    '}' => {
+                        if open_at.last() == Some(&depth) {
+                            open_at.pop();
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+            }
+            if number == line {
+                return inside_on_this_line;
+            }
+        }
+        false
+    }
+}
+
+/// A reentrancy guard that actually covers this finding.
+///
+/// In a function: a guard modifier named in its header (defined in-file or inherited --
+/// the NAME in the header is the evidence, the definition may live in another file), or a
+/// lock being taken in the body or in a modifier/helper it invokes. At contract level: the
+/// contract (not the file) uses a guard.
+pub(crate) fn has_local_reentrancy_guard(evidence: &LocalEvidence) -> bool {
+    // Tested on the MODIFIER POSITION only. On the whole header, `function f(bool lock)`
+    // -- or `Lock memory lock`, or `returns (bool lock)` -- passed as a guard. In modifier
+    // position `lock` IS a modifier (Uniswap V2's), so the short names stay there.
+    let by_name =
+        re!(r"(?i)\bnonReentrant\w*|\bnoReentran\w*|\breentrancyGuard\w*|\block\b|\bmutex\b");
+    let lock_taken = re!(
+        r"(?i)\b_?locked\s*=\s*true|\b_?status\s*=\s*_?(?:ENTERED|2)\b|\b_?unlocked\s*=\s*(?:0|false)\b|\breentrancy_?lock\w*\s*=|_nonReentrantBefore\s*\(|_reentrancyGuardEntered\s*\("
+    );
+    if !evidence.in_function {
+        return by_name.is_match(&evidence.closure) || lock_taken.is_match(&evidence.closure);
+    }
+    by_name.is_match(&evidence.modifiers) || lock_taken.is_match(&evidence.reachable_code())
+}
+
+/// Is the UUPS `_authorizeUpgrade` hook governing the contract at `line` guarded?
+///
+/// The hook must belong to that contract or one of its in-file bases, and must itself
+/// carry access control (header modifier, or a caller check in its body / invoked
+/// helpers). `function _authorizeUpgrade(address) internal override {}` is the canonical
+/// UUPS bug and is NOT guarded, however many `onlyOwner`s the rest of the file contains.
+pub(crate) fn authorize_upgrade_is_guarded(
+    index: &SourceIndex,
+    line: usize,
+    custom_modifiers: &[String],
+) -> bool {
+    let scoped = SourceIndex::new(&index.contract_scope(line));
+    scoped
+        .callables
+        .iter()
+        .filter(|c| c.name == "_authorizeUpgrade")
+        .any(|hook| has_local_access_control(&scoped.local_evidence(hook.start), custom_modifiers))
+}
+
+/// An authorization check that actually covers this finding.
+///
+/// `custom_modifiers` are the modifier names declared in this file. At contract level
+/// the contract (not the file) must use access control somewhere.
+pub(crate) fn has_local_access_control(
+    evidence: &LocalEvidence,
+    custom_modifiers: &[String],
+) -> bool {
+    // `whenNotPaused` / `nonReentrant` are not authorization, but both filter layers have
+    // always accepted them on the function's own header; that judgement is local, so it
+    // is preserved here rather than changed as a side effect of this scoping fix.
+    let guard_name = re!(
+        r"\bonly[A-Za-z_]\w*|\brequiresAuth\b|\bauth\b|\bauthorized\b|\brestricted\b|\binitializer\b|\breinitializer\b|\bwhenNotPaused\b|\bnonReentrant\b"
+    );
+    let inline_check = re!(
+        r"_checkOwner\s*\(|_checkRole\s*\(|_checkCanCall\s*\(|\bhasRole\s*\(|revert\s+\w*Unauthorized\w*|(?:require|if)\s*\([^;{}]*(?:msg\.sender|_msgSender\s*\(\s*\))\s*(?:==|!=)\s*[A-Za-z_]|(?:require|if)\s*\([^;{}]*[\w\])]\s*(?:==|!=)\s*(?:msg\.sender|_msgSender\s*\(\s*\))"
+    );
+    // `msg.sender != address(0)` authorizes nobody.
+    let vs_zero = re!(
+        r"(?:msg\.sender|_msgSender\s*\(\s*\))\s*(?:==|!=)\s*address\s*\(\s*0\s*\)|address\s*\(\s*0\s*\)\s*(?:==|!=)\s*(?:msg\.sender|_msgSender\s*\(\s*\))"
+    );
+    if !evidence.in_function {
+        let scope = vs_zero.replace_all(&evidence.closure, "");
+        return guard_name.is_match(&scope) || inline_check.is_match(&scope);
+    }
+    // Modifier position only: `function setAdmin(address auth)` names a parameter.
+    if guard_name.is_match(&evidence.modifiers) {
+        return true;
+    }
+    // A modifier declared in this file and applied to this function. (Kept from the
+    // previous per-function logic: any in-file modifier counts.)
+    let header_tokens: Vec<&str> = re!(r"[A-Za-z_]\w*")
+        .find_iter(&evidence.modifiers)
+        .map(|m| m.as_str())
+        .collect();
+    if custom_modifiers
+        .iter()
+        .any(|m| header_tokens.contains(&m.as_str()))
+    {
+        return true;
+    }
+    let reachable = evidence.reachable_code();
+    inline_check.is_match(&vs_zero.replace_all(&reachable, ""))
+}
+
+/// The source text of one function: its signature plus brace-matched body.
+///
+/// `lines` must start at the line holding the `function` keyword. Several filters used
+/// to approximate "the function" as a fixed 15-20 line window, which is wrong in both
+/// directions: a long function's guard falls outside the window (false positive), and a
+/// short function's window bleeds into its neighbour, whose `require(msg.sender == owner)`
+/// then excuses it (false negative). Comments are stripped so prose cannot act as a guard.
+///
+/// A declaration without a body (`function f() external;`) yields just that declaration.
+pub(crate) fn function_text<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    const MAX_LINES: usize = 400;
+    let raw: Vec<&str> = lines.take(MAX_LINES).collect();
+    // Strings blanked too: a `{` inside a literal must not keep the block open.
+    let stripped = crate::parser::strip_comments_and_strings(&raw.join("\n"));
+
+    let mut text = String::new();
+    let mut depth: i32 = 0;
+    let mut opened = false;
+    for line in stripped.lines() {
+        text.push_str(line);
+        text.push('\n');
+        for ch in line.chars() {
+            match ch {
+                '{' => {
+                    opened = true;
+                    depth += 1;
+                }
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        if (opened && depth <= 0) || (!opened && line.contains(';')) {
+            break;
+        }
+    }
+    text
+}
+
+/// Split the argument list that starts right after an opening parenthesis into its
+/// top-level arguments. Returns `None` when the parenthesis never closes.
+fn split_call_arguments(after_open_paren: &str) -> Option<Vec<&str>> {
+    let mut depth = 0usize;
+    let mut args = Vec::new();
+    let mut start = 0usize;
+    for (i, ch) in after_open_paren.char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                if depth == 0 {
+                    let last = after_open_paren[start..i].trim();
+                    if !last.is_empty() || !args.is_empty() {
+                        args.push(last);
+                    }
+                    return Some(args);
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => {
+                args.push(after_open_paren[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Is the function `name` declared `public`/`external` in this file?
+///
+/// `None` when the file holds no definition (the function is inherited). With several
+/// overloads, every one must be externally visible: a single `internal` overload makes
+/// the answer `Some(false)`, because the call site cannot be resolved to an overload here.
+fn sibling_is_externally_visible(file_code: &str, name: &str) -> Option<bool> {
+    let mut verdict = None;
+    for (at, _) in file_code.match_indices(name) {
+        let before = file_code[..at].trim_end();
+        let is_definition = before.ends_with("function")
+            && file_code[at + name.len()..].trim_start().starts_with('(')
+            && before[..before.len() - "function".len()]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        if !is_definition {
+            continue;
+        }
+        let rest = &file_code[at..];
+        let header = &rest[..rest.find(['{', ';']).unwrap_or(rest.len())];
+        let visible = re!(r"\b(?:public|external)\b").is_match(header);
+        verdict = Some(verdict.unwrap_or(true) && visible);
+    }
+    verdict
+}
+
+/// Does the in-file function `name` DEBIT its first parameter -- reduce that account's
+/// balance, burn from it, spend its allowance, or clear its slot?
+///
+/// `None` when the file holds no definition (inherited). With overloads, any one that
+/// debits counts. This is what separates `_withdraw(address from, uint256 a) {
+/// balances[from] -= a; ... }` (the caller as the debited principal) from
+/// `_withdraw(address to, uint256 a) { to.call{value: a}("") }` (the caller as the
+/// recipient of an open drain) -- the name stem alone cannot tell them apart.
+///
+/// The evidence is followed through in-file helpers: OpenZeppelin's `_transfer(from, ..)`
+/// only calls `_update(from, ..)`, and it is `_update` that writes `_balances[from] =
+/// fromBalance - value`. Writing the parameter's own approval/operator slot
+/// (`_operatorApprovals[owner][operator] = approved`) is accepted as well: that is the
+/// self-service `setApprovalForAll` shape, and no privilege table is named that way.
+///
+/// `resolve(name)` returns the texts of `name`'s definitions visible from the caller
+/// (same contract or an in-file base), comment- and string-masked.
+fn sibling_debits_first_parameter(
+    name: &str,
+    resolve: &dyn Fn(&str) -> Vec<String>,
+) -> Option<bool> {
+    fn go(
+        name: &str,
+        resolve: &dyn Fn(&str) -> Vec<String>,
+        depth: usize,
+        visited: &mut Vec<String>,
+    ) -> Option<bool> {
+        if depth > 3 || visited.iter().any(|v| v == name) {
+            return Some(false);
+        }
+        visited.push(name.to_string());
+        let definitions = resolve(name);
+        if definitions.is_empty() {
+            return None;
+        }
+        let mut verdict = false;
+        for text in &definitions {
+            let Some(open) = text.find('(') else { continue };
+            let params = &text[open + 1..];
+            let Some(close) = params.find(')') else {
+                continue;
+            };
+            let first = params[..close].split(',').next().unwrap_or("").trim();
+            let Some(param) = first
+                .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                .rfind(|t| !t.is_empty())
+            else {
+                continue;
+            };
+            let p = regex::escape(param);
+            let debits = Regex::new(&format!(
+                r"\[\s*{p}\s*\]\s*(?:\[[^\[\]]*\]\s*|\.\w+\s*)*(?:-=|=\s*0\s*;|=\s*[^;=+\-]+-[^;=+]+;)|\bdelete\s+\w+\s*\[\s*{p}\s*\]|\w*(?:allow|approv|operator)\w*\s*\[\s*{p}\s*\]"
+            ))
+            .ok()?;
+            let body = text.find('{').map_or("", |at| &text[at..]);
+            if debits.is_match(body) {
+                verdict = true;
+                break;
+            }
+            // Delegation with the parameter still FIRST: `_transfer(from, to, v)` ->
+            // `_update(from, to, v)`. Internal helpers only (`[^\w.]` before the name):
+            // `token.transfer(to, ..)` credits `to`. An inherited helper (no definition
+            // here) proves nothing about the parameter's position.
+            let forwards =
+                Regex::new(&format!(r"(?:^|[^\w.])([A-Za-z_]\w*)\s*\(\s*{p}\s*,")).ok()?;
+            for caps in forwards.captures_iter(body) {
+                let callee = caps.get(1).map_or("", |m| m.as_str());
+                if matches!(
+                    callee,
+                    "require" | "assert" | "if" | "while" | "for" | "emit" | "revert"
+                ) {
+                    continue;
+                }
+                if go(callee, resolve, depth + 1, visited) == Some(true) {
+                    verdict = true;
+                    break;
+                }
+            }
+            if verdict {
+                break;
+            }
+        }
+        Some(verdict)
+    }
+    go(name, resolve, 0, &mut Vec::new())
+}
+
+/// Structural evidence that a public function needs no owner/role modifier because the
+/// CALLER is the principal of the operation -- the account being debited or the one
+/// whose authority is being checked.
+///
+/// This exists for the name-based access-control rules (`function (transfer|burn|mint|
+/// withdraw|set...)` without a modifier), which otherwise report every standard token
+/// entrypoint: `ERC20.transfer`, `ERC20Burnable.burn`, `ERC1155.setApprovalForAll`.
+///
+/// The test is deliberately positional, never "msg.sender appears somewhere". These are
+/// all real bugs and none of them is accepted as evidence:
+///
+/// ```text
+/// function mint(uint256 a) public { _mint(msg.sender, a); }                 // free mint
+/// function withdraw() public { payable(msg.sender).transfer(bal); }         // open drain
+/// function transferOwnership() public { _transferOwnership(msg.sender); }   // takeover
+/// function setAdmin() public { admins[msg.sender] = true; }                 // self-grant
+/// function setOwner(address o) public { owner = o; emit Set(msg.sender); }  // event only
+/// ```
+///
+/// In each the caller is the BENEFICIARY. What is accepted is the caller as the source:
+///
+/// * first argument of an internal debit/ownership helper (`_burn(caller, ..)`,
+///   `_transfer(caller, ..)`, `_approve(caller, ..)`, `_setApprovalForAll(caller, ..)`,
+///   `_deposit(caller, ..)`), excluding privileged targets (`*Ownership`, `*Role`, ...);
+/// * a debit of the caller's own mapping slot (`balances[msg.sender] -= x`) or the
+///   caller setting their own allowance/approval/operator entry;
+/// * an explicit authorization check: caller compared against something other than
+///   `address(0)`/`tx.origin` in a guard, `hasRole(.., caller)`, `isApprovedForAll(x, caller)`,
+///   `_spendAllowance(..)`, `_checkAuthorized(..)`, the OZ v5 `_update(.., .., caller)` auth slot;
+/// * a thin wrapper that only forwards to a same-name overload, which is checked itself;
+/// * delegation to a sibling PUBLIC entrypoint that the access-control detectors judge on
+///   its own (`safeTransferFrom` -> `transferFrom`). Modifiers and inline guards of a
+///   public function still run when it is called internally, so its protection carries
+///   over -- and if it has none, the finding is reported there.
+///
+/// `function_text` is the output of [`function_text`]; `name` is the function's name;
+/// `file_code` is the whole file, used only to look up a sibling function's visibility.
+pub(crate) fn caller_scoped_authorization(
+    function_text: &str,
+    name: &str,
+    file_code: &str,
+    line: usize,
+) -> bool {
+    let Some(open) = function_text.find('{') else {
+        return false;
+    };
+    let body = &function_text[open + 1..];
+    // Sibling definitions are resolved within the judged function's own contract and its
+    // in-file bases: another contract's `_withdraw` (which may well debit) must not vouch
+    // for this contract's `_withdraw` (which may pay out).
+    let index = SourceIndex::for_source(file_code);
+    let sibling_text = |callee: &str| -> Vec<String> {
+        let lineage = index.lineage(line);
+        index
+            .callables
+            .iter()
+            .filter(|c| c.kind == CallableKind::Function && c.name == callee)
+            .filter(|c| index.visible_from(c, &lineage))
+            .map(|c| index.text(c.start, c.end))
+            .collect()
+    };
+
+    // A function with no statements at all changes no state and moves no value: there is
+    // nothing for a modifier to protect, whatever its name suggests. (`function_text` has
+    // already stripped comments, so a body holding only a comment is empty here.)
+    if body.trim().trim_end_matches('}').trim().is_empty() {
+        return true;
+    }
+
+    // Locals that are the caller under another name: `address owner = _msgSender();`.
+    let aliases: Vec<&str> =
+        re!(r"\baddress(?:\s+payable)?\s+(\w+)\s*=\s*(?:msg\.sender|_msgSender\s*\(\s*\))\s*;")
+            .captures_iter(body)
+            .filter_map(|c| c.get(1).map(|m| m.as_str()))
+            .collect();
+    let is_caller = |expr: &str| {
+        let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+        compact == "msg.sender" || compact == "_msgSender()" || aliases.contains(&compact.as_str())
+    };
+
+    // --- Internal calls: caller as debited principal, or an authorization helper -------
+    const DEBIT_STEMS: [&str; 12] = [
+        "burn",
+        "transfer",
+        "safetransfer",
+        "safebatchtransfer",
+        "batchtransfer",
+        "approve",
+        "setapprovalforall",
+        "setoperator",
+        "deposit",
+        "withdraw",
+        "redeem",
+        "delegate",
+    ];
+    const PRIVILEGED: [&str; 9] = [
+        "owner",
+        "admin",
+        "role",
+        "govern",
+        "implementation",
+        "beacon",
+        "fee",
+        "treasury",
+        "guardian",
+    ];
+    // Helpers whose mere invocation is an authorization check.
+    const AUTH_HELPERS: [&str; 6] = [
+        "_spendAllowance",
+        "_checkAuthorized",
+        "_checkRole",
+        "_checkOwner",
+        "_checkCanCall",
+        "_requireCallerIsOwner",
+    ];
+    // Name stems the access-control detectors report on (see `analyze_access_control`).
+    const JUDGED_STEMS: [&str; 7] = [
+        "withdraw", "transfer", "mint", "burn", "pause", "upgrade", "destroy",
+    ];
+    // Token-standard entrypoints: public by specification (ERC-20/721/1155).
+    const STANDARD_ENTRYPOINTS: [&str; 5] = [
+        "transfer",
+        "transferFrom",
+        "safeTransferFrom",
+        "safeBatchTransferFrom",
+        "approve",
+    ];
+    // Predicates that authorize when the caller is one of their arguments.
+    const AUTH_PREDICATES: [&str; 8] = [
+        "hasrole",
+        "isapproved",
+        "isauthorized",
+        "isoperator",
+        "isowner",
+        "isadmin",
+        "cancall",
+        "isallowed",
+    ];
+
+    // `[^\w.]` before the name: a member call (`token.transfer(msg.sender, x)` pays the
+    // caller; it is not this contract debiting them) must not count.
+    let call = re!(r"(?:^|[^\w.])(_*[A-Za-z]\w*)\s*\(");
+    for caps in call.captures_iter(body) {
+        let Some(callee) = caps.get(1) else { continue };
+        // `emit Transfer(msg.sender, ..)` / `revert Unauthorized(msg.sender)` are not calls.
+        let before = body[..callee.start()].trim_end();
+        if before.ends_with("emit") || before.ends_with("revert") || before.ends_with("new") {
+            continue;
+        }
+        let Some(args) = split_call_arguments(&body[caps.get(0).map_or(0, |m| m.end())..]) else {
+            continue;
+        };
+        let callee = callee.as_str();
+        if AUTH_HELPERS.contains(&callee) {
+            return true;
+        }
+        let lowered = callee.trim_start_matches('_').to_lowercase();
+        if AUTH_PREDICATES.iter().any(|p| lowered.contains(p)) && args.iter().any(|a| is_caller(a))
+        {
+            return true;
+        }
+        // OpenZeppelin v5 ERC-721: `_update(to, tokenId, auth)` authorizes `auth`. Only the
+        // LAST slot counts -- `_update(msg.sender, id, address(0))` is an unchecked mint.
+        if callee == "_update" && args.len() == 3 && is_caller(args[2]) {
+            return true;
+        }
+        if args.len() >= 2
+            && is_caller(args[0])
+            && DEBIT_STEMS.iter().any(|stem| lowered.starts_with(stem))
+            && !PRIVILEGED.iter().any(|word| lowered.contains(word))
+        {
+            // The stem says "debit"; the DEFINITION decides. In `_withdraw(address to,
+            // uint256 a) { to.call{value: a}("") }` the first parameter is the
+            // RECIPIENT, and `withdraw(a) { _withdraw(msg.sender, a); }` is an open
+            // drain. When the callee is defined in this file, its body must actually
+            // debit its first parameter; the stem list is trusted only for callees
+            // defined elsewhere (OpenZeppelin's `_withdraw(caller, receiver, owner, ..)`,
+            // `_burn(account, ..)`, ...), whose bodies cannot be inspected here.
+            match sibling_debits_first_parameter(callee, &sibling_text) {
+                Some(true) | None => return true,
+                Some(false) => {}
+            }
+        }
+        // Delegation to a sibling entrypoint that is itself judged by the access-control
+        // detectors. It must be provably public/external: an `internal` helper carries no
+        // guard of its own, so `withdrawAll() { transferFunds(to, bal); }` stays reported.
+        // When the callee is not defined in this file (inherited), only the token-standard
+        // entrypoints, which the ERCs require to be public, are accepted.
+        if callee != name
+            && !callee.starts_with('_')
+            && JUDGED_STEMS.iter().any(|stem| lowered.contains(stem))
+            && !PRIVILEGED.iter().any(|word| lowered.contains(word))
+        {
+            match sibling_is_externally_visible(file_code, callee) {
+                Some(true) => return true,
+                Some(false) => {}
+                None => {
+                    if STANDARD_ENTRYPOINTS.contains(&callee) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // --- The caller's own storage slot ---------------------------------------------------
+    // Debit: `balances[msg.sender] -= amount`, zeroing `deposits[msg.sender] = 0`,
+    // `delete stakes[msg.sender]`; also nested keys and struct fields
+    // (`x[msg.sender][id] -= ..`, `stakes[msg.sender].amount -= ..`).
+    // The last alternative is the checked-then-unchecked idiom
+    // `shares[msg.sender] = balance - amount;` -- a right-hand side that subtracts and
+    // never adds (`= balance + amount` is a credit and does not match).
+    let debit = re!(
+        r"\[\s*([^\[\]]+?)\s*\]\s*(?:\[[^\[\]]*\]\s*|\.\w+\s*)*(?:-=|=\s*0\s*;|=\s*[^;=+\-]+-[^;=+]+;)"
+    );
+    let delete_slot = re!(r"\bdelete\s+\w+\s*\[\s*([^\[\]]+?)\s*\]");
+    if debit
+        .captures_iter(body)
+        .chain(delete_slot.captures_iter(body))
+        .any(|c| c.get(1).is_some_and(|key| is_caller(key.as_str())))
+    {
+        return true;
+    }
+    // Self-service approval: `allowance[msg.sender][spender] = amount`. Restricted to
+    // allowance/approval/operator tables -- `admins[msg.sender] = true` is a self-grant.
+    let self_approval = re!(r"(\w+)\s*\[\s*([^\[\]]+?)\s*\]\s*\[[^\[\]]*\]\s*=[^=]");
+    if self_approval.captures_iter(body).any(|c| {
+        let table = c.get(1).map_or("", |m| m.as_str()).to_lowercase();
+        (table.contains("allow") || table.contains("approv") || table.contains("operator"))
+            && c.get(2).is_some_and(|key| is_caller(key.as_str()))
+    }) {
+        return true;
+    }
+
+    // --- Explicit guard comparing the caller against an authority ------------------------
+    let guard = re!(r"(?:require|if)\s*\(([^;{}]{0,300})");
+    let comparison = re!(
+        r"([A-Za-z_][\w.]*(?:\[[^\[\]]*\]|\([^()]*\))*)\s*(?:==|!=)\s*([A-Za-z_][\w.]*(?:\[[^\[\]]*\]|\([^()]*\))*)"
+    );
+    let not_an_authority = |expr: &str| {
+        let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+        compact == "address(0)" || compact == "tx.origin" || compact == "address(0x0)"
+    };
+    for g in guard.captures_iter(body) {
+        let condition = g.get(1).map_or("", |m| m.as_str());
+        for c in comparison.captures_iter(condition) {
+            let lhs = c.get(1).map_or("", |m| m.as_str());
+            let rhs = c.get(2).map_or("", |m| m.as_str());
+            if (is_caller(lhs) && !not_an_authority(rhs) && !is_caller(rhs))
+                || (is_caller(rhs) && !not_an_authority(lhs) && !is_caller(lhs))
+            {
+                return true;
+            }
+        }
+    }
+
+    // --- Thin overload wrapper -------------------------------------------------------------
+    // `function transferAndCall(a, v) { return transferAndCall(a, v, ""); }` -- the
+    // overload doing the work is matched by the same rule and judged on its own body.
+    // That holds only if the overload is PUBLIC/EXTERNAL and defined here: forwarding to
+    // `function withdraw(uint256) internal { payable(msg.sender).transfer(amount); }` is
+    // the open drain itself, and an internal overload is never judged by the rule.
+    let statements = body.matches(';').count();
+    if statements == 1 && !name.is_empty() {
+        let forwards = body.match_indices(name).any(|(at, _)| {
+            let before_ok = body[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '.'));
+            before_ok && body[at + name.len()..].trim_start().starts_with('(')
+        });
+        if forwards && sibling_is_externally_visible(file_code, name) == Some(true) {
+            return true;
+        }
+    }
+
+    false
+}
+
 impl ContractContext {
     /// Does `line` fall inside a contract that is itself a mock or test helper?
     ///
@@ -196,6 +1327,13 @@ impl ContractContext {
     /// suppresses findings only within its own body.
     pub fn is_in_mock_contract(&self, line: usize) -> bool {
         self.mock_spans
+            .iter()
+            .any(|&(start, end)| line >= start && line <= end)
+    }
+
+    /// Does `line` fall inside the body of an `interface` declaration?
+    pub fn is_in_interface_body(&self, line: usize) -> bool {
+        self.interface_spans
             .iter()
             .any(|&(start, end)| line >= start && line <= end)
     }
@@ -219,26 +1357,33 @@ impl FalsePositiveFilter {
         crate::parser::strip_comments(content)
     }
 
-    /// Build the list of safe-pattern regexes. Each entry maps a vulnerability
-    /// category to a regex that, if it matches the contract source, indicates
-    /// the contract already mitigates that class of vulnerability. These are
-    /// broad whole-file checks; category-specific filters perform finer-grained
-    /// analysis afterwards.
+    /// FILE-GLOBAL safe patterns: facts that genuinely hold for every line of the file.
+    ///
+    /// Only compiler-level facts qualify. Everything else that used to live in this
+    /// table matched the whole file and so let one guarded function excuse every
+    /// unguarded one; those entries now require evidence local to the finding and live in
+    /// the per-category filters (`filter_reentrancy`, `filter_unchecked_returns`,
+    /// `filter_proxy_upgrade`, `filter_signature`) and, for the contract-level
+    /// access-control case, [`Self::locally_mitigated`]. Audit of the former table:
+    ///
+    /// | former entry (whole file)                         | now                                   |
+    /// |---------------------------------------------------|---------------------------------------|
+    /// | Reentrancy: `nonReentrant`/`ReentrancyGuard`/lock | local: header, body, invoked helpers  |
+    /// | Reentrancy: "CEI pattern" text                    | REMOVED: matched code-only text, so it |
+    /// |                                                   | could only ever hit an identifier or  |
+    /// |                                                   | string; a claim is not a mitigation   |
+    /// | Arithmetic: `using SafeMath for` / `SafeMath.`    | stays global (library attached        |
+    /// |                                                   | file/contract-wide)                   |
+    /// | Arithmetic: pragma >= 0.8                         | stays global, EXCEPT inside           |
+    /// |                                                   | `unchecked { }`, where it is false    |
+    /// | AccessControl: `onlyOwner`/`onlyRole`/... names   | local: this function's header         |
+    /// | AccessControl: `require(msg.sender ==`            | local: body + invoked modifiers/helpers|
+    /// | UncheckedReturnValues: `using SafeERC20`          | local: the flagged call itself        |
+    /// | UnprotectedProxyUpgrade: guarded `_authorizeUpgrade` | the hook of THIS contract/lineage  |
+    /// | SignatureVulnerabilities: `ECDSA.recover` anywhere| local, malleability findings only     |
     fn create_safe_patterns() -> Vec<SafePattern> {
         vec![
-            // Reentrancy: suppress if any reentrancy guard mechanism is present
-            SafePattern {
-                category: VulnerabilityCategory::Reentrancy,
-                pattern: re!(
-                    r"(?i)(ReentrancyGuard|nonReentrant|_reentrancyGuard|locked\s*=\s*true)"
-                ),
-            },
-            // Reentrancy: suppress if a CEI pattern annotation exists in comments
-            SafePattern {
-                category: VulnerabilityCategory::Reentrancy,
-                pattern: re!(r"CEI\s*pattern|checks-effects-interactions"),
-            },
-            // Arithmetic: suppress if SafeMath is imported (pre-0.8 protection)
+            // Arithmetic: suppress if SafeMath is attached (pre-0.8 protection)
             SafePattern {
                 category: VulnerabilityCategory::ArithmeticIssues,
                 pattern: re!(r"using\s+SafeMath\s+for|SafeMath\."),
@@ -248,38 +1393,130 @@ impl FalsePositiveFilter {
                 category: VulnerabilityCategory::ArithmeticIssues,
                 pattern: re!(r"pragma\s+solidity\s*[\^>=<]*\s*0\.[89]"),
             },
-            // Access control: suppress if common owner/role modifier keywords found
-            SafePattern {
-                category: VulnerabilityCategory::AccessControl,
-                pattern: re!(
-                    r"(?i)(onlyOwner|onlyAdmin|onlyRole|onlyMinter|onlyGovernance|requiresAuth|auth\(\))"
-                ),
-            },
-            // Access control: suppress if inline require checks msg.sender
-            SafePattern {
-                category: VulnerabilityCategory::AccessControl,
-                pattern: re!(
-                    r"require\s*\(\s*msg\.sender\s*==|require\s*\(\s*_msgSender\s*\(\s*\)\s*=="
-                ),
-            },
-            // Unchecked returns: suppress if SafeERC20 wrappers are used
-            SafePattern {
-                category: VulnerabilityCategory::UncheckedReturnValues,
-                pattern: re!(r"using\s+SafeERC20\s+for|\.safeTransfer\(|\.safeTransferFrom\("),
-            },
-            // Proxy upgrade: suppress if _authorizeUpgrade is protected by onlyOwner
-            SafePattern {
-                category: VulnerabilityCategory::UnprotectedProxyUpgrade,
-                pattern: re!(
-                    r"_authorizeUpgrade\s*\([^)]*\)\s*internal\s*(virtual\s*)?(override\s*)?onlyOwner"
-                ),
-            },
-            // Signature: suppress if using OZ ECDSA or SignatureChecker (handles malleability)
-            SafePattern {
-                category: VulnerabilityCategory::SignatureVulnerabilities,
-                pattern: re!(r"ECDSA\.recover|ECDSA\.tryRecover|SignatureChecker"),
-            },
         ]
+    }
+
+    /// Is this ArithmeticIssues finding inside an `unchecked { }` block, where neither the
+    /// 0.8 compiler nor (in practice) SafeMath protects it? Bare loop-counter steps
+    /// (`++i`) are excluded: that is the idiom `unchecked` exists for.
+    fn arithmetic_is_unchecked(vuln: &Vulnerability, ctx: &ContractContext) -> bool {
+        ctx.index.in_unchecked_block(vuln.line_number)
+            && !re!(r"^\s*(?:unchecked\s*\{\s*)?(?:\+\+\w+|--\w+|\w+\+\+|\w+--|\w+\s*\+=\s*1)\s*;?\s*\}?\s*$")
+                .is_match(&vuln.code_snippet)
+    }
+
+    /// The statement a finding points at: its line, extended to the terminating `;`.
+    fn flagged_statement(ctx: &ContractContext, line: usize) -> String {
+        Self::flagged_statement_span(ctx, line).0
+    }
+
+    /// [`Self::flagged_statement`] plus the number of source lines it spans.
+    fn flagged_statement_span(ctx: &ContractContext, line: usize) -> (String, usize) {
+        let mut statement = String::new();
+        let mut spanned = 0;
+        for text in ctx.code_only.lines().skip(line.saturating_sub(1)).take(6) {
+            statement.push_str(text);
+            statement.push(' ');
+            spanned += 1;
+            if text.contains(';') || text.contains('{') {
+                break;
+            }
+        }
+        (statement, spanned)
+    }
+
+    /// Does the flagged call itself go through a reverting wrapper, or have its result
+    /// checked? `using SafeERC20 for IERC20` elsewhere in the file says nothing about a
+    /// raw `token.transfer(to, amount);` on THIS line.
+    fn return_value_handled_here(vuln: &Vulnerability, ctx: &ContractContext) -> bool {
+        let (statement, statement_lines) = Self::flagged_statement_span(ctx, vuln.line_number);
+        if re!(r"\.\s*safe(?:Transfer|TransferFrom|Approve|IncreaseAllowance|DecreaseAllowance)\s*\(|\bSafeERC20\s*\.|\bSafeTransferLib\s*\.|\bTransferHelper\s*\.")
+            .is_match(&statement)
+            || re!(r"\b(?:require|assert|if)\s*\(|\breturn\b").is_match(&statement)
+        {
+            return true;
+        }
+        // Captured into a variable: `bool sent = token.transfer(..)` or `(bool ok, ) =`.
+        // Capturing is not checking -- `sent` must be READ afterwards, in a guard or a
+        // boolean expression, somewhere later in the same function.
+        let captured = re!(r"^\s*(?:\(\s*)?(?:bool\s+)?([A-Za-z_]\w*)\s*(?:,[^)]*\))?\s*=[^=]")
+            .captures(statement.trim_start())
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string());
+        let Some(var) = captured else {
+            return false;
+        };
+        let Some(callable) = ctx.index.callable_at(vuln.line_number) else {
+            return false;
+        };
+        // Everything in the function AFTER the capturing statement's line(s). (The
+        // statement is assembled with spaces, not newlines, so its span is counted while
+        // it is built rather than read back from the text.)
+        let rest: String = ctx
+            .index
+            .lines
+            .iter()
+            .take(callable.end)
+            .skip(vuln.line_number.saturating_sub(1) + statement_lines)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let v = regex::escape(&var);
+        Regex::new(&format!(
+            r"(?:require|assert|if|while)\s*\([^;]*\b{v}\b|\breturn\b[^;]*\b{v}\b|\b{v}\b\s*(?:&&|\|\||\?)|(?:&&|\|\|)\s*!?\s*\b{v}\b|!\s*{v}\b\s*\)"
+        ))
+        .is_ok_and(|read_later| read_later.is_match(&rest))
+    }
+
+    /// Is the `_authorizeUpgrade` hook that governs the contract at `line` guarded?
+    /// The hook must belong to this contract or an in-file base -- a guarded hook in an
+    /// unrelated contract of the same file protects nothing here.
+    fn authorize_upgrade_is_guarded(ctx: &ContractContext, line: usize) -> bool {
+        authorize_upgrade_is_guarded(&ctx.index, line, &ctx.custom_modifiers)
+    }
+
+    /// Category mitigations that need evidence LOCAL to the finding (see
+    /// [`Self::create_safe_patterns`] for the audit of what moved here and why).
+    ///
+    /// Only the access-control entry lives here: it is the one former whole-file pattern
+    /// whose local form also answers CONTRACT-level findings, which `filter_access_control`
+    /// deliberately leaves alone. The other moved entries (reentrancy guard, SafeERC20,
+    /// guarded `_authorizeUpgrade`, ECDSA malleability) are exactly what the unconditional
+    /// category filters (`filter_reentrancy`, `filter_unchecked_returns`,
+    /// `filter_proxy_upgrade`, `filter_signature`) already decide, so repeating them here
+    /// only ran the same local-evidence walk twice per finding.
+    fn locally_mitigated(&self, vuln: &Vulnerability, ctx: &ContractContext) -> bool {
+        match vuln.category {
+            VulnerabilityCategory::AccessControl => has_local_access_control(
+                &ctx.index.local_evidence(vuln.line_number),
+                &ctx.custom_modifiers,
+            ),
+            _ => false,
+        }
+    }
+
+    /// OpenZeppelin ECDSA / SignatureChecker reject malleable signatures -- which is all
+    /// they do. That excuses a MALLEABILITY finding whose own function recovers through
+    /// them; it never excused `abi.encodePacked` hash collisions or replay, which the old
+    /// whole-file check silenced along with everything else in the category.
+    fn malleability_handled_locally(vuln: &Vulnerability, ctx: &ContractContext) -> bool {
+        let title = vuln.title.to_lowercase();
+        if !(title.contains("malleab") || title.contains("s-value")) {
+            return false;
+        }
+        if vuln.code_snippet.contains("ecrecover(")
+            || Self::flagged_statement(ctx, vuln.line_number).contains("ecrecover(")
+        {
+            return false; // the raw primitive is what is being flagged
+        }
+        let evidence = ctx.index.local_evidence(vuln.line_number);
+        let scope = if evidence.in_function {
+            evidence.reachable_code()
+        } else {
+            evidence.closure
+        };
+        re!(r"\bECDSA\s*\.\s*(?:recover|tryRecover)\s*\(|\bSignatureChecker\s*\.|\.\s*(?:recover|tryRecover)\s*\(")
+            .is_match(&scope)
     }
 
     /// Parse the full contract source to extract contextual information that
@@ -365,6 +1602,8 @@ impl FalsePositiveFilter {
         // report. Scoping to the declaring contract's own line range means a mock or test
         // helper sitting beside production code no longer hides bugs in its neighbour.
         ctx.mock_spans = Self::mock_contract_spans(content);
+        ctx.interface_spans = Self::interface_body_spans(&ctx.code_only);
+        ctx.index = SourceIndex::new(&ctx.code_only);
 
         // Detect broad access-control patterns (Ownable, RBAC, modifier keywords)
         ctx.has_access_control = content.contains("Ownable")
@@ -373,8 +1612,10 @@ impl FalsePositiveFilter {
             || content.contains("onlyRole");
 
         // Extract custom modifier names (used later to check per-function guards)
-        let modifier_pattern = re!(r"modifier\s+(\w+)");
-        for cap in modifier_pattern.captures_iter(content) {
+        // From code only: in the raw source, the prose "the modifier on this function"
+        // declares a modifier called `on`.
+        let modifier_pattern = re!(r"\bmodifier\s+(\w+)");
+        for cap in modifier_pattern.captures_iter(&ctx.code_only) {
             if let Some(name) = cap.get(1) {
                 ctx.custom_modifiers.push(name.as_str().to_string());
             }
@@ -431,18 +1672,43 @@ impl FalsePositiveFilter {
     ///    related findings within function scope are merged, and threat model
     ///    findings are suppressed when specific detections exist.
     pub fn filter(&self, vulnerabilities: Vec<Vulnerability>, content: &str) -> Vec<Vulnerability> {
-        let ctx = self.extract_context(content);
+        let mut ctx = self.extract_context(content);
 
         // Interface-only files have no executable code; discard all findings
         if ctx.is_interface_only {
             return vec![];
         }
 
-        // Stage 2: apply per-finding safe-pattern and category-specific filters
-        let mut filtered: Vec<Vulnerability> = vulnerabilities
-            .into_iter()
-            .filter(|v| self.should_keep(v, content, &ctx))
-            .collect();
+        // Stage 2: apply per-finding safe-pattern and category-specific filters.
+        //
+        // Two passes when the file declares an interface beside its code: a finding
+        // anchored on a prototype is dropped as redundant only if the same title SURVIVES
+        // on real code. Judging that from the pre-filter titles lost both instances when
+        // the real one was filtered out afterwards. The original order is restored so the
+        // later "keep the first" de-duplication sees the findings as they were reported.
+        let mut filtered: Vec<Vulnerability> = if ctx.interface_spans.is_empty() {
+            vulnerabilities
+                .into_iter()
+                .filter(|v| self.should_keep(v, content, &ctx))
+                .collect()
+        } else {
+            let (inside, outside): (Vec<_>, Vec<_>) = vulnerabilities
+                .into_iter()
+                .enumerate()
+                .partition(|(_, v)| ctx.is_in_interface_body(v.line_number));
+            let mut kept: Vec<(usize, Vulnerability)> = outside
+                .into_iter()
+                .filter(|(_, v)| self.should_keep(v, content, &ctx))
+                .collect();
+            ctx.titles_outside_interfaces = kept.iter().map(|(_, v)| v.title.clone()).collect();
+            kept.extend(
+                inside
+                    .into_iter()
+                    .filter(|(_, v)| self.should_keep(v, content, &ctx)),
+            );
+            kept.sort_by_key(|(order, _)| *order);
+            kept.into_iter().map(|(_, v)| v).collect()
+        };
 
         // Stage 3: adjust confidence scores based on contract context
         for vuln in &mut filtered {
@@ -654,8 +1920,94 @@ impl FalsePositiveFilter {
         spans
     }
 
+    /// Line spans (1-based, inclusive) of `interface` BODIES, by brace matching.
+    ///
+    /// `code` must be comment-stripped (line indices are preserved by the stripper). The
+    /// declaration line itself is excluded, so a finding about the interface as a whole
+    /// keeps its anchor; only the prototypes inside are covered.
+    fn interface_body_spans(code: &str) -> Vec<(usize, usize)> {
+        let decl = re!(r"^\s*interface\s+\w+");
+        let masked = crate::parser::strip_comments_and_strings(code);
+        let lines: Vec<&str> = masked.lines().collect();
+        let mut spans = Vec::new();
+        let mut idx = 0;
+        while idx < lines.len() {
+            if !decl.is_match(lines[idx]) {
+                idx += 1;
+                continue;
+            }
+            let mut depth: i32 = 0;
+            let mut opened = false;
+            let mut end = idx;
+            for (offset, line) in lines.iter().enumerate().skip(idx) {
+                for ch in line.chars() {
+                    match ch {
+                        '{' => {
+                            opened = true;
+                            depth += 1;
+                        }
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                end = offset;
+                if opened && depth <= 0 {
+                    break;
+                }
+            }
+            if opened && end > idx {
+                spans.push((idx + 2, end + 1));
+            }
+            idx = end + 1;
+        }
+        spans
+    }
+
     /// Determine if a vulnerability should be kept
     fn should_keep(&self, vuln: &Vulnerability, content: &str, ctx: &ContractContext) -> bool {
+        // An interface body holds prototypes only: no statements, no state, nothing that
+        // executes. `filter()` already discards interface-ONLY files for that reason; this
+        // extends the idea to an interface declared beside a contract in one file (the
+        // normal layout for single-file and flattened sources), where rules that key on a
+        // function NAME report the prototype: "Chainlink Staleness Check Missing" on
+        // `function latestRoundData() external view returns (...);`, "Read-Only
+        // Reentrancy" on `function totalSupply() external view returns (uint256);`.
+        //
+        // It is deliberately NOT a blanket drop. Several analyzers make a WHOLE-FILE claim
+        // ("decimals() is never checked", "no emergency stop") and merely anchor it on the
+        // first textual match, which can be a prototype; dropping those loses a real
+        // finding. So a finding inside an interface body is removed only when it is
+        // provably redundant or provably about the prototype itself:
+        //   1. the same title also survives outside every interface body in this file
+        //      (the real instance is reported; this one duplicates it), or
+        //   2. its title names the prototype's own function ("... in afterExecution"),
+        //      i.e. it is explicitly a per-function claim about something with no body.
+        if ctx.is_in_interface_body(vuln.line_number) {
+            if ctx.titles_outside_interfaces.contains(&vuln.title) {
+                return false;
+            }
+            let prototype_name = re!(r"\bfunction\s+([A-Za-z_]\w*)")
+                .captures(&vuln.code_snippet)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str());
+            if let Some(name) = prototype_name {
+                let names_prototype = vuln.title.match_indices(name).any(|(at, _)| {
+                    let before_ok = vuln.title[..at]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+                    let after_ok = vuln.title[at + name.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+                    before_ok && after_ok
+                });
+                if names_prototype {
+                    return false;
+                }
+            }
+        }
+
         // Skip all findings in test/mock contracts if strict mode
         if self.config.strict_mode
             && (ctx.is_test_contract || ctx.is_in_mock_contract(vuln.line_number))
@@ -710,15 +2062,56 @@ impl FalsePositiveFilter {
         // checks-effects-interactions` removed a genuine "State Change After External
         // Call" reentrancy finding, and `// no ReentrancyGuard here` did the same. A
         // comment is a claim, not a mitigation.
-        // Gated on `semantic_analysis`: these whole-file patterns are the "semantic
-        // analysis of code patterns (CEI ordering, modifier presence)" the knob documents.
+        // Gated on `semantic_analysis`: these patterns are the "semantic analysis of code
+        // patterns (CEI ordering, modifier presence)" the knob documents.
+        //
+        // Two tiers. File-global FACTS (compiler version, SafeMath) apply to every line --
+        // except arithmetic inside `unchecked { }`, which the 0.8 compiler does not check.
+        // Everything else needs evidence local to the finding: one guarded function must
+        // not excuse its unguarded neighbour.
         if self.config.semantic_analysis {
+            let unchecked_arithmetic =
+                matches!(vuln.category, VulnerabilityCategory::ArithmeticIssues)
+                    && Self::arithmetic_is_unchecked(vuln, ctx);
             for safe in &self.safe_patterns {
-                if safe.category == vuln.category && safe.pattern.is_match(&ctx.code_only) {
+                if safe.category == vuln.category
+                    && !unchecked_arithmetic
+                    && safe.pattern.is_match(&ctx.code_only)
+                {
                     return false;
                 }
             }
+            if self.locally_mitigated(vuln, ctx) {
+                return false;
+            }
         }
+
+        // Contract-level mitigations ("a timelock exists", "`_disableInitializers()` is
+        // called", "SafeCast is attached") are judged against the finding's own CONTRACT:
+        // its body, its in-file base contracts and the file-level declarations -- in code,
+        // not comments. They used to be `content.contains(..)` over the raw file, so an
+        // unrelated contract (or a comment) in the same file could supply the mitigation.
+        // Built only for the categories that consult it.
+        let scope: String = if matches!(
+            vuln.category,
+            VulnerabilityCategory::UnprotectedProxyUpgrade
+                | VulnerabilityCategory::ProxyAdminVulnerability
+                | VulnerabilityCategory::DoubleClaiming
+                | VulnerabilityCategory::GovernanceAttack
+                | VulnerabilityCategory::MissingStorageGap
+                | VulnerabilityCategory::MissingTimelock
+                | VulnerabilityCategory::UnsafeDowncast
+                | VulnerabilityCategory::UninitializedImplementation
+                | VulnerabilityCategory::DoubleInitialization
+                | VulnerabilityCategory::ERC2771MulticallSpoofing
+                | VulnerabilityCategory::FeeOnTransferAssumption
+                | VulnerabilityCategory::UnprotectedAdminSweep
+                | VulnerabilityCategory::DonationAttackVector
+        ) {
+            ctx.index.contract_scope(vuln.line_number)
+        } else {
+            String::new()
+        };
 
         // Category-specific filtering
         match vuln.category {
@@ -732,8 +2125,14 @@ impl FalsePositiveFilter {
                 self.filter_reentrancy(vuln, content, ctx)
             }
             VulnerabilityCategory::ReadOnlyReentrancy => {
-                // ReadOnlyReentrancy IS about view functions — don't filter by view/pure
-                if ctx.uses_reentrancy_guard {
+                // ReadOnlyReentrancy IS about view functions — don't filter by view/pure.
+                // A view function cannot carry `nonReentrant` itself; what protects its
+                // readers is the guard on the CONTRACT's state-changing functions. So
+                // this is a contract-level fact -- but this contract's (and its in-file
+                // bases'), not some other contract that happens to share the file.
+                if re!(r"(?i)ReentrancyGuard|nonReentrant|_reentrancyGuard")
+                    .is_match(&ctx.index.contract_scope(vuln.line_number))
+                {
                     return false;
                 }
                 if ctx.is_test_contract {
@@ -772,9 +2171,9 @@ impl FalsePositiveFilter {
             VulnerabilityCategory::UnprotectedProxyUpgrade
             | VulnerabilityCategory::ProxyAdminVulnerability => {
                 // FP-7: Suppress transferOwnership findings with Ownable2Step
-                if (content.contains("Ownable2Step")
-                    || content.contains("acceptOwnership")
-                    || content.contains("pendingOwner"))
+                if (scope.contains("Ownable2Step")
+                    || scope.contains("acceptOwnership")
+                    || scope.contains("pendingOwner"))
                     && (vuln.code_snippet.contains("transferOwnership")
                         || vuln.title.contains("transferOwnership")
                         || vuln.description.contains("transferOwnership"))
@@ -812,10 +2211,10 @@ impl FalsePositiveFilter {
             }
             VulnerabilityCategory::DoubleClaiming => {
                 // Don't report if rewardDebt or claimed mapping exists
-                if content.contains("rewardDebt")
-                    || content.contains("claimed[")
-                    || content.contains("hasClaimed")
-                    || content.contains("_claimed")
+                if scope.contains("rewardDebt")
+                    || scope.contains("claimed[")
+                    || scope.contains("hasClaimed")
+                    || scope.contains("_claimed")
                 {
                     return false;
                 }
@@ -942,31 +2341,32 @@ impl FalsePositiveFilter {
             }
             VulnerabilityCategory::GovernanceAttack => {
                 // Don't report if using OZ Governor
-                if content.contains("Governor") && ctx.uses_openzeppelin {
+                if scope.contains("Governor") && ctx.uses_openzeppelin {
                     return false;
                 }
                 // Don't report if timelock is present
-                if content.contains("TimelockController") || content.contains("timelock") {
+                if scope.contains("TimelockController") || scope.contains("timelock") {
                     return false;
                 }
                 true
             }
             VulnerabilityCategory::MissingStorageGap => {
-                // Don't report if __gap exists
-                if content.contains("__gap") {
+                // Don't report if __gap exists -- as a declaration in CODE. A comment that
+                // merely mentions `__gap` reserves no storage.
+                if ctx.code_only.contains("__gap") {
                     return false;
                 }
                 // Don't report for non-upgradeable contracts
-                if !content.contains("Upgradeable") && !content.contains("Initializable") {
+                if !scope.contains("Upgradeable") && !scope.contains("Initializable") {
                     return false;
                 }
                 true
             }
             VulnerabilityCategory::MissingTimelock => {
                 // Don't report if timelock pattern exists
-                if content.contains("TimelockController")
-                    || content.contains("Timelock")
-                    || content.contains("delay") && content.contains("queue")
+                if scope.contains("TimelockController")
+                    || scope.contains("Timelock")
+                    || scope.contains("delay") && scope.contains("queue")
                 {
                     return false;
                 }
@@ -985,7 +2385,7 @@ impl FalsePositiveFilter {
             }
             VulnerabilityCategory::UnsafeDowncast => {
                 // Don't report if SafeCast is used
-                if content.contains("SafeCast") || content.contains("safeCast") {
+                if scope.contains("SafeCast") || scope.contains("safeCast") {
                     return false;
                 }
                 true
@@ -993,7 +2393,7 @@ impl FalsePositiveFilter {
             VulnerabilityCategory::UninitializedImplementation
             | VulnerabilityCategory::DoubleInitialization => {
                 // Don't report if _disableInitializers is present
-                if content.contains("_disableInitializers") {
+                if scope.contains("_disableInitializers") {
                     return false;
                 }
                 // Don't report if initializer modifier is on the function
@@ -1024,21 +2424,21 @@ impl FalsePositiveFilter {
             // --- v0.7.0 new category filters ---
             VulnerabilityCategory::ERC2771MulticallSpoofing => {
                 // Suppress if using OZ ERC2771Forwarder v4.9+ (fixed version)
-                if content.contains("ERC2771Forwarder") {
+                if scope.contains("ERC2771Forwarder") {
                     return false;
                 }
                 // Suppress if multicall override strips suffix
-                if content.contains("_msgData()") && content.contains("multicall") {
+                if scope.contains("_msgData()") && scope.contains("multicall") {
                     return false;
                 }
                 true
             }
             VulnerabilityCategory::FeeOnTransferAssumption => {
                 // Suppress if balance diff pattern exists anywhere in the function
-                if content.contains("balanceBefore")
-                    || content.contains("balanceAfter")
-                    || content.contains("received =")
-                    || content.contains("_before") && content.contains("_after")
+                if scope.contains("balanceBefore")
+                    || scope.contains("balanceAfter")
+                    || scope.contains("received =")
+                    || scope.contains("_before") && scope.contains("_after")
                 {
                     return false;
                 }
@@ -1061,9 +2461,9 @@ impl FalsePositiveFilter {
             }
             VulnerabilityCategory::UnprotectedAdminSweep => {
                 // Suppress if timelock exists
-                if content.contains("TimelockController")
-                    || content.contains("Timelock")
-                    || content.contains("delay") && content.contains("queue")
+                if scope.contains("TimelockController")
+                    || scope.contains("Timelock")
+                    || scope.contains("delay") && scope.contains("queue")
                 {
                     return false;
                 }
@@ -1097,9 +2497,9 @@ impl FalsePositiveFilter {
             }
             VulnerabilityCategory::DonationAttackVector => {
                 // Suppress if virtual offset pattern exists
-                if content.contains("virtualAssets")
-                    || content.contains("_decimalsOffset")
-                    || content.contains("INITIAL_DEPOSIT")
+                if scope.contains("virtualAssets")
+                    || scope.contains("_decimalsOffset")
+                    || scope.contains("INITIAL_DEPOSIT")
                 {
                     return false;
                 }
@@ -1138,7 +2538,12 @@ impl FalsePositiveFilter {
     }
 
     /// Filter arithmetic issues
-    fn filter_arithmetic(&self, _vuln: &Vulnerability, ctx: &ContractContext) -> bool {
+    fn filter_arithmetic(&self, vuln: &Vulnerability, ctx: &ContractContext) -> bool {
+        // Both facts below are file-global -- and both stop holding inside an
+        // `unchecked { }` block, where the 0.8 compiler emits no overflow check.
+        if Self::arithmetic_is_unchecked(vuln, ctx) {
+            return true;
+        }
         // Solidity 0.8+ has built-in overflow protection
         if ctx.is_solidity_0_8_plus {
             return false;
@@ -1157,24 +2562,14 @@ impl FalsePositiveFilter {
         content: &str,
         ctx: &ContractContext,
     ) -> bool {
-        // Has reentrancy guard
-        if ctx.uses_reentrancy_guard {
+        // A guard that covers THIS finding: on the enclosing function's header (also when
+        // it spans several lines, or the modifier is inherited from another file), or a
+        // lock taken in its body / an in-file modifier or helper it invokes. It used to
+        // be `ctx.uses_reentrancy_guard` -- "nonReentrant" anywhere in the file -- so one
+        // guarded function silenced every unguarded one beside it.
+        let _ = content;
+        if has_local_reentrancy_guard(&ctx.index.local_evidence(vuln.line_number)) {
             return false;
-        }
-
-        // Check if the specific line has nonReentrant modifier
-        let lines: Vec<&str> = content.lines().collect();
-        if vuln.line_number > 0 && vuln.line_number <= lines.len() {
-            // Look at the function definition for this vulnerability
-            for i in (0..vuln.line_number).rev() {
-                let line = lines[i];
-                if line.contains("function ") {
-                    if line.contains("nonReentrant") || line.contains("reentrancyGuard") {
-                        return false;
-                    }
-                    break;
-                }
-            }
         }
 
         // View/pure functions can't have reentrancy
@@ -1193,112 +2588,93 @@ impl FalsePositiveFilter {
         content: &str,
         ctx: &ContractContext,
     ) -> bool {
-        let lines: Vec<&str> = content.lines().collect();
-        if vuln.line_number > 0 && vuln.line_number <= lines.len() {
-            // Read the full function signature (multi-line: from `function` to `{`)
-            let full_sig = {
-                let start = vuln.line_number.saturating_sub(1);
-                let mut sig = String::new();
-                for &sig_line in lines.iter().skip(start).take(10) {
-                    sig.push_str(sig_line);
-                    sig.push(' ');
-                    if sig_line.contains('{') {
-                        break;
-                    }
-                }
-                sig
-            };
+        let _ = content;
+        let evidence = ctx.index.local_evidence(vuln.line_number);
 
-            // Check for common access control patterns in the full signature
-            let access_patterns = [
-                "onlyOwner",
-                "onlyAdmin",
-                "onlyRole",
-                "onlyMinter",
-                "onlyGovernance",
-                "auth",
-                "authorized",
-                "requiresAuth",
-                "whenNotPaused",
-                "initializer",
-                "nonReentrant",
-            ];
-
-            for pattern in &access_patterns {
-                if full_sig.contains(pattern) {
-                    return false;
-                }
-            }
-
-            // Check for any only* modifier pattern
-            if re!(r"\bonly\w+").is_match(&full_sig) {
-                return false;
-            }
-
-            // Check custom modifiers
-            for modifier in &ctx.custom_modifiers {
-                if full_sig.contains(modifier.as_str()) {
-                    return false;
-                }
-            }
-
-            // Check if it's a view/pure function (read-only, less critical)
-            if full_sig.contains(" view ")
-                || full_sig.contains(" view)")
-                || full_sig.contains(" pure ")
-                || full_sig.contains(" pure)")
-            {
-                return false;
-            }
-
-            // Check if internal/private
-            if full_sig.contains(" internal ") || full_sig.contains(" private ") {
-                return false;
-            }
-
-            // Check for inline access control (look at function body)
-            let start = vuln.line_number;
-            let end_idx = (start + 15).min(lines.len());
-            for &check_line in &lines[start..end_idx] {
-                if check_line.contains("require(msg.sender")
-                    || check_line.contains("require(_msgSender()")
-                    || check_line.contains("if (msg.sender !=")
-                    || check_line.contains("_checkOwner()")
-                    || check_line.contains("_checkRole(")
-                {
-                    return false;
-                }
-                // Stop at function end
-                if check_line.trim() == "}" {
-                    break;
-                }
-            }
+        // Guarded: a modifier on THIS function's header (in-file or inherited -- the name
+        // in the header is the evidence), or a caller check in its brace-matched body or
+        // in a modifier/helper it invokes. `require(msg.sender != address(0))` does not
+        // count. This replaces a 10-line "signature" read forward from the finding line
+        // (wrong for any finding that is not on a declaration) and a 15-line body window.
+        //
+        // Function-scoped only. A contract-level finding in these categories ("Role
+        // Definition Without Admin Setup" on a `bytes32 constant X_ROLE`) is not answered
+        // by "the contract uses `onlyRole` somewhere" -- using the role is not setting up
+        // its admin. The whole-contract answer is given, for the AccessControl category
+        // only, by `locally_mitigated`, exactly where the old whole-file pattern applied.
+        if evidence.in_function && has_local_access_control(&evidence, &ctx.custom_modifiers) {
+            return false;
         }
 
-        // OpenZeppelin Ownable with proper modifiers
-        if ctx.uses_openzeppelin && ctx.inherited_contracts.iter().any(|c| c == "Ownable") {
-            // Check if there are onlyOwner modifiers defined
-            if ctx.custom_modifiers.iter().any(|m| m.starts_with("only")) {
-                return false;
-            }
+        // "Role Definition Without Admin Setup" claims the role's admin relationship may
+        // be unconfigured. The evidence that answers THAT claim is the contract (or an
+        // in-file base) configuring it: `_setRoleAdmin(..)`, or granting
+        // `DEFAULT_ADMIN_ROLE` -- which is the admin of every role by default. (This used
+        // to be suppressed by accident: the old code read a "signature" forward from the
+        // constant's line until the next `{`, and any `only*` word in between hid it.)
+        if vuln.title == "Role Definition Without Admin Setup"
+            && re!(r"\b_setRoleAdmin\s*\(|\b_?(?:grantRole|setupRole)\s*\(\s*DEFAULT_ADMIN_ROLE\b")
+                .is_match(&ctx.index.contract_scope(vuln.line_number))
+        {
+            return false;
         }
 
+        // Visibility and mutability are properties of the enclosing function. For a
+        // finding outside any function, fall back to the flagged line itself.
+        let header = if evidence.in_function {
+            format!(" {} ", evidence.header.replace('\n', " "))
+        } else {
+            format!(" {} ", vuln.code_snippet)
+        };
+        if re!(r"[\s)](?:view|pure)[\s)]").is_match(&header) {
+            return false; // read-only, less critical
+        }
+        if re!(r"[\s)](?:internal|private)[\s)]").is_match(&header) {
+            return false; // not externally callable
+        }
+
+        // REMOVED: "file imports OpenZeppelin, some contract inherits Ownable, and some
+        // `only*` modifier is declared => drop every access-control finding in the file".
+        // That is the "five setters have onlyOwner, the sixth forgot it" blind spot in
+        // its purest form: the more carefully the rest of the file is guarded, the more
+        // certainly the unguarded function was hidden.
         true
     }
 
     /// Filter unchecked return value issues
-    fn filter_unchecked_returns(&self, _vuln: &Vulnerability, ctx: &ContractContext) -> bool {
-        // SafeERC20 handles this
-        if ctx.uses_safe_erc20 {
-            return false;
+    fn filter_unchecked_returns(&self, vuln: &Vulnerability, ctx: &ContractContext) -> bool {
+        // SafeERC20 handles this -- for the calls that go through it. It used to be
+        // `ctx.uses_safe_erc20` ("SafeERC20" anywhere in the file), which hid the one raw
+        // `token.transfer(to, amount);` in a contract that otherwise used the wrapper.
+        if ctx.index.callable_at(vuln.line_number).is_some() {
+            return !Self::return_value_handled_here(vuln, ctx);
         }
-        true
+        // Contract-level claim: answered by the contract, not by its file neighbours.
+        !re!(r"using\s+SafeERC20\s+for|\bSafeERC20\s*\.|\.safeTransfer(?:From)?\(")
+            .is_match(&ctx.index.contract_scope(vuln.line_number))
     }
 
     /// Filter pragma issues
-    fn filter_pragma(&self, _vuln: &Vulnerability, ctx: &ContractContext) -> bool {
+    fn filter_pragma(&self, vuln: &Vulnerability, ctx: &ContractContext) -> bool {
         // Don't report in test contracts
         if ctx.is_test_contract {
+            return false;
+        }
+        // A floating pragma is a finding about a DEPLOYABLE unit: the risk (SWC-103) is
+        // that the bytecode put on chain was built by a compiler nobody tested against.
+        // A file that declares only abstract contracts, libraries, interfaces or free
+        // functions is never compiled on its own -- it is pulled into the compilation of
+        // some concrete contract, and that contract's pragma is what pins the compiler
+        // (and is still reported if it floats). For reusable code a caret range is the
+        // correct choice: pinning `ERC20.sol` to one patch release would make it
+        // unusable by every consumer on another. This was one finding per file on
+        // OpenZeppelin (255 of 484).
+        //
+        // Only "Floating Pragma" is affected. The obsolete/vulnerable compiler-version
+        // findings share this category and apply to any file, so they are kept.
+        if vuln.title == "Floating Pragma"
+            && !re!(r"(?m)^\s*contract\s+\w+").is_match(&ctx.code_only)
+        {
             return false;
         }
         true
@@ -1344,37 +2720,27 @@ impl FalsePositiveFilter {
     /// Filter proxy upgrade issues
     fn filter_proxy_upgrade(
         &self,
-        _vuln: &Vulnerability,
+        vuln: &Vulnerability,
         content: &str,
         ctx: &ContractContext,
     ) -> bool {
-        let context = self
-            .get_context_window(content, _vuln.line_number, 2, 20)
-            .to_lowercase();
-
-        if self.has_access_control_guard(&context) {
+        let _ = content;
+        // The flagged upgrade function is itself guarded (header modifier, or a caller
+        // check in its body / invoked helpers). Was a [-2, +20] line window matched
+        // against words as loose as "governance" and "timelock".
+        let evidence = ctx.index.local_evidence(vuln.line_number);
+        if evidence.in_function && has_local_access_control(&evidence, &ctx.custom_modifiers) {
             return false;
         }
-        // Check for protected upgrade patterns
-        if content.contains("_authorizeUpgrade") && content.contains("onlyOwner") {
-            return false;
-        }
-        if content.contains("_authorizeUpgrade")
-            && (content.contains("onlyRole")
-                || content.contains("requiresAuth")
-                || content.contains("auth")
-                || content.contains("_checkOwner()")
-                || content.contains("_checkRole("))
-        {
-            return false;
-        }
-        if ctx.uses_openzeppelin && content.contains("UUPSUpgradeable") {
-            // OpenZeppelin UUPS requires override of _authorizeUpgrade
-            if content.contains("_authorizeUpgrade") {
-                return false;
-            }
-        }
-        true
+        // UUPS: the public entrypoint is inherited and its protection is the
+        // `_authorizeUpgrade` hook -- of THIS contract (or an in-file base), and only if
+        // that hook is actually guarded. The previous checks were whole-file word
+        // co-occurrence (`_authorizeUpgrade` anywhere + `onlyOwner`/"auth" anywhere --
+        // and "auth" is a substring of `_authorizeUpgrade` itself), plus "imports
+        // OpenZeppelin UUPS and mentions the hook" with no guard required at all. Both
+        // excused the canonical UUPS bug: `function _authorizeUpgrade(address) internal
+        // override {}`.
+        !Self::authorize_upgrade_is_guarded(ctx, vuln.line_number)
     }
 
     /// Filter signature issues
@@ -1384,14 +2750,20 @@ impl FalsePositiveFilter {
             .get_context_window(content, vuln.line_number, 3, 30)
             .to_lowercase();
 
-        // Using safe libraries
-        if content.contains("ECDSA.recover") || content.contains("ECDSA.tryRecover") {
-            return false;
+        // ECDSA libraries prevent malleability and bad recovery, but do not consume a
+        // signed action. A function-scoped replay finding must survive library filtering.
+        if vuln.title == "Signed Action Missing Replay Protection" {
+            return true;
         }
-        if content.contains("SignatureChecker") {
-            return false;
-        }
-        if ctx.uses_openzeppelin && content.contains("@openzeppelin") && content.contains("ECDSA") {
+
+        // Safe recovery libraries fix MALLEABILITY (and the zero-address result), for the
+        // function that recovers through them. The three checks that stood here asked
+        // whether `ECDSA.recover` / `SignatureChecker` / the word "ECDSA" occurred anywhere
+        // in the file and, if so, dropped every SignatureReplay and
+        // SignatureVulnerabilities finding in it -- including replay and
+        // `abi.encodePacked` hash-collision findings, which no recovery library mitigates.
+        let _ = ctx;
+        if Self::malleability_handled_locally(vuln, ctx) {
             return false;
         }
         if (title.contains("deadline") || title.contains("permit"))
@@ -1422,8 +2794,50 @@ impl FalsePositiveFilter {
             .get_context_window(content, vuln.line_number, 3, 20)
             .to_lowercase();
 
-        if ctx.uses_openzeppelin && content.contains("ECDSA") {
-            return false;
+        // A validateUserOp success stub verifies nothing, so ECDSA being available
+        // elsewhere in the file cannot mitigate it.
+        if vuln
+            .swc_id
+            .as_ref()
+            .is_some_and(|id| id.id == "EIP4337-001")
+        {
+            return true;
+        }
+
+        // A hardened recovery library validates the recovered signer -- for code that
+        // recovers THROUGH it. "The file imports OpenZeppelin and mentions ECDSA" used to
+        // drop every finding of this category, including a raw `ecrecover(...)` sitting
+        // next to the import. A raw `ecrecover` is judged on its own checks below.
+        if !vuln.code_snippet.contains("ecrecover") {
+            let evidence = ctx.index.local_evidence(vuln.line_number);
+            let scope = if evidence.in_function {
+                evidence.reachable_code()
+            } else {
+                evidence.closure
+            };
+            if re!(r"\bECDSA\s*\.\s*(?:recover|tryRecover)\s*\(|\bSignatureChecker\s*\.|\.\s*(?:recover|tryRecover)\s*\(")
+                .is_match(&scope)
+            {
+                return false;
+            }
+        }
+
+        // The zero-address check on the recovered signer, whatever the variable is called.
+        // The literal patterns below only recognise a variable named `recovered`, so
+        // `address signer = ecrecover(..); if (signer == address(0)) revert ...;` -- the
+        // OpenZeppelin ECDSA shape -- was reported as unchecked. Bind the check to the
+        // variable that actually receives the `ecrecover` result, inside a guard.
+        if let Some(var) = re!(r"(\w+)\s*=\s*ecrecover\s*\(")
+            .captures(&vuln.code_snippet)
+            .and_then(|c| c.get(1))
+        {
+            let var = regex::escape(&var.as_str().to_lowercase());
+            let zero_check = Regex::new(&format!(
+                r"(?:require|if)\s*\([^;{{}}]*(?:\b{var}\s*(?:==|!=)\s*address\s*\(\s*0\s*\)|address\s*\(\s*0\s*\)\s*(?:==|!=)\s*{var}\b)"
+            ));
+            if zero_check.is_ok_and(|re| re.is_match(&context)) {
+                return false;
+            }
         }
 
         if context.contains("address(0)")
@@ -1681,6 +3095,26 @@ impl FalsePositiveFilter {
             }
         };
 
+        // Real function spans (1-based, inclusive, brace-matched). The merge below is
+        // documented as "within the same function" but approximated that as "within 15
+        // lines", which merges findings from ADJACENT functions: an unprotected
+        // `initialize()` at line 175 and a `tx.origin` check in `transferAll()` at line
+        // 184 are both AccessControl/Critical, so one of two unrelated bugs was dropped.
+        // Findings in two different functions are never merged; a finding outside any
+        // function (pragma, contract declaration, state variable) keeps the old window.
+        let function_spans: Vec<(usize, usize)> = SourceIndex::for_source(content)
+            .callables
+            .iter()
+            .map(|c| (c.start, c.end))
+            .collect();
+        let same_function = |a: usize, b: usize| -> bool {
+            let span_of = |ln: usize| function_spans.iter().position(|&(s, e)| ln >= s && ln <= e);
+            match (span_of(a), span_of(b)) {
+                (Some(x), Some(y)) => x == y,
+                _ => true,
+            }
+        };
+
         // Function-scope map retained for the merge-window heuristic below.
         let func_boundaries: Vec<(usize, usize)> = contract_boundaries.clone();
 
@@ -1784,6 +3218,15 @@ impl FalsePositiveFilter {
         };
 
         let effective_group = |v: &Vulnerability| -> u8 {
+            // Group 13: upgradeable storage layout. "Storage Collision in Upgradeable
+            // Contracts" and "Missing Storage Gap in X" are the same observation about the
+            // same contract declaration, with the same fix; report it once.
+            if matches!(v.category, VulnerabilityCategory::MissingStorageGap)
+                || (matches!(v.category, VulnerabilityCategory::StateVariable)
+                    && v.title.starts_with("Storage Collision"))
+            {
+                return 13;
+            }
             if matches!(v.category, VulnerabilityCategory::SignatureVulnerabilities)
                 && v.title.contains("Malleability")
             {
@@ -1837,6 +3280,13 @@ impl FalsePositiveFilter {
                 }
                 // Never merge findings that live in different contracts/libraries.
                 if !same_contract(
+                    vulnerabilities[i].line_number,
+                    vulnerabilities[j].line_number,
+                ) {
+                    continue;
+                }
+                // Nor findings that live in two different functions.
+                if !same_function(
                     vulnerabilities[i].line_number,
                     vulnerabilities[j].line_number,
                 ) {
@@ -1977,5 +3427,934 @@ mod tests {
         assert!(titles.contains(&"ERC4626 Liability Drift After Slash"));
         assert!(titles.contains(&"[EIP-4626] ERC-4626 First Depositor Inflation Attack"));
         assert_eq!(titles.len(), 2);
+    }
+}
+
+/// Precision helpers added in the v0.13 accuracy pass. Every accepted ("safe") shape is
+/// paired with the vulnerable shape it must NOT be confused with.
+#[cfg(test)]
+mod accuracy_tests {
+    use super::{
+        caller_scoped_authorization, contract_storage_facts, enclosing_function_header,
+        function_text, uses_namespaced_storage, FalsePositiveFilter, FilterConfig,
+    };
+    use crate::vulnerabilities::{Vulnerability, VulnerabilityCategory, VulnerabilitySeverity};
+
+    /// Judge the first function in `source` (its name is read from the declaration).
+    fn scoped(source: &str) -> bool {
+        let start = source
+            .lines()
+            .position(|l| l.contains("function "))
+            .expect("fixture declares a function");
+        let text = function_text(source.lines().skip(start));
+        let name = source
+            .lines()
+            .nth(start)
+            .unwrap()
+            .split("function")
+            .nth(1)
+            .unwrap();
+        let name = name.trim_start().split('(').next().unwrap().trim();
+        caller_scoped_authorization(&text, name, source, start + 1)
+    }
+
+    #[test]
+    fn caller_as_debited_principal_or_checked_authority_is_accepted() {
+        for safe in [
+            // OpenZeppelin house style: the caller under an alias, first argument.
+            "function transfer(address to, uint256 v) public returns (bool) {\n address owner = _msgSender();\n _transfer(owner, to, v);\n return true;\n}",
+            "function burn(uint256 v) public { _burn(_msgSender(), v); }",
+            "function setApprovalForAll(address op, bool ok) public { _setApprovalForAll(_msgSender(), op, ok); }",
+            "function mint(uint256 shares, address receiver) public returns (uint256) {\n uint256 assets = previewMint(shares);\n _deposit(_msgSender(), receiver, assets, shares);\n return assets;\n}",
+            // Allowance consumption IS the authorization.
+            "function transferFrom(address from, address to, uint256 v) public returns (bool) {\n _spendAllowance(from, msg.sender, v);\n _transfer(from, to, v);\n return true;\n}",
+            // OZ v5 ERC-721: caller in the auth slot (LAST argument) of `_update`.
+            "function burn(uint256 tokenId) public { _update(address(0), tokenId, _msgSender()); }",
+            // Explicit guards, custom-error style, either operand order, role predicate.
+            "function burn(address account, uint256 id, uint256 v) public {\n if (account != _msgSender() && !isApprovedForAll(account, _msgSender())) {\n revert Missing();\n }\n _burn(account, id, v);\n}",
+            "function mint(address to, uint256 a) public {\n if (!hasRole(MINTER_ROLE, msg.sender)) {\n revert CallerNotMinter(msg.sender);\n }\n _mint(to, a);\n}",
+            "function setFee(uint256 f) external {\n require(governor == msg.sender, \"no\");\n fee = f;\n}",
+            // The caller's own storage slot: debit, zeroing, delete, struct field.
+            "function withdraw(uint256 a) external {\n balances[msg.sender] -= a;\n payable(msg.sender).transfer(a);\n}",
+            "function withdrawBalance() public {\n uint256 b = userBalance[msg.sender];\n (bool ok,) = msg.sender.call{value: b}(\"\");\n require(ok);\n userBalance[msg.sender] = 0;\n}",
+            "function withdrawStake() external {\n uint256 a = stakes[msg.sender].amount;\n delete stakes[msg.sender];\n token.transfer(msg.sender, a);\n}",
+            // Checked-then-unchecked debit: `= balance - amount`.
+            "function burnShares(uint256 a) external {\n uint256 b = shares[msg.sender];\n require(b >= a, \"insufficient\");\n unchecked {\n shares[msg.sender] = b - a;\n }\n}",
+            // Self-service approval tables.
+            "function setOperator(address op, bool ok) external { _operators[msg.sender][op] = ok; }",
+            // No statements at all: nothing to protect (the comment is not a statement).
+            "function userWithdraw() external {\n // user-facing, nothing here yet\n}",
+        ] {
+            assert!(scoped(safe), "should be accepted as caller-scoped:\n{safe}");
+        }
+    }
+
+    #[test]
+    fn caller_as_beneficiary_is_never_accepted() {
+        for vulnerable in [
+            // Free mint: caller is first argument, but `_mint` CREDITS them.
+            "function mint(uint256 a) external { _mint(msg.sender, a); }",
+            // Free mint written as an assignment: the right-hand side ADDS.
+            "function mintShares(uint256 a) external { shares[msg.sender] = shares[msg.sender] + a; }",
+            "function mintShares(uint256 a) external { shares[msg.sender] += a; }",
+            // Unchecked ERC-721 mint through `_update`: caller is the recipient slot.
+            "function mint(uint256 id) external { _update(msg.sender, id, address(0)); }",
+            // Open drain: a cast and a member call, neither debits the caller.
+            "function withdraw() external { payable(msg.sender).transfer(address(this).balance); }",
+            "function withdrawTokens() external { token.transfer(msg.sender, token.balanceOf(address(this))); }",
+            // Takeover: debit-looking stem, privileged target.
+            "function transferOwnership() external { _transferOwnership(msg.sender); }",
+            "function withdrawFees() external { _withdrawFees(msg.sender, accrued); }",
+            // Self-grant: not an allowance/approval table.
+            "function setAdmin() external { admins[msg.sender] = true; }",
+            "function setRole(bytes32 r) external { roles[msg.sender][r] = true; }",
+            // The caller appears only in an event / a revert payload.
+            "function setOwner(address o) external {\n owner = o;\n emit OwnerSet(msg.sender, o);\n}",
+            // Comparisons that establish no authority.
+            "function setTreasury(address t) external {\n require(msg.sender != address(0), \"zero\");\n treasury = t;\n}",
+            "function setTreasury(address t) external {\n require(msg.sender == tx.origin, \"eoa\");\n treasury = t;\n}",
+            // No mention of the caller at all.
+            "function setValue(uint256 v) public { value = v; }",
+        ] {
+            assert!(!scoped(vulnerable), "must stay reported:\n{vulnerable}");
+        }
+    }
+
+    #[test]
+    fn delegation_counts_only_toward_a_public_sibling_or_standard_entrypoint() {
+        // Thin overload wrapper.
+        assert!(scoped(
+            "function transferAndCall(address to, uint256 v) public returns (bool) {\n return transferAndCall(to, v, \"\");\n}"
+        ));
+        // Sibling defined PUBLIC in this file: its own guards run on an internal call.
+        assert!(scoped(
+            "function safeTransferFrom(address f, address t, uint256 id, bytes memory d) public {\n transferFrom(f, t, id);\n _check(f, t, id, d);\n}\nfunction transferFrom(address f, address t, uint256 id) public { _move(f, t, id); }"
+        ));
+        // Inherited (not defined here) token-standard entrypoint.
+        assert!(scoped(
+            "function transferAndCall(address to, uint256 v, bytes memory d) public returns (bool) {\n if (!transfer(to, v)) revert Failed();\n _notify(to, v, d);\n return true;\n}"
+        ));
+        // Sibling is INTERNAL: no guard of its own -- stays reported.
+        assert!(!scoped(
+            "function withdrawAll(address payable to) external {\n transferFunds(to);\n}\nfunction transferFunds(address payable to) internal { to.transfer(address(this).balance); }"
+        ));
+        // Inherited helper that is not a standard entrypoint: unknown visibility.
+        assert!(!scoped(
+            "function withdrawAll(address to) external {\n withdrawEverything(to);\n}"
+        ));
+        // Privileged sibling is never evidence.
+        assert!(!scoped(
+            "function setOwnerAndGo(address o) external {\n transferOwnership(o);\n}\nfunction transferOwnership(address o) public { owner = o; }"
+        ));
+    }
+
+    #[test]
+    fn function_text_is_brace_matched_not_a_line_window() {
+        let source = "function a() external {\n x = 1;\n}\n\nfunction b() external {\n require(msg.sender == owner);\n}";
+        let text = function_text(source.lines());
+        assert!(text.contains("x = 1"));
+        assert!(
+            !text.contains("msg.sender"),
+            "must not read into the next function: {text}"
+        );
+
+        // Prototype: just the declaration.
+        let proto =
+            function_text("function f() external;\nfunction g() external { y = 2; }".lines());
+        assert!(!proto.contains('{'), "{proto}");
+
+        // A guard quoted in a comment is not a guard.
+        let commented = function_text(
+            "function c() external {\n // require(msg.sender == owner);\n z = 3;\n}".lines(),
+        );
+        assert!(!commented.contains("msg.sender"), "{commented}");
+    }
+
+    #[test]
+    fn enclosing_header_sees_mutability_on_continuation_lines() {
+        let lines: Vec<&str> =
+            "function tryRecover(\n bytes32 hash,\n uint8 v\n) internal pure returns (address) {\n address s = ecrecover(hash, v, r, x);\n}"
+                .lines()
+                .collect();
+        let header = enclosing_function_header(&lines, 4).unwrap();
+        assert!(header.contains("pure"), "{header}");
+        assert!(enclosing_function_header(&["uint256 x;"], 0).is_none());
+    }
+
+    #[test]
+    fn storage_facts_are_per_contract_and_ignore_slotless_members() {
+        // Sequential state, no gap.
+        let plain = "contract A is Initializable {\n address public operator;\n mapping(address => uint256) spent;\n function f() external { uint256 local = 1; }\n}";
+        assert_eq!(contract_storage_facts(plain.lines()), (true, false));
+
+        // Constants, immutables, struct members and function locals occupy no slot.
+        let slotless = "contract B is Initializable {\n uint256 public constant V = 1;\n address private immutable __self = address(this);\n struct S { uint256 a; }\n function f() external pure returns (uint256) { uint256 x = V; return x; }\n}";
+        assert_eq!(contract_storage_facts(slotless.lines()), (false, false));
+
+        // A gap counts only as a declaration, and only inside THIS contract.
+        let gapped =
+            "contract C is Initializable {\n uint256 public total;\n uint256[49] private __gap;\n}";
+        assert_eq!(contract_storage_facts(gapped.lines()), (true, true));
+        let comment_only = "contract D is Initializable {\n // TODO: add a __gap before shipping\n uint256 public total;\n}";
+        assert_eq!(contract_storage_facts(comment_only.lines()), (true, false));
+        let neighbour = "contract E is Initializable {\n uint256 public total;\n}\ncontract F {\n uint256[49] private __gap;\n}";
+        assert_eq!(contract_storage_facts(neighbour.lines()), (true, false));
+    }
+
+    #[test]
+    fn namespaced_storage_needs_a_constant_slot_not_a_parameter() {
+        let erc7201 = "bytes32 private constant VAULT_STORAGE = 0x01;\nfunction _s() private pure returns (V storage $) { assembly { $.slot := VAULT_STORAGE } }";
+        assert!(uses_namespaced_storage(erc7201));
+        let camel = "bytes32 private constant ERC20StorageLocation = 0x02;\nfunction _s() private pure returns (V storage $) { assembly { $.slot := ERC20StorageLocation } }";
+        assert!(uses_namespaced_storage(camel));
+        // OpenZeppelin StorageSlot: the slot is a PARAMETER -- used by ordinary proxies.
+        let storage_slot = "function getAddressSlot(bytes32 slot) internal pure returns (AddressSlot storage r) { assembly { r.slot := slot } }";
+        assert!(!uses_namespaced_storage(storage_slot));
+        assert!(!uses_namespaced_storage(
+            "/// @custom:storage-location erc7201:x\ncontract C { uint256 a; }"
+        ));
+    }
+
+    fn finding(
+        category: VulnerabilityCategory,
+        title: &str,
+        line: usize,
+        snippet: &str,
+    ) -> Vulnerability {
+        Vulnerability::high_confidence(
+            VulnerabilitySeverity::Critical,
+            category,
+            title.to_string(),
+            "test".to_string(),
+            line,
+            snippet.to_string(),
+            "test".to_string(),
+        )
+    }
+
+    const ORACLE_CONSUMER: &str = "pragma solidity 0.8.24;\n\ninterface IFeed {\n    function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80);\n    function afterExecution(bytes calldata data) external;\n}\n\ncontract Consumer {\n    IFeed feed;\n    function price() external view returns (int256 p) {\n        (, p, , , ) = feed.latestRoundData();\n    }\n}\n";
+
+    #[test]
+    fn prototype_findings_are_dropped_only_when_redundant_or_about_the_prototype() {
+        let filter = FalsePositiveFilter::new(FilterConfig::default());
+        let proto = "function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80);";
+        let findings = vec![
+            // Duplicated on real code (line 11): the prototype instance is redundant.
+            finding(
+                VulnerabilityCategory::OracleManipulation,
+                "Chainlink Staleness Check Missing",
+                4,
+                proto,
+            ),
+            finding(
+                VulnerabilityCategory::OracleManipulation,
+                "Chainlink Staleness Check Missing",
+                11,
+                "(, p, , , ) = feed.latestRoundData(); // price oracle",
+            ),
+            // Names the prototype's own function: a per-function claim about no body.
+            finding(
+                VulnerabilityCategory::LogicError,
+                "Unchecked Raw Calldata in afterExecution",
+                5,
+                "function afterExecution(bytes calldata data) external;",
+            ),
+            // A WHOLE-FILE claim that merely anchors on the prototype: must survive.
+            finding(
+                VulnerabilityCategory::LogicError,
+                "Chainlink Decimals Not Checked",
+                4,
+                proto,
+            ),
+        ];
+        let kept: Vec<(usize, String)> = filter
+            .filter(findings, ORACLE_CONSUMER)
+            .into_iter()
+            .map(|v| (v.line_number, v.title))
+            .collect();
+        assert!(
+            kept.contains(&(11, "Chainlink Staleness Check Missing".to_string())),
+            "{kept:?}"
+        );
+        assert!(
+            !kept.contains(&(4, "Chainlink Staleness Check Missing".to_string())),
+            "{kept:?}"
+        );
+        assert!(
+            !kept.iter().any(|(_, t)| t.contains("afterExecution")),
+            "{kept:?}"
+        );
+        assert!(
+            kept.contains(&(4, "Chainlink Decimals Not Checked".to_string())),
+            "{kept:?}"
+        );
+    }
+
+    #[test]
+    fn prototype_finding_survives_when_its_real_twin_is_filtered_out() {
+        // The twin outside the interface sits in a mock contract, which strict mode drops.
+        // The prototype instance is then the only report left and must not be judged
+        // "redundant" against the pre-filter titles (that lost both instances).
+        let filter = FalsePositiveFilter::new(FilterConfig {
+            strict_mode: true,
+            ..FilterConfig::default()
+        });
+        let source = "pragma solidity 0.8.24;\n\ninterface IFeed {\n    function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80);\n}\n\ncontract MockConsumer {\n    IFeed feed;\n    function price() external view returns (int256 p) {\n        (, p, , , ) = feed.latestRoundData();\n    }\n}\n";
+        let title = "Chainlink Decimals Not Checked";
+        let proto = "function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80);";
+        let findings = vec![
+            finding(VulnerabilityCategory::LogicError, title, 4, proto),
+            finding(
+                VulnerabilityCategory::LogicError,
+                title,
+                10,
+                "(, p, , , ) = feed.latestRoundData();",
+            ),
+        ];
+        let kept: Vec<(usize, String)> = filter
+            .filter(findings, source)
+            .into_iter()
+            .map(|v| (v.line_number, v.title))
+            .collect();
+        assert_eq!(kept, vec![(4, title.to_string())]);
+    }
+
+    #[test]
+    fn floating_pragma_is_reported_for_deployable_units_only() {
+        let filter = FalsePositiveFilter::new(FilterConfig::default());
+        let pragma = |line| {
+            let mut v = finding(
+                VulnerabilityCategory::PragmaIssues,
+                "Floating Pragma",
+                line,
+                "pragma solidity ^0.8.20;",
+            );
+            v.severity = VulnerabilitySeverity::Low;
+            v
+        };
+        let library_only = "pragma solidity ^0.8.20;\nlibrary L { function f() internal pure {} }\nabstract contract A { function g() external virtual; }\n";
+        assert!(filter.filter(vec![pragma(1)], library_only).is_empty());
+
+        let deployable = "pragma solidity ^0.8.20;\ncontract Token { uint256 public x; }\n";
+        assert_eq!(filter.filter(vec![pragma(1)], deployable).len(), 1);
+
+        // `contract` in a comment does not make a library file deployable.
+        let commented = "pragma solidity ^0.8.20;\n// contract Token is declared elsewhere\nlibrary L { function f() internal pure {} }\n";
+        assert!(filter.filter(vec![pragma(1)], commented).is_empty());
+
+        // Obsolete-compiler findings share the category and apply to ANY file.
+        let mut obsolete = finding(
+            VulnerabilityCategory::PragmaIssues,
+            "Obsolete Compiler Version (0.4.x)",
+            1,
+            "pragma solidity ^0.4.24;",
+        );
+        obsolete.severity = VulnerabilitySeverity::High;
+        let old_library = "pragma solidity ^0.4.24;\nlibrary L { function f() internal pure {} }\n";
+        assert_eq!(filter.filter(vec![obsolete], old_library).len(), 1);
+    }
+
+    #[test]
+    fn dedup_never_merges_findings_from_two_different_functions() {
+        let filter = FalsePositiveFilter::new(FilterConfig::default());
+        let source = "pragma solidity 0.8.24;\ncontract C {\n    address private _owner;\n    function initialize(address owner) external {\n        _owner = owner;\n    }\n\n    function transferAll(address to) external {\n        require(tx.origin == _owner, \"Not owner\");\n        payable(to).transfer(address(this).balance);\n    }\n}\n";
+        let findings = vec![
+            finding(
+                VulnerabilityCategory::AccessControl,
+                "Missing Access Control on State-Changing Function",
+                4,
+                "function initialize(address owner) external {",
+            ),
+            finding(
+                VulnerabilityCategory::AccessControl,
+                "tx.origin Authentication (Phishing Risk)",
+                9,
+                "require(tx.origin == _owner, \"Not owner\");",
+            ),
+        ];
+        let kept: Vec<String> = filter
+            .filter(findings, source)
+            .into_iter()
+            .map(|v| v.title)
+            .collect();
+        assert_eq!(
+            kept.len(),
+            2,
+            "two bugs in two functions, five lines apart: {kept:?}"
+        );
+
+        // Same function: still merged (that is what the pass is for).
+        let same = vec![
+            finding(
+                VulnerabilityCategory::AccessControl,
+                "tx.origin Authentication (Phishing Risk)",
+                9,
+                "require(tx.origin == _owner, \"Not owner\");",
+            ),
+            finding(
+                VulnerabilityCategory::AccessControl,
+                "Unprotected Value Transfer",
+                10,
+                "payable(to).transfer(address(this).balance);",
+            ),
+        ];
+        assert_eq!(filter.filter(same, source).len(), 1);
+    }
+}
+
+/// Safe patterns must be LOCAL to the finding: one guarded function may not excuse its
+/// unguarded neighbour. Each test pairs the guarded shape with the twin that forgot.
+#[cfg(test)]
+mod local_evidence_tests {
+    use super::{
+        authorize_upgrade_is_guarded, has_local_access_control, has_local_reentrancy_guard,
+        FalsePositiveFilter, FilterConfig, SourceIndex,
+    };
+    use crate::vulnerabilities::{Vulnerability, VulnerabilityCategory, VulnerabilitySeverity};
+
+    const TWINS: &str = r#"pragma solidity 0.8.24;
+abstract contract Guards {
+    address public owner;
+    uint256 private _status = 1;
+    modifier onlyOwner() {
+        _checkOwner();
+        _;
+    }
+    modifier nonReentrant() {
+        require(_status == 1);
+        _status = 2;
+        _;
+        _status = 1;
+    }
+    function _checkOwner() internal view {
+        require(msg.sender == owner, "not owner");
+    }
+}
+contract Treasury is Guards {
+    address public a;
+    function setA(address next) external onlyOwner {
+        a = next;
+    }
+    function setB(address next) external {
+        _checkOwner();
+        a = next;
+    }
+    function setC(address next) external {
+        a = next;
+    }
+    function payLocked() external nonReentrant {
+        (bool ok, ) = msg.sender.call{value: 1}("");
+        require(ok);
+    }
+    function payUnlocked() external {
+        (bool ok, ) = msg.sender.call{value: 1}("");
+        require(ok);
+    }
+}
+contract Unrelated {
+    address public owner;
+    function setD(address next) external {
+        owner = next;
+    }
+}
+"#;
+
+    fn line_of(source: &str, needle: &str) -> usize {
+        source
+            .lines()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("fixture has no line containing {needle:?}"))
+            + 1
+    }
+
+    fn finding(
+        category: VulnerabilityCategory,
+        title: &str,
+        line: usize,
+        snippet: &str,
+    ) -> Vulnerability {
+        Vulnerability::high_confidence(
+            VulnerabilitySeverity::Critical,
+            category,
+            title.to_string(),
+            "test".to_string(),
+            line,
+            snippet.to_string(),
+            "test".to_string(),
+        )
+    }
+
+    #[test]
+    fn index_resolves_functions_modifiers_and_in_file_lineage() {
+        let index = SourceIndex::new(TWINS);
+        let names: Vec<&str> = index.callables.iter().map(|c| c.name.as_str()).collect();
+        for expected in [
+            "onlyOwner",
+            "nonReentrant",
+            "_checkOwner",
+            "setA",
+            "setC",
+            "payUnlocked",
+            "setD",
+        ] {
+            assert!(names.contains(&expected), "missing {expected}: {names:?}");
+        }
+        assert_eq!(index.contracts.len(), 3);
+        assert_eq!(index.contracts[1].bases, vec!["Guards".to_string()]);
+
+        // Treasury sees its in-file base; Unrelated does not.
+        let treasury_scope = index.contract_scope(line_of(TWINS, "address public a;"));
+        assert!(treasury_scope.contains("modifier onlyOwner"));
+        let unrelated_scope = index.contract_scope(line_of(TWINS, "function setD"));
+        assert!(
+            !unrelated_scope.contains("modifier onlyOwner"),
+            "{unrelated_scope}"
+        );
+        assert!(
+            unrelated_scope.contains("pragma solidity"),
+            "file-level declarations are global"
+        );
+    }
+
+    #[test]
+    fn access_control_evidence_is_per_function() {
+        let index = SourceIndex::new(TWINS);
+        let guarded = |needle: &str| {
+            has_local_access_control(&index.local_evidence(line_of(TWINS, needle)), &[])
+        };
+        assert!(guarded("function setA"), "modifier on the header");
+        assert!(
+            guarded("function setB"),
+            "inline check via an in-file helper of the base"
+        );
+        assert!(
+            !guarded("function setC"),
+            "the twin that forgot must not borrow its neighbours' guards"
+        );
+        assert!(
+            !guarded("function setD"),
+            "a different contract's guards are not evidence"
+        );
+
+        // The modifier's own closure is followed: onlyOwner -> _checkOwner -> require(...).
+        let evidence = index.local_evidence(line_of(TWINS, "function setA"));
+        assert!(
+            evidence.closure.contains("require(msg.sender == owner"),
+            "{}",
+            evidence.closure
+        );
+
+        // An inherited modifier defined in ANOTHER file: the name on the header is enough.
+        let other_file = SourceIndex::new(
+            "contract V is Ownable {\n function setX(uint256 x) external onlyOwner { v = x; }\n function setY(uint256 y) external { v = y; }\n}",
+        );
+        assert!(has_local_access_control(&other_file.local_evidence(2), &[]));
+        assert!(!has_local_access_control(
+            &other_file.local_evidence(3),
+            &[]
+        ));
+    }
+
+    #[test]
+    fn reentrancy_guard_evidence_is_per_function() {
+        let index = SourceIndex::new(TWINS);
+        let locked = |needle: &str| {
+            has_local_reentrancy_guard(&index.local_evidence(line_of(TWINS, needle)))
+        };
+        assert!(locked("function payLocked"));
+        assert!(
+            !locked("function payUnlocked"),
+            "`nonReentrant` elsewhere in the file is not a guard here"
+        );
+        // A finding on a body line is attributed to its enclosing function.
+        let body_line = TWINS
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains("msg.sender.call"))
+            .map(|(i, _)| i + 1)
+            .collect::<Vec<_>>();
+        assert!(has_local_reentrancy_guard(
+            &index.local_evidence(body_line[0])
+        ));
+        assert!(!has_local_reentrancy_guard(
+            &index.local_evidence(body_line[1])
+        ));
+    }
+
+    #[test]
+    fn filter_keeps_the_unguarded_twin_and_drops_the_guarded_ones() {
+        let filter = FalsePositiveFilter::new(FilterConfig::default());
+        let title = "Missing Access Control on State-Changing Function";
+        let at = |needle: &str| {
+            finding(
+                VulnerabilityCategory::AccessControl,
+                title,
+                line_of(TWINS, needle),
+                needle,
+            )
+        };
+        let reentrancy = |needle: &str, nth: usize| {
+            let line = TWINS
+                .lines()
+                .enumerate()
+                .filter(|(_, l)| l.contains(needle))
+                .map(|(i, _)| i + 1)
+                .nth(nth)
+                .unwrap();
+            finding(
+                VulnerabilityCategory::Reentrancy,
+                "Potential Reentrancy Attack",
+                line,
+                needle,
+            )
+        };
+        let kept: Vec<(usize, String)> = filter
+            .filter(
+                vec![
+                    at("function setA"),
+                    at("function setB"),
+                    at("function setC"),
+                    at("function setD"),
+                    reentrancy("msg.sender.call", 0),
+                    reentrancy("msg.sender.call", 1),
+                ],
+                TWINS,
+            )
+            .into_iter()
+            .map(|v| (v.line_number, v.title))
+            .collect();
+        let lines: Vec<usize> = kept.iter().map(|(l, _)| *l).collect();
+        assert!(lines.contains(&line_of(TWINS, "function setC")), "{kept:?}");
+        assert!(lines.contains(&line_of(TWINS, "function setD")), "{kept:?}");
+        assert!(
+            !lines.contains(&line_of(TWINS, "function setA")),
+            "{kept:?}"
+        );
+        assert!(
+            !lines.contains(&line_of(TWINS, "function setB")),
+            "{kept:?}"
+        );
+        assert_eq!(
+            kept.iter()
+                .filter(|(_, t)| t.contains("Reentrancy"))
+                .count(),
+            1,
+            "only the unlocked twin: {kept:?}"
+        );
+    }
+
+    #[test]
+    fn safe_erc20_excuses_only_the_call_that_uses_it() {
+        let filter = FalsePositiveFilter::new(FilterConfig::default());
+        let source = "pragma solidity 0.8.24;\ncontract S {\n    using SafeERC20 for IERC20;\n    function a(IERC20 t, address to, uint256 n) external {\n        t.safeTransfer(to, n);\n    }\n    function b(IERC20 t, address to, uint256 n) external {\n        t.transfer(to, n);\n    }\n    function c(IERC20 t, address to, uint256 n) external {\n        require(t.transfer(to, n), \"failed\");\n    }\n}\n";
+        let title = "Missing Return Value Check on ERC-20 Transfer";
+        let kept: Vec<usize> = filter
+            .filter(
+                vec![
+                    finding(
+                        VulnerabilityCategory::UncheckedReturnValues,
+                        title,
+                        5,
+                        "t.safeTransfer(to, n);",
+                    ),
+                    finding(
+                        VulnerabilityCategory::UncheckedReturnValues,
+                        title,
+                        8,
+                        "t.transfer(to, n);",
+                    ),
+                    finding(
+                        VulnerabilityCategory::UncheckedReturnValues,
+                        title,
+                        11,
+                        "require(t.transfer(to, n), \"failed\");",
+                    ),
+                ],
+                source,
+            )
+            .into_iter()
+            .map(|v| v.line_number)
+            .collect();
+        assert_eq!(kept, vec![8], "only the raw, unchecked call");
+    }
+
+    #[test]
+    fn uups_hook_must_itself_be_guarded_and_belong_to_this_contract() {
+        let guarded = SourceIndex::new(
+            "contract A is UUPSUpgradeable {\n function _authorizeUpgrade(address) internal override onlyOwner {}\n}",
+        );
+        assert!(authorize_upgrade_is_guarded(&guarded, 1, &[]));
+
+        // The canonical UUPS bug, next to a perfectly guarded neighbour.
+        let mixed = SourceIndex::new(
+            "contract Good is UUPSUpgradeable {\n function _authorizeUpgrade(address) internal override onlyOwner {}\n}\ncontract Bad is UUPSUpgradeable {\n function _authorizeUpgrade(address) internal override {}\n function setX(uint256 x) external onlyOwner { v = x; }\n}",
+        );
+        assert!(authorize_upgrade_is_guarded(&mixed, 1, &[]));
+        assert!(
+            !authorize_upgrade_is_guarded(&mixed, 4, &[]),
+            "empty hook; `onlyOwner` elsewhere is irrelevant"
+        );
+
+        // Guard written inline in the hook body.
+        let inline = SourceIndex::new(
+            "contract C is UUPSUpgradeable {\n function _authorizeUpgrade(address) internal override {\n  require(msg.sender == admin);\n }\n}",
+        );
+        assert!(authorize_upgrade_is_guarded(&inline, 1, &[]));
+    }
+
+    #[test]
+    fn ecdsa_excuses_malleability_only_and_only_locally() {
+        let filter = FalsePositiveFilter::new(FilterConfig::default());
+        let source = "pragma solidity 0.8.24;\ncontract V {\n    function viaLibrary(bytes32 h, bytes memory sig) external {\n        address s = ECDSA.recover(h, sig);\n        act(s);\n    }\n    function raw(bytes32 h, uint8 v, bytes32 r, bytes32 s) external {\n        address signer = ecrecover(h, v, r, s);\n        act(signer);\n    }\n    function hashIt(string memory a, string memory b) external {\n        bytes32 h = keccak256(abi.encodePacked(a, b));\n        use(h);\n    }\n}\n";
+        let kept: Vec<(usize, String)> = filter
+            .filter(
+                vec![
+                    finding(
+                        VulnerabilityCategory::SignatureVulnerabilities,
+                        "Signature Malleability Vulnerability",
+                        4,
+                        "address s = ECDSA.recover(h, sig);",
+                    ),
+                    finding(
+                        VulnerabilityCategory::SignatureVulnerabilities,
+                        "Signature Malleability Vulnerability",
+                        8,
+                        "address signer = ecrecover(h, v, r, s);",
+                    ),
+                    finding(
+                        VulnerabilityCategory::SignatureVulnerabilities,
+                        "Hash Collision Risk with encodePacked",
+                        12,
+                        "bytes32 h = keccak256(abi.encodePacked(a, b));",
+                    ),
+                ],
+                source,
+            )
+            .into_iter()
+            .map(|v| (v.line_number, v.title))
+            .collect();
+        let lines: Vec<usize> = kept.iter().map(|(l, _)| *l).collect();
+        assert!(
+            !lines.contains(&4),
+            "recovered through the library: {kept:?}"
+        );
+        assert!(
+            lines.contains(&8),
+            "a raw ecrecover beside the library is still raw: {kept:?}"
+        );
+        assert!(
+            lines.contains(&12),
+            "ECDSA never mitigated hash collisions: {kept:?}"
+        );
+    }
+
+    #[test]
+    fn pragma_0_8_does_not_vouch_for_unchecked_blocks() {
+        let source = "pragma solidity 0.8.24;\ncontract M {\n    uint256 total;\n    function f(uint256 a, uint256 b) external {\n        uint256 checked = a - b;\n        unchecked {\n            uint256 wraps = a - b;\n            total = wraps;\n            ++total;\n        }\n        total += checked;\n    }\n}\n";
+        let index = SourceIndex::new(source);
+        assert!(!index.in_unchecked_block(5));
+        assert!(index.in_unchecked_block(7));
+        assert!(index.in_unchecked_block(9));
+        assert!(!index.in_unchecked_block(11), "the block closed on line 10");
+
+        let filter = FalsePositiveFilter::new(FilterConfig::default());
+        let title = "Integer Subtraction Underflow Risk";
+        let kept: Vec<usize> = filter
+            .filter(
+                vec![
+                    finding(
+                        VulnerabilityCategory::ArithmeticIssues,
+                        title,
+                        5,
+                        "uint256 checked = a - b;",
+                    ),
+                    finding(
+                        VulnerabilityCategory::ArithmeticIssues,
+                        title,
+                        7,
+                        "uint256 wraps = a - b;",
+                    ),
+                    finding(
+                        VulnerabilityCategory::ArithmeticIssues,
+                        "Increment Overflow",
+                        9,
+                        "++total;",
+                    ),
+                ],
+                source,
+            )
+            .into_iter()
+            .map(|v| v.line_number)
+            .collect();
+        assert_eq!(
+            kept,
+            vec![7],
+            "checked math is the compiler's job; a bare counter step is the idiom"
+        );
+    }
+
+    #[test]
+    fn a_modifier_mentioned_in_a_comment_is_not_a_modifier() {
+        let filter = FalsePositiveFilter::new(FilterConfig::default());
+        let source = "pragma solidity 0.8.24;\ncontract C {\n    address x;\n    // Guarded: modifier on the header would go here.\n    function setX(address next) external {\n        x = next;\n    }\n}\n";
+        let ctx = filter.extract_context(source);
+        assert!(
+            ctx.custom_modifiers.is_empty(),
+            "{:?}",
+            ctx.custom_modifiers
+        );
+    }
+}
+
+/// Regressions found by review of the local-evidence code, each reproduced against the
+/// v0.12.0 behaviour. One test per item; each pairs the bug with its safe counterpart.
+#[cfg(test)]
+mod review_regression_tests {
+    use super::{
+        caller_scoped_authorization, function_text, has_local_access_control,
+        has_local_reentrancy_guard, modifier_position, FalsePositiveFilter, FilterConfig,
+        SourceIndex,
+    };
+    use crate::vulnerabilities::{Vulnerability, VulnerabilityCategory, VulnerabilitySeverity};
+
+    /// Judge the function declared on 1-based `line` of `source`.
+    fn scoped_at(source: &str, line: usize) -> bool {
+        let text = function_text(source.lines().skip(line - 1));
+        let decl = source.lines().nth(line - 1).unwrap();
+        let name = decl.split("function").nth(1).unwrap().trim_start();
+        let name = name.split('(').next().unwrap().trim();
+        caller_scoped_authorization(&text, name, source, line)
+    }
+
+    fn finding(
+        category: VulnerabilityCategory,
+        title: &str,
+        line: usize,
+        snippet: &str,
+    ) -> Vulnerability {
+        Vulnerability::high_confidence(
+            VulnerabilitySeverity::High,
+            category,
+            title.to_string(),
+            "test".to_string(),
+            line,
+            snippet.to_string(),
+            "test".to_string(),
+        )
+    }
+
+    #[test]
+    fn item1_first_argument_of_an_in_file_helper_must_really_be_debited() {
+        let drain = "contract D {\n function withdraw(uint256 a) public { _withdraw(msg.sender, a); }\n function _withdraw(address to, uint256 a) internal { (bool ok,) = to.call{value: a}(\"\"); require(ok); }\n}";
+        assert!(!scoped_at(drain, 2), "the first parameter is the RECIPIENT");
+
+        let debit = "contract V {\n mapping(address => uint256) balances;\n function withdraw(uint256 a) public { _withdraw(msg.sender, a); }\n function _withdraw(address from, uint256 a) internal { balances[from] -= a; (bool ok,) = from.call{value: a}(\"\"); require(ok); }\n}";
+        assert!(scoped_at(debit, 3), "the helper debits its first parameter");
+
+        // Inherited helper (not defined here): the stem is trusted, as before.
+        let inherited = "contract W is ERC4626 {\n function withdraw(uint256 a, address r, address o) public override returns (uint256) { _withdraw(msg.sender, r, o, a, a); return a; }\n}";
+        assert!(scoped_at(inherited, 2));
+
+        // Another contract's debiting `_withdraw` must not vouch for this one's.
+        let mixed = format!("{debit}\n{drain}");
+        let drain_line = mixed.lines().count() - 2;
+        assert!(!scoped_at(&mixed, drain_line), "{mixed}");
+    }
+
+    #[test]
+    fn item2_thin_wrapper_must_forward_to_a_public_overload() {
+        let internal = "contract D {\n receive() external payable {}\n function withdraw() public { withdraw(address(this).balance); }\n function withdraw(uint256 amount) internal { payable(msg.sender).transfer(amount); }\n}";
+        assert!(!scoped_at(internal, 3));
+        let public = "contract T {\n function transferAndCall(address to, uint256 v) public returns (bool) { return transferAndCall(to, v, \"\"); }\n function transferAndCall(address to, uint256 v, bytes memory d) public returns (bool) { _transfer(msg.sender, to, v); return true; }\n}";
+        assert!(scoped_at(public, 2));
+    }
+
+    #[test]
+    fn item3_braces_inside_string_literals_do_not_unbalance_blocks() {
+        let source = "pragma solidity 0.8.24;\ncontract M {\n    address owner;\n    uint256 price;\n    event Log(string what);\n    modifier onlyOwner() { require(msg.sender == owner); _; }\n    function setBase(uint256 b) external onlyOwner { price = b; }\n    function setPrice(uint256 next) external {\n        emit Log(\"{\");\n        price = next;\n        emit Log('{\"name\":\"');\n    }\n    function later() external onlyOwner { price = 1; }\n}\n";
+        let index = SourceIndex::new(source);
+        let set_price = index.callable_at(8).expect("setPrice must be indexed");
+        assert_eq!((set_price.start, set_price.end), (8, 12), "{set_price:?}");
+        let evidence = index.local_evidence(10);
+        assert!(evidence.in_function);
+        assert!(
+            !has_local_access_control(&evidence, &[]),
+            "neighbours' onlyOwner is not evidence"
+        );
+        assert!(function_text(source.lines().skip(7))
+            .trim_end()
+            .ends_with('}'));
+
+        // The masker keeps quotes and line structure, blanks contents.
+        let masked = crate::parser::strip_comments_and_strings("a = \"{\"; // {\nb = '}';");
+        assert_eq!(masked, "a = \" \";     \nb = ' ';");
+    }
+
+    #[test]
+    fn item4_a_parameter_named_lock_is_not_a_reentrancy_guard() {
+        let source = "contract E {\n struct Lock { uint64 until; }\n function release(bool lock, Lock memory mutex) external returns (bool locked) {\n  (bool ok,) = msg.sender.call{value: 1}(\"\");\n  require(ok);\n }\n function guarded(uint256 lock) external nonReentrant {\n  (bool ok,) = msg.sender.call{value: lock}(\"\");\n  require(ok);\n }\n function v2(uint256 a) external lock {\n  (bool ok,) = msg.sender.call{value: a}(\"\");\n  require(ok);\n }\n}";
+        let index = SourceIndex::new(source);
+        assert!(!has_local_reentrancy_guard(&index.local_evidence(4)));
+        assert!(has_local_reentrancy_guard(&index.local_evidence(8)));
+        assert!(
+            has_local_reentrancy_guard(&index.local_evidence(12)),
+            "`lock` in modifier position is Uniswap's guard"
+        );
+        assert_eq!(
+            modifier_position(
+                "function release(bool lock, Lock memory mutex) external returns (bool locked)"
+            )
+            .trim(),
+            "external"
+        );
+    }
+
+    #[test]
+    fn item5_a_parameter_named_auth_is_not_an_access_control_modifier() {
+        let source = "contract R {\n mapping(address => bool) admins;\n function setAdmin(address auth) external { admins[auth] = true; }\n function setRestricted(address restricted) external { admins[restricted] = true; }\n function setOnly(address onlyOwnerTarget_) external { admins[onlyOwnerTarget_] = true; }\n function ok(address a) external onlyOwner { admins[a] = true; }\n}";
+        let index = SourceIndex::new(source);
+        for line in [3, 4, 5] {
+            assert!(
+                !has_local_access_control(&index.local_evidence(line), &["auth".to_string()]),
+                "line {line}"
+            );
+        }
+        assert!(has_local_access_control(&index.local_evidence(6), &[]));
+    }
+
+    #[test]
+    fn item6_a_captured_return_value_must_be_read_afterwards() {
+        let filter = FalsePositiveFilter::new(FilterConfig::default());
+        let source = "pragma solidity 0.8.24;\ncontract C {\n    IERC20 token;\n    mapping(address => uint256) credited;\n    function unchecked_(uint256 a) external {\n        bool sent = token.transferFrom(msg.sender, address(this), a);\n        credited[msg.sender] += a;\n    }\n    function checked(uint256 a) external {\n        bool sent = token.transferFrom(msg.sender, address(this), a);\n        credited[msg.sender] += a;\n        require(sent, \"failed\");\n    }\n    function either(uint256 a) external returns (bool) {\n        bool sent = token.transferFrom(msg.sender, address(this), a);\n        bool ok = sent && a > 0;\n        return ok;\n    }\n}\n";
+        let title = "Missing Return Value Check on ERC-20 Transfer";
+        let snippet = "bool sent = token.transferFrom(msg.sender, address(this), a);";
+        let kept: Vec<usize> = filter
+            .filter(
+                vec![
+                    finding(
+                        VulnerabilityCategory::UncheckedReturnValues,
+                        title,
+                        6,
+                        snippet,
+                    ),
+                    finding(
+                        VulnerabilityCategory::UncheckedReturnValues,
+                        title,
+                        10,
+                        snippet,
+                    ),
+                    finding(
+                        VulnerabilityCategory::UncheckedReturnValues,
+                        title,
+                        15,
+                        snippet,
+                    ),
+                ],
+                source,
+            )
+            .into_iter()
+            .map(|v| v.line_number)
+            .collect();
+        assert_eq!(kept, vec![6], "only the captured-and-ignored call");
     }
 }

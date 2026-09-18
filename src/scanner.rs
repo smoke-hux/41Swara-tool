@@ -176,6 +176,41 @@ contract VaultImplementation { uint256 public totalSupply; }
             .iter()
             .any(|v| v.title.starts_with("Storage Slot Collision:")));
     }
+
+    #[test]
+    fn protocol_invariant_findings_survive_false_positive_filters() {
+        let path = fixture(
+            "bridge-invariants.sol",
+            r#"pragma solidity ^0.8.20;
+contract Bridge {
+    mapping(address => bool) signers;
+    function depositTokens(address from, address recipient, uint256 amount) external whenNotPaused {
+        token.safeTransferFrom(from, address(vault), amount);
+        emit Deposit(from, recipient, amount);
+    }
+    function send(uint8 v, bytes32 r, bytes32 s, bytes memory message) public nonReentrant {
+        address signer = ECDSA.recover(keccak256(message), v, r, s);
+        require(signers[signer]);
+        (address target, uint256 value, bytes memory data) = abi.decode(message, (address, uint256, bytes));
+        (bool success,) = target.call{value: value}(data);
+        require(success);
+    }
+}
+"#,
+        );
+        let result = ContractScanner::new(false)
+            .scan_file(&path)
+            .expect("scan succeeds");
+        let titles: std::collections::HashSet<&str> = result
+            .vulnerabilities
+            .iter()
+            .map(|finding| finding.title.as_str())
+            .collect();
+        assert!(titles.contains("Caller-Controlled Token Source"));
+        assert!(titles.contains("Bridge Deposit Without Asset Movement"));
+        assert!(titles.contains("Signed Action Missing Replay Protection"));
+        assert!(titles.contains("Signed Message Authorizes Arbitrary External Call"));
+    }
 }
 
 /// Strip the affixes that distinguish a proxy from the implementation it delegates into,
@@ -239,6 +274,8 @@ struct LineState {
 
 struct ScanContext {
     has_safemath: bool,
+    /// `__gap` (or a `uint256[..] private` reservation) declared in code, not comments.
+    has_storage_gap_in_code: bool,
     has_safe_erc20: bool,
     has_reentrancy_guard: bool,
     uses_openzeppelin: bool,
@@ -250,6 +287,9 @@ struct ScanContext {
     /// heuristics apply unchanged.
     inherited: Option<std::sync::Arc<ResolvedFile>>,
     line_states: Vec<LineState>,
+    /// Brace-matched index of the file, built on first use by `local_index` and shared by
+    /// every match of the file (see that function).
+    index: once_cell::unsync::OnceCell<std::rc::Rc<crate::false_positive_filter::SourceIndex>>,
 }
 
 // =============================================================================
@@ -261,7 +301,17 @@ struct ScanContext {
 /// compiles ~300 regexes (~200ms); every `ContractScanner` after the first gets
 /// a cheap clone (`regex::Regex` is internally reference-counted). This matters
 /// most for the test suite, which constructs dozens of scanners in one process.
-static MASTER_RULES: Lazy<Vec<VulnerabilityRule>> = Lazy::new(create_vulnerability_rules);
+static MASTER_RULES: Lazy<Vec<VulnerabilityRule>> = Lazy::new(|| {
+    let started = std::time::Instant::now();
+    let rules = create_vulnerability_rules();
+    if std::env::var_os("SCAN_PROFILE").is_some() {
+        eprintln!(
+            "SCAN_PROFILE_STARTUP master_rules_compile={}",
+            started.elapsed().as_micros()
+        );
+    }
+    rules
+});
 
 /// Matches a contract that inherits a recognised test base contract. Word-boundaried
 /// so `is Testable` / `is TestHelper` do not count as a test harness.
@@ -301,6 +351,111 @@ static RE_DOWNCAST_ARG: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"\b(?:uint|int)(?:8|16|24|32|48|64|96|128|160|192|224)\s*\(\s*(\w+)\s*\)")
         .expect("invalid downcast arg regex")
 });
+
+/// The caller compared with the zero address (either operand order): not an authority.
+static RE_CALLER_VS_ZERO: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?:msg\.sender|caller)\s*(?:==|!=)\s*address\s*\(\s*0\s*\)|address\s*\(\s*0\s*\)\s*(?:==|!=)\s*(?:msg\.sender|caller)",
+    )
+    .expect("invalid caller-vs-zero regex")
+});
+
+/// secp256k1n / 2, upper-cased without the `0x`. Signatures with `s` above this value are
+/// the malleable twins; comparing `s` against it is the standard (EIP-2) mitigation.
+const SECP256K1_HALF_ORDER: &str =
+    "7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0";
+
+/// The declaration of a token's own callback-capable entrypoint, as opposed to a call.
+static RE_CALLBACK_DECLARATION: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\bfunction\s+(?:safeTransferFrom|safeBatchTransferFrom|_safeMint)\s*\(")
+        .expect("invalid callback declaration regex")
+});
+static RE_CALLBACK_NAME: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\b(?:safeTransferFrom|safeBatchTransferFrom|_safeMint)\s*\(")
+        .expect("invalid callback name regex")
+});
+/// A typed local declaration with an initialiser: `uint256 id = ids[i];`.
+static RE_TYPED_LOCAL_DECL: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^\s*(?:u?int\d*|address(?:\s+payable)?|bool|bytes\d*|string)\s+\w+\s*=[^=]")
+        .expect("invalid typed local regex")
+});
+
+/// Brace-matched index of the file, for local-evidence checks in the layer-1 filter.
+///
+/// Built on demand, and only on the path where a whole-file fact says a mitigation exists
+/// SOMEWHERE in the file ("nonReentrant appears", "SafeERC20 appears"). That fact used to
+/// suppress the finding outright; it now only decides whether it is worth asking the real
+/// question -- does the mitigation cover THIS finding? Files without the mitigation never
+/// pay for the index. Built at most once per file: the per-file cell on the scan context
+/// hands the same index to every match of the file, so no match pays a hash of the whole
+/// source to find it.
+fn local_index<'a>(
+    scan_context: &'a ScanContext,
+    full_content: &str,
+) -> &'a crate::false_positive_filter::SourceIndex {
+    scan_context
+        .index
+        .get_or_init(|| crate::false_positive_filter::SourceIndex::for_source(full_content))
+}
+
+/// Does this RAW source line declare a function, constructor, modifier, receive or
+/// fallback -- in code? Comment lines and comment/string contents are ignored, so a
+/// `// ... this function ...` remark inside a body is not mistaken for the body's header.
+fn line_declares_callable(text: &str) -> bool {
+    let head = text.trim_start();
+    if head.starts_with("//") || head.starts_with('*') || head.starts_with("/*") {
+        return false;
+    }
+    let code = crate::parser::strip_comments_and_strings(text);
+    code.contains("function ")
+        || code.contains("constructor")
+        || code.contains("modifier ")
+        || code.contains("receive()")
+        || code.contains("fallback()")
+}
+
+/// Line range `[start, end)` of the function (or constructor/modifier) enclosing
+/// `line_idx`, found by brace matching. `None` at contract level or in a malformed file.
+fn enclosing_function_range(lines: &[ParsedLine<'_>], line_idx: usize) -> Option<(usize, usize)> {
+    const MAX_LOOKBACK: usize = 400;
+    let floor = line_idx.saturating_sub(MAX_LOOKBACK);
+    // The header is searched for in CODE: matched on raw text, a comment such as
+    // `// this function is the only recovery primitive` between the header and
+    // `line_idx` became the "header", the brace walk then never opened the function's
+    // block (or closed an inner `if` block instead), and the function-scoped checks that
+    // rely on this range -- the low-s malleability check, the callback look-ahead bound --
+    // silently judged the wrong span.
+    let start = (floor..=line_idx)
+        .rev()
+        .find(|&i| line_declares_callable(lines[i].1))?;
+    let mut depth: i32 = 0;
+    let mut opened = false;
+    for (offset, (_, raw)) in lines.iter().enumerate().skip(start) {
+        // Comments and string contents blanked: a `{` in `emit Log("{")` is not a brace.
+        let masked = crate::parser::strip_comments_and_strings(raw);
+        for ch in masked.chars() {
+            match ch {
+                '{' => {
+                    opened = true;
+                    depth += 1;
+                }
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        if opened && depth <= 0 {
+            // The function closed before reaching `line_idx`: the match is not inside it.
+            return (offset >= line_idx).then_some((start, offset + 1));
+        }
+    }
+    None
+}
+
+/// Index one past the last line of the function enclosing `line_idx`, or `lines.len()`
+/// when no enclosing function is found.
+fn enclosing_function_end(lines: &[ParsedLine<'_>], line_idx: usize) -> usize {
+    enclosing_function_range(lines, line_idx).map_or(lines.len(), |(_, end)| end)
+}
 
 /// Maximum file size (in bytes) the scanner will process.
 /// Files larger than this are skipped to prevent DoS from excessively large inputs.
@@ -484,8 +639,11 @@ impl ContractScanner {
 
     /// Extract all custom modifier names defined in the contract.
     fn extract_modifiers(&self, content: &str) -> Vec<String> {
+        // Declarations in CODE only. Run over the raw source, the prose `// Guarded:
+        // modifier on the header` declares a modifier called `on` -- and see
+        // `has_access_control_modifier` for what a two-letter modifier name then did.
         RE_MODIFIER
-            .captures_iter(content)
+            .captures_iter(&crate::parser::strip_comments(content))
             .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_string()))
             .collect()
     }
@@ -561,6 +719,16 @@ impl ContractScanner {
         modifiers: &[String],
         inherited: Option<&ResolvedFile>,
     ) -> bool {
+        // Only the MODIFIER POSITION of the signature (after the parameter list, minus
+        // `returns (...)`) can name a modifier. `function setAdmin(address auth)` names a
+        // parameter, and a whole-signature test took it for the `auth` modifier. When the
+        // text holds no parameter list at all, judge it as given.
+        let position = crate::false_positive_filter::modifier_position(function_line);
+        let function_line: &str = if function_line.contains('(') {
+            &position
+        } else {
+            function_line
+        };
         // Authoritative: a modifier on this signature that the resolved inheritance chain
         // classifies as caller-restricting. This is what makes `contract Vault is Ownable`
         // with `onlyOwner` stop being reported as missing access control when `Ownable`
@@ -602,14 +770,15 @@ impl ContractScanner {
             }
         }
 
-        // Check custom modifiers
-        for modifier in modifiers {
-            if function_line.contains(modifier) {
-                return true;
-            }
-        }
-
-        false
+        // Check custom modifiers -- as whole identifiers. This was a substring test, so a
+        // modifier named `on` (or `at`, `is`, `to`...) "appeared" in every signature:
+        // "functi-on", "extern-al". Together with comment-derived names that made one
+        // stray sentence mark every function in a file as access-controlled.
+        let tokens: Vec<&str> = function_line
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .filter(|t| !t.is_empty())
+            .collect();
+        modifiers.iter().any(|m| tokens.contains(&m.as_str()))
     }
 
     /// Check if the function body contains inline access control checks
@@ -654,8 +823,13 @@ impl ContractScanner {
             .take(function_end.min(lines.len()))
             .skip(function_start)
         {
+            // `require(msg.sender != address(0))` compares the caller with nothing that
+            // holds authority -- it is a sanity check, not access control. Judge the line
+            // with that comparison removed, so `msg.sender == owner && to != address(0)`
+            // still counts while a lone zero-address comparison does not.
+            let judged = RE_CALLER_VS_ZERO.replace_all(line, "");
             for pattern in &check_patterns {
-                if line.contains(pattern) {
+                if judged.contains(pattern) {
                     return true;
                 }
             }
@@ -663,11 +837,13 @@ impl ContractScanner {
             if line.contains("revert") && line.contains("Unauthorized") {
                 return true;
             }
-            if (line.contains("caller !=")
-                || line.contains("caller ==")
-                || line.contains("msg.sender !=")
-                || line.contains("msg.sender =="))
-                && (line.contains("require") || line.contains("if") || line.contains("revert"))
+            if (judged.contains("caller !=")
+                || judged.contains("caller ==")
+                || judged.contains("msg.sender !=")
+                || judged.contains("msg.sender =="))
+                && (judged.contains("require")
+                    || judged.contains("if")
+                    || judged.contains("revert"))
             {
                 return true;
             }
@@ -743,8 +919,16 @@ impl ContractScanner {
             line_states.push(state);
         }
 
+        // A reserved gap, or the `uint256[..] private` shape of one, declared in CODE:
+        // computed once here from the stripped lines rather than by re-stripping the
+        // whole file inside the per-match filter.
+        let has_storage_gap_in_code = stripped_lines.iter().any(|l| l.contains("__gap"))
+            || (stripped_lines.iter().any(|l| l.contains("uint256["))
+                && stripped_lines.iter().any(|l| l.contains("private")));
+
         ScanContext {
             has_safemath: self.has_safemath(content),
+            has_storage_gap_in_code,
             has_safe_erc20: self.has_safe_erc20(content),
             // A guard reachable only through an imported base contract counts.
             has_reentrancy_guard: self.has_reentrancy_guard(content)
@@ -756,6 +940,7 @@ impl ContractScanner {
             known_modifiers: self.resolve_known_modifiers(content, inherited.as_deref()),
             inherited,
             line_states,
+            index: once_cell::unsync::OnceCell::new(),
         }
     }
 }
@@ -826,7 +1011,14 @@ impl ContractScanner {
             if let Some(rules) = cache.get(version) {
                 return Arc::clone(rules);
             }
+            let started = std::time::Instant::now();
             let rules = Arc::new(create_version_specific_rules(version));
+            if std::env::var_os("SCAN_PROFILE").is_some() {
+                eprintln!(
+                    "SCAN_PROFILE_STARTUP version_rules_compile={}",
+                    started.elapsed().as_micros()
+                );
+            }
             cache.insert(version.clone(), Arc::clone(&rules));
             return rules;
         }
@@ -988,6 +1180,17 @@ impl ContractScanner {
             .clone();
         let resolved = index.resolve(path);
         (!resolved.is_empty()).then_some(resolved)
+    }
+
+    /// Inputs used by the same bounded import resolver as the actual scan.
+    pub(crate) fn cache_dependency_paths(&self, path: &Path) -> Vec<std::path::PathBuf> {
+        let root = crate::inheritance::root_for(path);
+        let index = self
+            .inheritance_indexes
+            .entry(root.clone())
+            .or_insert_with(|| Arc::new(ProjectIndex::for_root(&root)))
+            .clone();
+        index.dependency_paths(path)
     }
 
     /// Detect proxy/implementation storage-slot collisions across the inheritance chain.
@@ -1206,6 +1409,11 @@ impl ContractScanner {
             vulnerabilities.extend(self.advanced_analyzer.detect_known_exploits(stripped))
         );
 
+        timed!(
+            "analyze_protocol_invariants",
+            vulnerabilities.extend(self.advanced_analyzer.analyze_protocol_invariants(stripped))
+        );
+
         // Run REKT.NEWS real-world exploit pattern detection (HIGH PRIORITY)
         // Based on $3.1B+ in actual losses from 2024-2025
         if !is_test {
@@ -1282,6 +1490,18 @@ impl ContractScanner {
             );
         }
 
+        // === detections_2026 (41S-095..104): single call site =====================
+        // Self-contained module; every rule is gated behind a `contains` prefilter, so
+        // files that use none of the features pay only for the substring scans.
+        // Takes the RAW source too: the ERC-7201 rule reads the NatSpec annotation.
+        if !is_test {
+            timed!(
+                "detections_2026",
+                vulnerabilities.extend(crate::detections_2026::analyze(content, stripped))
+            );
+        }
+        // ==========================================================================
+
         // Run DeFi-specific protocol analysis (AMM, Lending, Oracle, MEV)
         if self.config.enable_defi_analysis && !is_test && !is_library {
             let defi_findings = timed!("defi_analyzer", self.defi_analyzer.analyze(stripped));
@@ -1315,79 +1535,17 @@ impl ContractScanner {
         // Detect compiler version for version-specific checks
         let compiler_version = self.parser.get_compiler_version(content);
 
-        // Check for detailed version vulnerabilities — consolidate into a single finding
-        if let Some(detailed_version) = self.parser.get_detailed_version(content) {
-            let version_vulns = self.parser.is_version_vulnerable(&detailed_version);
-            if !version_vulns.is_empty() {
-                // Determine highest severity across all CVEs
-                let severity = if version_vulns.iter().any(|v| v.contains("CRITICAL")) {
-                    crate::vulnerabilities::VulnerabilitySeverity::Critical
-                } else if version_vulns
-                    .iter()
-                    .any(|v| v.contains("0.4.") || v.contains("0.5."))
-                {
-                    crate::vulnerabilities::VulnerabilitySeverity::High
-                } else {
-                    crate::vulnerabilities::VulnerabilitySeverity::Medium
-                };
-
-                // Build a single consolidated description
-                let consolidated_desc = if version_vulns.len() == 1 {
-                    version_vulns[0].clone()
-                } else {
-                    let mut desc = format!("{} known compiler issues:\n", version_vulns.len());
-                    for (i, vuln_desc) in version_vulns.iter().enumerate() {
-                        desc.push_str(&format!("  {}. {}\n", i + 1, vuln_desc));
-                    }
-                    desc
-                };
-
-                let pragma_str = self.parser.get_pragma_version(content).unwrap_or_default();
-                let version_str = pragma_str
-                    .trim()
-                    .replace("pragma solidity ", "")
-                    .replace(';', "");
-
-                // Floating constraints (^0.8.20, >=0.6.2) compile with newer patch
-                // releases in practice, so the floor version's known issues are
-                // advisory, not a defect of the contract. Only exact pins keep the
-                // computed severity.
-                let is_floating = version_str.contains('^') || version_str.contains(">=");
-                let severity = if is_floating
-                    && !matches!(
-                        severity,
-                        crate::vulnerabilities::VulnerabilitySeverity::Critical
-                    ) {
-                    crate::vulnerabilities::VulnerabilitySeverity::Info
-                } else {
-                    severity
-                };
-
-                let title = format!(
-                    "Compiler: {} Known Issue{} for {}",
-                    version_vulns.len(),
-                    if version_vulns.len() > 1 { "s" } else { "" },
-                    if version_str.is_empty() {
-                        "detected version".to_string()
-                    } else {
-                        version_str
-                    }
-                );
-
-                vulnerabilities.push(Vulnerability::high_confidence(
-                    severity,
-                    crate::vulnerabilities::VulnerabilityCategory::CompilerBug,
-                    title,
-                    consolidated_desc,
-                    1,
-                    pragma_str,
-                    "Upgrade to Solidity 0.8.28 or later for the latest security fixes".to_string(),
-                ));
-            }
+        // Official compiler ranges are informational unless a narrow source trigger
+        // is present. Build settings remain explicit prerequisites, not inferred facts.
+        if let Some(info) = compiler_info.as_ref() {
+            vulnerabilities.extend(crate::compiler_advisories::analyze(content, info));
         }
 
         // Scan with general rules (multiline rules use the comment-stripped view)
         let t_rules = std::time::Instant::now();
+        // Per-file inputs shared by every single-line rule (general and version-specific):
+        // computed once here instead of once per rule inside `scan_line_patterns`.
+        let line_scan = LineScanInputs::new(self, stripped, &lines, &stripped_lines, &scan_context);
         for rule in &self.rules {
             if rule.multiline {
                 vulnerabilities.extend(self.scan_multiline_pattern(
@@ -1404,6 +1562,7 @@ impl ContractScanner {
                     &stripped_lines,
                     &scan_context,
                     rule,
+                    &line_scan,
                 ));
             }
         }
@@ -1450,6 +1609,7 @@ impl ContractScanner {
                         &stripped_lines,
                         &scan_context,
                         rule,
+                        &line_scan,
                     ));
                 }
             }
@@ -1611,17 +1771,27 @@ impl ContractScanner {
         stripped_lines: &[&str],
         scan_context: &ScanContext,
         rule: &VulnerabilityRule,
+        line_scan: &LineScanInputs<'_>,
     ) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
 
-        for (idx, (line_number, line_content)) in lines.iter().enumerate() {
-            // Skip if line is in a comment
-            if self.is_in_comment(lines, idx) {
-                continue;
-            }
+        // Whole-file prefilter. For a pattern without text/line anchors, a match on any
+        // single stripped line implies a match somewhere in the whole stripped file
+        // (see `pattern_is_anchor_free`), so "no match in the file" proves "no match on
+        // any line" and the per-line loop can be skipped. One literal-accelerated pass
+        // over the file replaces `lines` separate regex invocations for the (vast
+        // majority of) rules that do not fire on a given file.
+        if line_scan.prefilter_usable
+            && pattern_is_anchor_free(rule.pattern.as_str())
+            && !rule.pattern.is_match(line_scan.stripped_content)
+        {
+            return vulnerabilities;
+        }
 
-            // Interface and abstract signatures have no executable body to analyze.
-            if scan_context.line_states[idx].is_signature_only {
+        for (idx, (line_number, line_content)) in lines.iter().enumerate() {
+            // Skip comment lines, and interface/abstract signatures (no executable body
+            // to analyze). Precomputed once per file in `LineScanInputs::new`.
+            if line_scan.skip_line[idx] {
                 continue;
             }
 
@@ -1725,8 +1895,16 @@ impl ContractScanner {
             }
 
             VulnerabilityCategory::UnusedReturnValues => {
-                // Don't report if using SafeERC20 which handles this
-                if scan_context.has_safe_erc20 {
+                // SafeERC20 handles this -- for calls made THROUGH it. `has_safe_erc20` is
+                // "SafeERC20 appears somewhere in the file"; it used to drop the finding
+                // outright, hiding the one raw `token.transferFrom(..)` in a contract that
+                // otherwise uses the wrapper. Only the flagged call itself can be excused.
+                if scan_context.has_safe_erc20
+                    && (line.contains("safeTransfer")
+                        || line.contains("SafeERC20.")
+                        || line.contains("safeApprove")
+                        || line.contains("safeIncreaseAllowance"))
+                {
                     return false;
                 }
                 // Check if return value is actually being checked on the same or next line
@@ -1783,13 +1961,48 @@ impl ContractScanner {
                     ) {
                         return false;
                     }
-                    // Check if there's an inline access control check within the function
-                    let mut func_end = line_idx + 20;
-                    if func_end > lines.len() {
-                        func_end = lines.len();
-                    }
+                    // Check if there's an inline access control check within the function.
+                    // Bounded by the function's real end: the flat 20-line window let a
+                    // short function borrow the `require(msg.sender == owner)` of the
+                    // function declared after it and go unreported.
+                    let func_end = (line_idx + 20)
+                        .min(lines.len())
+                        .min(enclosing_function_end(lines, line_idx));
                     if self.has_access_control_check(full_content, line_idx, func_end) {
                         return false;
+                    }
+                    // The name-based rule (`function (transfer|burn|mint|set...)` with no
+                    // modifier) cannot tell an admin setter from a standard self-service
+                    // token entrypoint. `ERC20.transfer`, `ERC20Burnable.burn` and
+                    // `ERC1155.setApprovalForAll` need no `onlyOwner`: the caller is the
+                    // account being debited or the authority being checked. Evidence is
+                    // positional and read from the brace-matched body -- see
+                    // `caller_scoped_authorization` for what is, and is not, accepted.
+                    if matches!(
+                        rule_title,
+                        Some("Missing Access Control on State-Changing Function")
+                            | Some("Critical Function Missing Role Check")
+                    ) {
+                        let text = crate::false_positive_filter::function_text(
+                            lines[line_idx..].iter().map(|(_, l)| *l),
+                        );
+                        let name = line
+                            .split("function")
+                            .nth(1)
+                            .and_then(|rest| {
+                                rest.trim_start()
+                                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                                    .next()
+                            })
+                            .unwrap_or("");
+                        if crate::false_positive_filter::caller_scoped_authorization(
+                            &text,
+                            name,
+                            full_content,
+                            line_idx + 1,
+                        ) {
+                            return false;
+                        }
                     }
                 }
                 // Don't report view/pure functions as critical (read-only)
@@ -1830,8 +2043,16 @@ impl ContractScanner {
             }
 
             VulnerabilityCategory::Reentrancy => {
-                // Don't report if ReentrancyGuard is being used
-                if scan_context.has_reentrancy_guard {
+                // Don't report if a reentrancy guard covers THIS match: on the enclosing
+                // function's header, or a lock taken in its body / an in-file modifier or
+                // helper it invokes. `has_reentrancy_guard` ("nonReentrant appears in the
+                // file") used to be sufficient on its own, so one guarded function
+                // silenced every unguarded one next to it.
+                if scan_context.has_reentrancy_guard
+                    && crate::false_positive_filter::has_local_reentrancy_guard(
+                        &local_index(scan_context, full_content).local_evidence(line_idx + 1),
+                    )
+                {
                     return false;
                 }
                 // .transfer() and .send() use 2300 gas — safe from reentrancy
@@ -2067,23 +2288,53 @@ impl ContractScanner {
             VulnerabilityCategory::CallbackReentrancy
             | VulnerabilityCategory::ERC777CallbackReentrancy
             | VulnerabilityCategory::DepositForReentrancy => {
-                // Don't report if ReentrancyGuard is used
-                if self.has_reentrancy_guard(full_content) {
+                // Don't report if a reentrancy guard covers THIS match (see the Reentrancy
+                // branch): the whole-file test alone is no longer enough.
+                if self.has_reentrancy_guard(full_content)
+                    && crate::false_positive_filter::has_local_reentrancy_guard(
+                        &local_index(scan_context, full_content).local_evidence(line_idx + 1),
+                    )
+                {
                     return false;
                 }
                 // Don't report in view/pure functions
                 if self.is_view_or_pure_function(line) {
                     return false;
                 }
-                // FP-1: Suppress if no state changes follow the callback-capable call
-                let end = (line_idx + 11).min(lines.len());
-                let has_state_change = lines[(line_idx + 1)..end].iter().any(|(_, l)| {
+                // The callback rules match the NAME `safeTransferFrom(`/`_safeMint(`, which
+                // also matches the declaration of a token's own entrypoint
+                // (`function safeTransferFrom(address from, ...) public {`). A declaration
+                // is not a call site: nothing is handed to a receiver on that line.
+                if RE_CALLBACK_DECLARATION.is_match(line)
+                    && RE_CALLBACK_NAME.find_iter(line).count() == 1
+                {
+                    return false;
+                }
+                // FP-1: Suppress if no state changes follow the callback-capable call.
+                // The look-ahead must stop at the end of the ENCLOSING FUNCTION. It used to
+                // be a flat 10 lines, so for a call near the end of a function it read on
+                // into the next one and took that function's first assignment for a
+                // "state change after the callback" (ERC721Wrapper.depositFor -> withdrawTo).
+                // Bounding it can only shrink the window, never widen it.
+                let end = (line_idx + 11)
+                    .min(lines.len())
+                    .min(enclosing_function_end(lines, line_idx));
+                let start = (line_idx + 1).min(end);
+                let has_state_change = lines[start..end].iter().any(|(_, l)| {
                     let trimmed = l.trim();
                     // Skip comments, closing braces, local var declarations
                     if trimmed.starts_with("//") || trimmed == "}" || trimmed.is_empty() {
                         return false;
                     }
                     if l.contains("memory") || l.contains("calldata") {
+                        return false;
+                    }
+                    // `uint256 tokenId = tokenIds[i];` declares a local; it writes no state.
+                    if RE_TYPED_LOCAL_DECL.is_match(l) {
+                        return false;
+                    }
+                    // A loop header's `uint256 i = 0` / `++i` is its counter, not state.
+                    if trimmed.starts_with("for (") || trimmed.starts_with("for(") {
                         return false;
                     }
                     RE_STATE_MOD.is_match(l)
@@ -2096,26 +2347,41 @@ impl ContractScanner {
 
             VulnerabilityCategory::ProxyAdminVulnerability
             | VulnerabilityCategory::UnprotectedProxyUpgrade => {
-                // Don't report if using OpenZeppelin UUPS/Transparent proxy properly
-                if full_content.contains("_authorizeUpgrade") && full_content.contains("onlyOwner")
+                // Don't report if the UUPS hook that governs THIS contract is guarded.
+                // Previously: `_authorizeUpgrade` anywhere + `onlyOwner` anywhere, or the
+                // mere words "UUPSUpgradeable"/"TransparentUpgradeableProxy" anywhere --
+                // which excused an empty `_authorizeUpgrade(address) internal override {}`
+                // (the canonical UUPS bug) as long as the file was otherwise well guarded.
+                if full_content.contains("_authorizeUpgrade")
+                    && crate::false_positive_filter::authorize_upgrade_is_guarded(
+                        local_index(scan_context, full_content),
+                        line_idx + 1,
+                        &scan_context.known_modifiers,
+                    )
                 {
                     return false;
                 }
-                if full_content.contains("UUPSUpgradeable")
-                    || full_content.contains("TransparentUpgradeableProxy")
+                // The Transparent pattern keeps upgrade authority in the proxy's admin, so
+                // the proxy contract itself legitimately exposes no guarded function. Scoped
+                // to the contract that IS (or extends) the proxy, not to a file mentioning it.
+                if full_content.contains("TransparentUpgradeableProxy")
+                    && local_index(scan_context, full_content)
+                        .contract_scope(line_idx + 1)
+                        .contains("TransparentUpgradeableProxy")
                 {
                     return false;
                 }
-                // Don't report if function has access control
-                if line.contains("function") {
-                    let modifiers = self.extract_modifiers(full_content);
-                    if self.has_access_control_modifier(
+                // Don't report if function has access control. `known_modifiers` already
+                // holds every in-file modifier name (plus the resolved inherited ones);
+                // re-extracting them here stripped the whole file once per match.
+                if line.contains("function")
+                    && self.has_access_control_modifier(
                         line,
-                        &modifiers,
+                        &scan_context.known_modifiers,
                         scan_context.inherited.as_deref(),
-                    ) {
-                        return false;
-                    }
+                    )
+                {
+                    return false;
                 }
                 true
             }
@@ -2134,9 +2400,46 @@ impl ContractScanner {
 
             VulnerabilityCategory::SignatureReplay
             | VulnerabilityCategory::SignatureVulnerabilities => {
-                // Don't report if using OpenZeppelin ECDSA
-                if scan_context.uses_safe_signature_library {
-                    return false;
+                // OpenZeppelin ECDSA / SignatureChecker fix malleability for code that
+                // recovers THROUGH them. `uses_safe_signature_library` ("ECDSA.recover
+                // appears in the file") used to drop every SignatureReplay and
+                // SignatureVulnerabilities match in the file -- including a raw
+                // `ecrecover` beside the import, replay findings and `abi.encodePacked`
+                // collisions, none of which the library addresses. It now excuses only a
+                // malleability match that is not itself a raw `ecrecover`, in a function
+                // that recovers through the library.
+                if scan_context.uses_safe_signature_library
+                    && rule_title.is_some_and(|t| t.contains("Malleab"))
+                    && !line.contains("ecrecover")
+                {
+                    let evidence =
+                        local_index(scan_context, full_content).local_evidence(line_idx + 1);
+                    let reachable = evidence.reachable_code();
+                    if reachable.contains("ECDSA.recover")
+                        || reachable.contains("ECDSA.tryRecover")
+                        || reachable.contains("SignatureChecker.")
+                    {
+                        return false;
+                    }
+                }
+                // Malleability is mitigated by exactly one thing: rejecting the upper half
+                // of the curve order, `s > 0x7FFF...20A0`. When that comparison sits in the
+                // same function as the `ecrecover`, the call is the hardened primitive
+                // itself (OpenZeppelin `ECDSA.tryRecover`, solady, or a hand-rolled
+                // equivalent) and reporting it as malleable is wrong by construction.
+                // Function-scoped and read from comment-stripped lines, so neither a check
+                // in an unrelated function nor the constant quoted in prose counts.
+                if rule_title == Some("Signature Malleability Vulnerability") {
+                    if let Some((start, end)) = enclosing_function_range(lines, line_idx) {
+                        let has_low_s_check = lines[start..end].iter().any(|(_, l)| {
+                            let code = l.split("//").next().unwrap_or("").to_ascii_uppercase();
+                            code.contains(SECP256K1_HALF_ORDER)
+                                && (code.contains('>') || code.contains('<'))
+                        });
+                        if has_low_s_check {
+                            return false;
+                        }
+                    }
                 }
                 true
             }
@@ -2202,11 +2505,39 @@ impl ContractScanner {
                 true
             }
 
+            VulnerabilityCategory::StateVariable => {
+                // "Storage Collision in Upgradeable Contracts" matches the bare declaration
+                // `contract X is ... Initializable` -- i.e. "this contract is upgradeable",
+                // which is a design choice, not a defect. A layout-collision risk needs
+                // storage that can actually collide, so require the evidence:
+                if rule_title == Some("Storage Collision in Upgradeable Contracts") {
+                    // Both facts are read from THIS contract's brace-matched body, in code
+                    // (comments stripped per line), so that neither a neighbouring
+                    // contract's gap nor a comment that merely mentions `__gap` counts.
+                    let (has_sequential_state, has_gap) =
+                        crate::false_positive_filter::contract_storage_facts(
+                            lines.iter().skip(line_idx).map(|(_, l)| *l),
+                        );
+                    // No sequential state of its own: nothing to collide. This is also
+                    // what excuses ERC-7201 namespaced storage (OpenZeppelin v5
+                    // upgradeable) -- such a contract declares only a struct type, a
+                    // constant slot and an accessor, none of which occupies a slot. A
+                    // contract that MIXES namespaced and plain state is still reported.
+                    if !has_sequential_state {
+                        return false;
+                    }
+                    // Reserved gap: the layout is already being managed.
+                    if has_gap {
+                        return false;
+                    }
+                }
+                true
+            }
+
             VulnerabilityCategory::MissingStorageGap => {
-                // Only report if contract doesn't already have __gap
-                if full_content.contains("__gap")
-                    || full_content.contains("uint256[") && full_content.contains("private")
-                {
+                // Only report if contract doesn't already have __gap -- in code. Matching
+                // the raw source let a comment mentioning `__gap` silence the finding.
+                if scan_context.has_storage_gap_in_code {
                     return false;
                 }
                 // Don't report for non-upgradeable contracts
@@ -2312,9 +2643,16 @@ impl ContractScanner {
             }
 
             VulnerabilityCategory::ReadOnlyReentrancy => {
-                // Skip if ReentrancyGuard is present
+                // Skip if THIS contract (or an in-file base) uses a reentrancy guard. A view
+                // function cannot carry `nonReentrant`; its readers are protected by the
+                // guard on the contract's state-changing functions -- a contract-level
+                // fact, but not a file-level one.
                 if self.has_reentrancy_guard(full_content) {
-                    return false;
+                    let scope =
+                        local_index(scan_context, full_content).contract_scope(line_idx + 1);
+                    if self.has_reentrancy_guard(&scope) {
+                        return false;
+                    }
                 }
                 true
             }
@@ -2539,5 +2877,194 @@ impl ContractScanner {
         }
 
         vulnerabilities
+    }
+}
+
+/// Per-file inputs shared by all single-line rules. Built once per scanned file.
+struct LineScanInputs<'a> {
+    /// The whole comment-stripped file that `stripped_lines` was split from.
+    stripped_content: &'a str,
+    /// `skip_line[idx]` is true when line `idx` is a comment line or a body-less
+    /// interface/abstract signature — exactly the two per-line skips
+    /// `scan_line_patterns` used to evaluate once per (rule, line) pair.
+    skip_line: Vec<bool>,
+    /// The whole-file prefilter is only sound when every line's match target is a line
+    /// of `stripped_content`, i.e. when `scan_line_patterns` never falls back to the raw
+    /// line because `stripped_lines` is shorter than `lines`.
+    prefilter_usable: bool,
+}
+
+impl<'a> LineScanInputs<'a> {
+    fn new(
+        scanner: &ContractScanner,
+        stripped_content: &'a str,
+        lines: &[ParsedLine<'_>],
+        stripped_lines: &[&str],
+        scan_context: &ScanContext,
+    ) -> Self {
+        let skip_line = (0..lines.len())
+            .map(|idx| {
+                scanner.is_in_comment(lines, idx) || scan_context.line_states[idx].is_signature_only
+            })
+            .collect();
+        Self {
+            stripped_content,
+            skip_line,
+            prefilter_usable: stripped_lines.len() >= lines.len(),
+        }
+    }
+}
+
+/// True when `pattern` contains no text or line anchor (`^`, `$`, `\A`, `\z`) outside a
+/// character class. Memoized per thread by pattern string.
+///
+/// Why this makes the whole-file prefilter exact: the `regex` crate has no look-around,
+/// so the only constructs whose result depends on text *outside* the matched span are
+/// anchors and word-boundary assertions. A line produced by `str::lines()` is bordered
+/// in the full text by `\n`, `\r` or the text edge — all non-word characters, exactly
+/// like the edges of the standalone line — so every word-boundary assertion evaluates
+/// the same in both. With anchors excluded, any match on a standalone line is therefore
+/// also a match at the same position in the full text. The scan errs on the side of
+/// reporting an anchor, which merely disables the prefilter for that rule.
+fn pattern_is_anchor_free(pattern: &str) -> bool {
+    thread_local! {
+        static MEMO: std::cell::RefCell<HashMap<String, bool>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    MEMO.with(|memo| {
+        if let Some(&known) = memo.borrow().get(pattern) {
+            return known;
+        }
+        let computed = compute_anchor_free(pattern);
+        memo.borrow_mut().insert(pattern.to_string(), computed);
+        computed
+    })
+}
+
+fn compute_anchor_free(pattern: &str) -> bool {
+    // Verbose mode (`(?x)`, `(?ix:` ...) allows `#` comments that could hide anything
+    // from this lightweight scan; treat such patterns as anchored.
+    let mut rest = pattern;
+    while let Some(pos) = rest.find("(?") {
+        rest = &rest[pos + 2..];
+        let flags_end = rest
+            .find(|c: char| !(c.is_ascii_alphabetic() || c == '-'))
+            .unwrap_or(rest.len());
+        if rest[..flags_end].contains('x') {
+            return false;
+        }
+    }
+
+    let mut class_depth = 0usize;
+    // True right after a class opener (`[` or `[^`): a `]` there is a literal, not the
+    // class terminator.
+    let mut at_class_start = false;
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        let was_class_start = at_class_start;
+        at_class_start = false;
+        match c {
+            '\\' => {
+                // `\A` / `\z` are text anchors. `\Z` is not valid in this flavour but is
+                // treated as an anchor anyway to stay conservative.
+                if matches!(chars.next(), Some('A') | Some('z') | Some('Z')) && class_depth == 0 {
+                    return false;
+                }
+            }
+            '[' => {
+                class_depth += 1;
+                at_class_start = true;
+                if chars.peek() == Some(&'^') {
+                    chars.next();
+                }
+            }
+            ']' if class_depth > 0 && !was_class_start => class_depth -= 1,
+            '^' | '$' if class_depth == 0 => return false,
+            _ => {}
+        }
+    }
+    // An unterminated class means this scan mis-tracked the pattern: be conservative.
+    class_depth == 0
+}
+
+#[cfg(test)]
+mod line_prefilter_tests {
+    use super::compute_anchor_free;
+
+    #[test]
+    fn detects_anchors_outside_classes_only() {
+        assert!(compute_anchor_free(r"function\s+swap\w*\s*\([^)]*\)"));
+        assert!(compute_anchor_free(r"[^$]+\$\^"));
+        assert!(compute_anchor_free(r"[]^$]x[^]$]y[[:alpha:]^]z"));
+        assert!(compute_anchor_free(r"a[b&&[^c$]]d\bfoo\B"));
+        assert!(!compute_anchor_free(r"^\s*function"));
+        assert!(!compute_anchor_free(r"return;$"));
+        assert!(!compute_anchor_free(r"(?m)^pragma"));
+        assert!(!compute_anchor_free(r"\Afoo"));
+        assert!(!compute_anchor_free(r"foo\z"));
+        assert!(!compute_anchor_free(r"[a-z]+$"));
+        assert!(!compute_anchor_free(r"(?x) foo # [ \n ^bar"));
+        assert!(!compute_anchor_free(r"(?i-x)foo")); // conservative: mentions x
+        assert!(compute_anchor_free(r"\\A\[\^"));
+    }
+
+    /// The property the prefilter relies on, checked for every shipped single-line
+    /// rule against every line of the repository's test contracts: if a rule's
+    /// pattern is judged anchor-free and matches a line on its own, it must also
+    /// match the whole text that line came from.
+    #[test]
+    fn anchor_free_line_match_implies_whole_file_match() {
+        use crate::parser::CompilerVersion;
+        let mut rules = crate::vulnerabilities::create_vulnerability_rules();
+        for v in [
+            CompilerVersion::V04,
+            CompilerVersion::V05,
+            CompilerVersion::V06,
+            CompilerVersion::V07,
+            CompilerVersion::V08,
+        ] {
+            rules.extend(crate::vulnerabilities::create_version_specific_rules(&v));
+        }
+        let rules: Vec<_> = rules
+            .into_iter()
+            .filter(|r| !r.multiline && compute_anchor_free(r.pattern.as_str()))
+            .collect();
+        assert!(!rules.is_empty());
+
+        let mut files = Vec::new();
+        for dir in [
+            "tests/contracts",
+            "tests/corpus/vuln",
+            "tests/corpus/clean",
+            "test_contracts",
+        ] {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                if e.path().extension().is_some_and(|x| x == "sol") {
+                    files.push(e.path());
+                }
+            }
+        }
+        assert!(!files.is_empty());
+        for path in files {
+            let raw = std::fs::read_to_string(&path).unwrap();
+            // Exercise both line-ending conventions.
+            for text in [raw.clone(), raw.replace('\n', "\r\n")] {
+                let stripped = super::ContractScanner::strip_comments(&text);
+                for rule in &rules {
+                    let any_line = stripped.lines().any(|l| rule.pattern.is_match(l));
+                    if any_line {
+                        assert!(
+                            rule.pattern.is_match(&stripped),
+                            "prefilter unsound for rule {:?} on {}",
+                            rule.title,
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
     }
 }

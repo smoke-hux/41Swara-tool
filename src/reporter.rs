@@ -9,6 +9,10 @@ pub struct VulnerabilityReporter {
     format: String,
     results: HashMap<PathBuf, Vec<Vulnerability>>,
     compiler_infos: HashMap<PathBuf, CompilerInfo>,
+    /// Files actually analysed / not analysable, when the caller knows them. `results`
+    /// only holds files that have findings, so its length is not "files scanned".
+    files_scanned: Option<usize>,
+    files_errored: usize,
 }
 
 impl VulnerabilityReporter {
@@ -17,7 +21,17 @@ impl VulnerabilityReporter {
             format: format.to_string(),
             results: HashMap::new(),
             compiler_infos: HashMap::new(),
+            files_scanned: None,
+            files_errored: 0,
         }
+    }
+
+    /// Record how many files were analysed and how many could not be. Without this the
+    /// summary reported the number of files *with findings* as "files scanned" (267 for a
+    /// 319-file project), hiding both clean files and files that were skipped.
+    pub fn set_scan_stats(&mut self, files_scanned: usize, files_errored: usize) {
+        self.files_scanned = Some(files_scanned);
+        self.files_errored = files_errored;
     }
 
     /// Store compiler info for a file (call before or after add_file_results).
@@ -307,7 +321,7 @@ impl VulnerabilityReporter {
         // are already included via serde Serialize on the Vulnerability struct
         let json_output = serde_json::json!({
             "file": file_path.to_string_lossy(),
-            "scanner_version": "0.8.1",
+            "scanner_version": env!("CARGO_PKG_VERSION"),
             "vulnerabilities": vulnerabilities,
             "total_count": vulnerabilities.len()
         });
@@ -316,7 +330,7 @@ impl VulnerabilityReporter {
     }
 
     pub fn print_summary(&self) {
-        let total_files = self.results.len();
+        let total_files = self.files_scanned.unwrap_or(self.results.len());
         let total_vulnerabilities: usize = self.results.values().map(|v| v.len()).sum();
 
         if self.format == "json" {
@@ -337,9 +351,16 @@ impl VulnerabilityReporter {
         println!("{}", "━".repeat(50).bright_blue());
 
         println!(
-            "📁 Files scanned: {}",
-            total_files.to_string().bright_white().bold()
+            "📁 Files scanned: {} ({} with findings)",
+            total_files.to_string().bright_white().bold(),
+            self.results.len()
         );
+        if self.files_errored > 0 {
+            println!(
+                "⛔ Files NOT scanned: {} (see errors above; results are incomplete)",
+                self.files_errored.to_string().bright_red().bold()
+            );
+        }
         println!(
             "🔍 Total issues found: {}",
             if total_vulnerabilities > 0 {
@@ -386,7 +407,7 @@ impl VulnerabilityReporter {
 
             println!("\n{}", "📂 CATEGORY BREAKDOWN".bright_cyan().bold());
             let mut categories: Vec<_> = self.get_category_breakdown().into_iter().collect();
-            categories.sort_by_key(|(_, count)| std::cmp::Reverse(*count)); // count descending
+            categories.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))); // count desc, then name
 
             for (category, count) in categories.iter().take(10) {
                 // Show top 10 categories
@@ -466,15 +487,29 @@ impl VulnerabilityReporter {
     /// with code snippets, and a category breakdown.
     pub fn generate_markdown_report(&self) -> String {
         let mut report = String::new();
-        let total_files = self.results.len();
+        let total_files = self.files_scanned.unwrap_or(self.results.len());
         let total_vulnerabilities: usize = self.results.values().map(|v| v.len()).sum();
         let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC");
 
         // Header
         report.push_str("# 41Swara Smart Contract Security Report\n\n");
-        report.push_str("**Scanner Version**: 0.8.1\n");
+        report.push_str(concat!(
+            "**Scanner Version**: ",
+            env!("CARGO_PKG_VERSION"),
+            "\n"
+        ));
         report.push_str(&format!("**Analysis Date**: {now}\n"));
         report.push_str(&format!("**Files Scanned**: {total_files}\n"));
+        report.push_str(&format!(
+            "**Files With Findings**: {}\n",
+            self.results.len()
+        ));
+        if self.files_errored > 0 {
+            report.push_str(&format!(
+                "**Files Not Scanned**: {} (unreadable, skipped or analyzer error - results are incomplete)\n",
+                self.files_errored
+            ));
+        }
         report.push_str(&format!(
             "**Total Vulnerabilities**: {total_vulnerabilities}\n\n"
         ));
@@ -552,7 +587,7 @@ impl VulnerabilityReporter {
 
         // Category breakdown
         let mut categories: Vec<_> = self.get_category_breakdown().into_iter().collect();
-        categories.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        categories.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         if !categories.is_empty() {
             report.push_str("## Category Breakdown\n\n");
             report.push_str("| Category | Count |\n");
@@ -664,7 +699,11 @@ impl VulnerabilityReporter {
 
         // Footer
         report.push_str("## Disclaimer\n\n");
-        report.push_str("This report was generated by **41Swara Smart Contract Scanner v0.8.1**.");
+        report.push_str(concat!(
+            "This report was generated by **41Swara Smart Contract Scanner v",
+            env!("CARGO_PKG_VERSION"),
+            "**. "
+        ));
         report.push_str("Automated scanning provides broad coverage but may produce false positives or miss complex vulnerabilities. ");
         report.push_str("A professional manual audit is recommended for production contracts.\n\n");
 

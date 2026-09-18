@@ -1,7 +1,9 @@
 [package]
 name = "solidity_scanner"
-version = "0.11.0"
+version = "0.13.0"
 edition = "2021"
+# Matches the CI msrv job and the README badge; lets clippy flag post-1.85 std APIs.
+rust-version = "1.85"
 default-run = "41swara"
 description = "High-performance smart contract vulnerability scanner for Ethereum Foundation and blockchain security researchers"
 authors = ["41Swara Security Team"]

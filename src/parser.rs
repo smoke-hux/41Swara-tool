@@ -71,9 +71,9 @@ impl std::fmt::Display for PragmaConstraint {
 /// How outdated the compiler version is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum VersionAge {
-    /// Latest stable (0.8.28+)
+    /// At or above the latest stable release in the bundled advisory snapshot
     Current,
-    /// Recent but not latest (0.8.20-0.8.27)
+    /// Recent 0.8.x, below the bundled latest stable release
     Recent,
     /// Getting old (0.8.0-0.8.19)
     Aging,
@@ -139,10 +139,80 @@ pub struct CompilerInfo {
     pub upgrade_recommended: bool,
     /// EVM features available at this version
     pub evm_features: EvmFeatures,
-    /// Number of known compiler CVEs for this version
+    /// Legacy field name: number of official SOL-* advisories for the stated version.
+    /// Does not mean that this source triggers those bugs.
     pub known_cves: usize,
+    /// Date on which the bundled advisory snapshot was verified.
+    pub advisory_database_date: String,
+    /// Whether the pragma identifies exactly one release rather than a range.
+    pub version_is_exact: bool,
     /// Security recommendation based on version analysis
     pub security_note: String,
+}
+
+/// Decode raw file bytes into analysable source text.
+///
+/// Returns the text plus whether invalid UTF-8 had to be replaced, or a human-readable
+/// reason when the bytes are not source text at all. Normalisations applied:
+/// - a leading UTF-8 byte-order mark is dropped (it otherwise hides a first-line pragma);
+/// - lone `\r` line endings become `\n` (Solidity treats CR as a line terminator; without
+///   this a classic-Mac file is one giant line and everything after the first `//` is
+///   swallowed as a comment). `\r\n` is left untouched so CRLF files scan exactly as before.
+pub fn decode_source(bytes: &[u8]) -> std::result::Result<(String, bool), String> {
+    let nul_count = bytes.iter().filter(|&&b| b == 0).count();
+    let (text, lossy) = match std::str::from_utf8(bytes) {
+        Ok(text) => {
+            // Valid UTF-8 that is mostly NULs is UTF-16/UTF-32 text or a sparse binary.
+            if nul_count * 10 > bytes.len() {
+                return Err("not UTF-8 text (looks like UTF-16 or binary data)".to_string());
+            }
+            (text.to_string(), false)
+        }
+        Err(_) => {
+            if nul_count > 0 {
+                return Err(
+                    "binary or non-UTF-8 (UTF-16?) content, not Solidity source".to_string()
+                );
+            }
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            let replaced = text.chars().filter(|&c| c == '\u{FFFD}').count();
+            // More than 5% undecodable (and not just a couple of stray bytes in a tiny
+            // file) means this is not text in any encoding we can usefully analyse.
+            if replaced >= 16 && replaced * 20 > bytes.len() {
+                return Err("mostly undecodable bytes, not Solidity source".to_string());
+            }
+            (text, true)
+        }
+    };
+
+    let text = match text.strip_prefix('\u{FEFF}') {
+        Some(stripped) => stripped.to_string(),
+        None => text,
+    };
+
+    Ok((normalize_lone_cr(text), lossy))
+}
+
+/// Replace `\r` that is not part of a `\r\n` pair with `\n`.
+fn normalize_lone_cr(text: String) -> String {
+    let bytes = text.as_bytes();
+    let has_lone_cr = bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'));
+    if !has_lone_cr {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' && chars.peek() != Some(&'\n') {
+            out.push('\n');
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 pub struct SolidityParser;
@@ -158,18 +228,32 @@ impl SolidityParser {
         Self
     }
 
+    /// Read a source file for analysis, tolerating the encodings real repositories contain.
+    ///
+    /// `fs::read_to_string` rejects a whole file over a single stray byte, so one Latin-1
+    /// character in a comment made the scanner skip the contract entirely. Invalid UTF-8
+    /// is now decoded lossily (with a warning on stderr), while content that is clearly not
+    /// text (NUL bytes: binaries, UTF-16) is still refused with an explicit reason.
     pub fn read_file<P: AsRef<Path>>(&self, path: P) -> Result<String> {
-        fs::read_to_string(path)
+        let path = path.as_ref();
+        let bytes = fs::read(path)?;
+        let (content, lossy) = decode_source(&bytes)
+            .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidData, reason))?;
+        if lossy {
+            eprintln!(
+                "Warning: {} is not valid UTF-8; invalid bytes were replaced before scanning",
+                path.display()
+            );
+        }
+        Ok(content)
     }
 
     pub fn get_pragma_version(&self, content: &str) -> Option<String> {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("pragma solidity") {
-                return Some(trimmed.to_string());
-            }
-        }
-        None
+        static PRAGMA: Lazy<regex::Regex> =
+            Lazy::new(|| regex::Regex::new(r"(?m)^[ \t]*pragma\s+solidity\s+([^;]+);").unwrap());
+        let code = strip_comments(content);
+        let captures = PRAGMA.captures(&code)?;
+        Some(format!("pragma solidity {};", captures[1].trim()))
     }
 
     /// Determine which compiler generation's rule set applies to this source.
@@ -254,50 +338,43 @@ impl SolidityParser {
 
         let version_string = format!("{}.{}.{}", detailed.major, detailed.minor, detailed.patch);
 
-        // Determine pragma constraint type
-        let constraint = {
-            let after_solidity = pragma_raw
-                .trim()
-                .strip_prefix("pragma solidity")
-                .unwrap_or("")
-                .trim();
-            if after_solidity.contains(">=") && after_solidity.contains('<') {
-                PragmaConstraint::Range
-            } else if after_solidity.starts_with('^') || after_solidity.contains('^') {
-                PragmaConstraint::Caret
-            } else if after_solidity.starts_with(">=") || after_solidity.contains(">=") {
-                PragmaConstraint::GreaterEqual
-            } else if after_solidity.starts_with('>') || after_solidity.contains('>') {
-                PragmaConstraint::Greater
-            } else if after_solidity
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_digit())
-            {
-                PragmaConstraint::Exact
-            } else {
-                PragmaConstraint::Other
-            }
+        // Only a bare version (optionally prefixed by =) identifies one release.
+        // A range's floor is not evidence of the compiler that built the contract.
+        static EXACT_VERSION: Lazy<regex::Regex> =
+            Lazy::new(|| regex::Regex::new(r"^=?\s*\d+\.\d+\.\d+\s*;$").unwrap());
+        let after_solidity = pragma_raw
+            .strip_prefix("pragma solidity")
+            .unwrap_or("")
+            .trim();
+        let constraint = if EXACT_VERSION.is_match(after_solidity) {
+            PragmaConstraint::Exact
+        } else if after_solidity.contains('<') || after_solidity.contains("||") {
+            PragmaConstraint::Range
+        } else if after_solidity.starts_with('^') {
+            PragmaConstraint::Caret
+        } else if after_solidity.starts_with(">=") {
+            PragmaConstraint::GreaterEqual
+        } else if after_solidity.starts_with('>') {
+            PragmaConstraint::Greater
+        } else {
+            PragmaConstraint::Other
         };
-
-        let is_floating = matches!(
-            constraint,
-            PragmaConstraint::Caret | PragmaConstraint::GreaterEqual | PragmaConstraint::Greater
-        );
-
-        // Determine version age
-        let age = match (detailed.major, detailed.minor) {
-            (0, 4) | (0, 5) => VersionAge::Critical,
-            (0, 6) | (0, 7) => VersionAge::Outdated,
-            (0, 8) if detailed.patch < 20 => VersionAge::Aging,
-            (0, 8) if detailed.patch < 28 => VersionAge::Recent,
-            (0, 8) => VersionAge::Current,
+        let version_is_exact = constraint == PragmaConstraint::Exact;
+        let is_floating = !version_is_exact;
+        let database = &crate::compiler_advisories::DATABASE;
+        let latest = crate::compiler_advisories::version_tuple(&database.latest_solidity)
+            .expect("validated latest compiler version");
+        let selected = (detailed.major, detailed.minor, detailed.patch);
+        let age = match selected {
+            (0, 0..=5, _) => VersionAge::Critical,
+            (0, 6..=7, _) => VersionAge::Outdated,
+            (0, 8, 0..=19) => VersionAge::Aging,
+            _ if selected < latest => VersionAge::Recent,
             _ => VersionAge::Current,
         };
-
-        let latest_recommended = "0.8.28".to_string();
-        let upgrade_recommended =
-            !(detailed.major == 0 && detailed.minor == 8 && detailed.patch >= 28);
+        let latest_recommended = database.latest_solidity.clone();
+        // Unknown/range-selected compilers must be checked, not asserted outdated.
+        let upgrade_recommended = version_is_exact && selected < latest;
 
         // Determine EVM features
         let evm_features = EvmFeatures {
@@ -322,40 +399,12 @@ impl SolidityParser {
         let cves = self.is_version_vulnerable(&detailed);
         let known_cves = cves.len();
 
-        // Build security note
-        let security_note = match &age {
-            VersionAge::Critical => format!(
-                "CRITICAL: Solidity {} is severely outdated with {} known issues. \
-                 Missing overflow protection, modern error handling, and years of security fixes. \
-                 Upgrade to {} immediately.",
-                version_string, known_cves, latest_recommended
-            ),
-            VersionAge::Outdated => format!(
-                "WARNING: Solidity {} lacks built-in overflow protection and has {} known issues. \
-                 Requires SafeMath for arithmetic safety. Upgrade to {} strongly recommended.",
-                version_string, known_cves, latest_recommended
-            ),
-            VersionAge::Aging => format!(
-                "Solidity {} has {} known compiler issues. \
-                 Consider upgrading to {} for latest security patches and gas optimizations.",
-                version_string, known_cves, latest_recommended
-            ),
-            VersionAge::Recent if known_cves > 0 => format!(
-                "Solidity {} has {} minor known issue{}. \
-                 Upgrading to {} is recommended for the latest fixes.",
-                version_string,
-                known_cves,
-                if known_cves > 1 { "s" } else { "" },
-                latest_recommended
-            ),
-            VersionAge::Recent => format!(
-                "Solidity {} is a recent version with no critical known issues.",
-                version_string
-            ),
-            VersionAge::Current => format!(
-                "Solidity {} is a current version. No upgrade needed.",
-                version_string
-            ),
+        let security_note = if !version_is_exact {
+            format!("The pragma allows multiple compiler versions. {} is its first stated version, not verified build metadata. Resolve the compiler, optimizer, viaIR and EVM target before applying advisories. Latest verified release: {} (snapshot {}).", version_string, latest_recommended, database.checked_at)
+        } else if selected > latest {
+            format!("Solidity {} is newer than the advisory snapshot verified {}. Update the scanner's knowledge before assessing compiler risk.", version_string, database.checked_at)
+        } else {
+            format!("Solidity {} falls in {} official compiler advisory range(s). Applicability depends on code and build settings; these are not confirmed source defects. Latest verified stable: {} (snapshot {}).", version_string, known_cves, latest_recommended, database.checked_at)
         };
 
         Some(CompilerInfo {
@@ -371,145 +420,18 @@ impl SolidityParser {
             upgrade_recommended,
             evm_features,
             known_cves,
+            advisory_database_date: database.checked_at.clone(),
+            version_is_exact,
             security_note,
         })
     }
 
+    /// Official version-range advisories, without asserting source applicability.
     pub fn is_version_vulnerable(&self, version: &DetailedVersion) -> Vec<String> {
-        let mut vulnerabilities = Vec::new();
-
-        match (version.major, version.minor) {
-            // Solidity 0.8.x: cumulative CVE checks (each fires independently)
-            (0, 8) => {
-                let patch = version.patch;
-                if patch <= 12 {
-                    vulnerabilities.push(
-                        "Version < 0.8.13: Vulnerable to optimizer bug with inline assembly"
-                            .to_string(),
-                    );
-                }
-                if patch <= 14 {
-                    vulnerabilities
-                        .push("Version < 0.8.15: ABI coder v2 issues with tuples".to_string());
-                }
-                if patch <= 16 {
-                    vulnerabilities.push(
-                        "Version < 0.8.17: Vulnerable to storage write reentrancy in libraries"
-                            .to_string(),
-                    );
-                }
-                if patch <= 18 {
-                    vulnerabilities.push(
-                        "Version < 0.8.19: Optimizer bug affecting constant expressions"
-                            .to_string(),
-                    );
-                }
-                if patch <= 19 {
-                    vulnerabilities.push(
-                        "Version < 0.8.20: Missing check in bytes.concat() with dynamic arrays"
-                            .to_string(),
-                    );
-                }
-                if patch <= 20 {
-                    vulnerabilities.push(
-                        "Version < 0.8.21: Potential issues with using for directive and libraries"
-                            .to_string(),
-                    );
-                }
-                if patch <= 21 {
-                    vulnerabilities.push(
-                        "Version < 0.8.22: Head overflow bug in calldata tuple decoder".to_string(),
-                    );
-                }
-                if patch == 22 {
-                    vulnerabilities.push(
-                        "Version 0.8.22: Contains unchecked loop increment overflow bug"
-                            .to_string(),
-                    );
-                }
-                if patch <= 23 {
-                    vulnerabilities.push(
-                        "Version < 0.8.24: Missing check for extra data in CREATE2 deployments"
-                            .to_string(),
-                    );
-                }
-                if patch <= 24 {
-                    vulnerabilities.push(
-                        "Version < 0.8.25: Optimizer bug with multiple memory copies".to_string(),
-                    );
-                }
-                if patch <= 25 {
-                    vulnerabilities.push(
-                        "Version < 0.8.26: Potential issues with transient storage (TSTORE/TLOAD)"
-                            .to_string(),
-                    );
-                }
-                if patch == 27 {
-                    vulnerabilities.push("Version 0.8.27: Known issue with constructor visibility (deprecated but still compilable)".to_string());
-                }
-                if patch <= 27 {
-                    vulnerabilities.push(
-                        "Version < 0.8.28: Vulnerable to specific edge cases in unchecked blocks"
-                            .to_string(),
-                    );
-                }
-                if patch == 29 {
-                    vulnerabilities.push("Version 0.8.29: Memory expansion cost miscalculation in specific scenarios".to_string());
-                }
-                if patch == 30 {
-                    vulnerabilities.push("Version 0.8.30: Latest - Check Solidity blog for any recent security advisories".to_string());
-                }
-            }
-
-            // Solidity 0.7.x vulnerabilities
-            (0, 7) => {
-                vulnerabilities.push(
-                    "Version 0.7.x: No automatic overflow/underflow protection - use SafeMath"
-                        .to_string(),
-                );
-                if version.patch < 6 {
-                    vulnerabilities
-                        .push("Version < 0.7.6: Vulnerable to shift operation bugs".to_string());
-                }
-            }
-
-            // Solidity 0.6.x vulnerabilities
-            (0, 6) => {
-                vulnerabilities
-                    .push("Version 0.6.x: No automatic overflow/underflow protection".to_string());
-                if version.patch < 12 {
-                    vulnerabilities.push(
-                        "Version < 0.6.12: Array slice bug can cause data corruption".to_string(),
-                    );
-                }
-            }
-
-            // Solidity 0.5.x vulnerabilities
-            (0, 5) => {
-                vulnerabilities.push(
-                    "Version 0.5.x: Outdated - many security improvements missing".to_string(),
-                );
-                if version.patch < 17 {
-                    vulnerabilities.push("Version < 0.5.17: ABIEncoderV2 bugs present".to_string());
-                }
-            }
-
-            // Solidity 0.4.x vulnerabilities
-            (0, 4) => {
-                vulnerabilities.push(
-                    "Version 0.4.x: CRITICALLY OUTDATED - Multiple severe vulnerabilities"
-                        .to_string(),
-                );
-                vulnerabilities
-                    .push("No constructor keyword - using contract name is deprecated".to_string());
-                vulnerabilities.push("No automatic overflow protection".to_string());
-                vulnerabilities.push("Delegatecall return value not properly checked".to_string());
-            }
-
-            _ => {}
-        }
-
-        vulnerabilities
+        crate::compiler_advisories::bugs_for_version(version)
+            .iter()
+            .map(|bug| bug.advisory_text())
+            .collect()
     }
 }
 
@@ -528,6 +450,23 @@ impl SolidityParser {
 /// Note: non-ASCII characters inside comments each become one ASCII space, so *byte*
 /// offsets are not preserved for such files — line and character indices are.
 pub fn strip_comments(content: &str) -> String {
+    strip(content, false)
+}
+
+/// Like [`strip_comments`], and additionally blanks the CONTENTS of string literals
+/// (the quotes stay, so the token structure is unchanged). Line numbers and character
+/// indices are preserved.
+///
+/// This is the input every brace matcher must use. `strip_comments` keeps literals, so
+/// `emit Log("{");` -- or any on-chain-metadata contract building `'{"name":"'` -- left an
+/// unbalanced `{` that made the enclosing function's block never close. The function was
+/// then not indexed, its findings were judged as contract-level, and a neighbour's
+/// `onlyOwner` excused them.
+pub fn strip_comments_and_strings(content: &str) -> String {
+    strip(content, true)
+}
+
+fn strip(content: &str, mask_strings: bool) -> String {
     #[derive(PartialEq)]
     enum State {
         Code,
@@ -586,15 +525,23 @@ pub fn strip_comments(content: &str) -> String {
                     '\''
                 };
                 if c == '\\' {
-                    out.push(c);
+                    out.push(if mask_strings { ' ' } else { c });
                     if let Some(next) = chars.next() {
-                        out.push(next);
+                        out.push(if mask_strings && next != '\n' {
+                            ' '
+                        } else {
+                            next
+                        });
                     }
                 } else {
                     if c == quote || c == '\n' {
                         state = State::Code;
                     }
-                    out.push(c);
+                    out.push(if mask_strings && c != quote && c != '\n' {
+                        ' '
+                    } else {
+                        c
+                    });
                 }
             }
         }

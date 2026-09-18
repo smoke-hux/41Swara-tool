@@ -6,7 +6,7 @@
 use crate::vulnerabilities::{Vulnerability, VulnerabilityCategory, VulnerabilitySeverity};
 use once_cell::sync::Lazy;
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Per-call-site regex cache. Each macro expansion creates its own `static Lazy<Regex>`,
 /// so the pattern is compiled exactly once for the lifetime of the process — even when
@@ -33,11 +33,19 @@ pub struct ImportedDependency {
     pub version: Option<String>,
 }
 
+/// Inclusive introduced version and exclusive fixed version, as (major, minor, patch).
+pub type VersionRange = ((u32, u32, u32), (u32, u32, u32));
+
 /// Known vulnerable OpenZeppelin versions and their issues
 #[derive(Debug, Clone)]
 pub struct KnownVulnerability {
     pub package: String,
     pub affected_versions: Vec<String>,
+    /// Inclusive introduced version and exclusive fixed version, for verified advisories.
+    pub version_range: Option<VersionRange>,
+    /// Exact imported file names; empty for the older pattern-only entries.
+    pub components: Vec<&'static str>,
+    pub advisory_url: Option<&'static str>,
     pub severity: VulnerabilitySeverity,
     pub description: String,
     pub recommendation: String,
@@ -58,35 +66,41 @@ impl DependencyAnalyzer {
     /// Load database of known vulnerabilities in common dependencies
     fn load_known_vulnerabilities() -> Vec<KnownVulnerability> {
         vec![
-            // OpenZeppelin known issues
+            // Maintainer advisories reviewed 2026-09-14. Importing an affected
+            // component establishes exposure, not that an exploit is reachable.
             KnownVulnerability {
                 package: "@openzeppelin/contracts".to_string(),
-                affected_versions: vec!["4.0.0".to_string(), "4.1.0".to_string()],
+                affected_versions: vec![],
+                version_range: Some(((4, 1, 0), (4, 3, 2))),
+                components: vec!["UUPSUpgradeable.sol"],
+                advisory_url: Some("https://github.com/OpenZeppelin/openzeppelin-contracts/security/advisories/GHSA-5vp3-v4hc-gx76"),
                 severity: VulnerabilitySeverity::Critical,
-                description: "ERC1967Upgrade vulnerability allowing unauthorized upgrade"
+                description: "UUPSUpgradeable versions before 4.3.2 may expose uninitialized implementation contracts to takeover; confirm implementation initialization and deployment context"
                     .to_string(),
                 recommendation: "Upgrade to OpenZeppelin 4.3.2 or later".to_string(),
                 cve: Some("CVE-2021-41264".to_string()),
             },
             KnownVulnerability {
                 package: "@openzeppelin/contracts".to_string(),
-                affected_versions: vec!["4.4.0".to_string(), "4.4.1".to_string()],
+                affected_versions: vec![],
+                version_range: Some(((4, 0, 0), (4, 7, 1))),
+                components: vec!["ERC165Checker.sol", "ERC165CheckerUpgradeable.sol"],
+                advisory_url: Some("https://github.com/OpenZeppelin/openzeppelin-contracts/security/advisories/GHSA-qh9x-gcfh-pcrw"),
                 severity: VulnerabilitySeverity::High,
-                description: "GovernorVotesQuorumFraction may cause division by zero".to_string(),
-                recommendation: "Upgrade to OpenZeppelin 4.4.2 or later".to_string(),
-                cve: Some("CVE-2022-21698".to_string()),
+                description: "ERC165Checker may revert on a nonconforming supportsInterface response; assess callers that expect false and continue".to_string(),
+                recommendation: "Upgrade to OpenZeppelin 4.7.1 or later".to_string(),
+                cve: Some("CVE-2022-31170".to_string()),
             },
             KnownVulnerability {
                 package: "@openzeppelin/contracts".to_string(),
-                affected_versions: vec![
-                    "4.7.0".to_string(),
-                    "4.7.1".to_string(),
-                    "4.7.2".to_string(),
-                ],
-                severity: VulnerabilitySeverity::High,
-                description: "ERC165Checker may revert instead of returning false".to_string(),
-                recommendation: "Upgrade to OpenZeppelin 4.7.3 or later".to_string(),
-                cve: None,
+                affected_versions: vec![],
+                version_range: Some(((5, 2, 0), (5, 4, 0))),
+                components: vec!["Bytes.sol", "BytesUpgradeable.sol"],
+                advisory_url: Some("https://github.com/OpenZeppelin/openzeppelin-contracts/security/advisories/GHSA-9rcw-c2f9-2j55"),
+                severity: VulnerabilitySeverity::Low,
+                description: "Bytes.lastIndexOf(bytes,bytes1,uint256) can read outside an empty buffer when position is not type(uint256).max; confirm this overload and input conditions are reachable".to_string(),
+                recommendation: "Upgrade to OpenZeppelin 5.4.0 or later, or prevent empty buffers from reaching the affected overload".to_string(),
+                cve: Some("CVE-2025-54070".to_string()),
             },
             KnownVulnerability {
                 package: "@openzeppelin/contracts".to_string(),
@@ -97,6 +111,9 @@ impl DependencyAnalyzer {
                     "3.3.0".to_string(),
                     "3.4.0".to_string(),
                 ],
+                version_range: None,
+                components: vec![],
+                advisory_url: None,
                 severity: VulnerabilitySeverity::Critical,
                 description: "Initializable contract can be re-initialized in some scenarios"
                     .to_string(),
@@ -107,16 +124,22 @@ impl DependencyAnalyzer {
             KnownVulnerability {
                 package: "@chainlink/contracts".to_string(),
                 affected_versions: vec!["0.1.0".to_string(), "0.2.0".to_string()],
+                version_range: None,
+                components: vec![],
+                advisory_url: None,
                 severity: VulnerabilitySeverity::High,
                 description: "AggregatorV2V3Interface may return stale prices without validation"
                     .to_string(),
-                recommendation: "Always check updatedAt and answeredInRound".to_string(),
+                recommendation: "For price feeds, validate a positive answer and updatedAt against a feed-specific maximum age; where applicable on L2, validate sequencer uptime and a recovery grace period. answeredInRound is deprecated for current feeds. See https://docs.chain.link/data-feeds/api-reference".to_string(),
                 cve: None,
             },
             // Uniswap known patterns
             KnownVulnerability {
                 package: "@uniswap/v2-periphery".to_string(),
                 affected_versions: vec!["1.0.0".to_string()],
+                version_range: None,
+                components: vec![],
+                advisory_url: None,
                 severity: VulnerabilitySeverity::High,
                 description: "Deadline check may be bypassed if not properly implemented"
                     .to_string(),
@@ -127,6 +150,9 @@ impl DependencyAnalyzer {
             KnownVulnerability {
                 package: "solmate".to_string(),
                 affected_versions: vec!["6.0.0".to_string(), "6.1.0".to_string()],
+                version_range: None,
+                components: vec![],
+                advisory_url: None,
                 severity: VulnerabilitySeverity::Medium,
                 description: "ERC20 approve may have race condition without increaseAllowance"
                     .to_string(),
@@ -165,13 +191,14 @@ impl DependencyAnalyzer {
     /// Extract all import statements
     fn extract_imports(&self, content: &str) -> Vec<ImportedDependency> {
         let mut imports = Vec::new();
+        let content = crate::parser::strip_comments(content);
 
         // Standard import pattern
         let import_pattern =
-            re!(r#"import\s*(?:\{([^}]+)\}\s*from\s*)?"([^"]+)"|import\s+"([^"]+)""#);
+            re!(r#"^\s*import\s*(?:\{([^}]+)\}\s*from\s*)?"([^"]+)"|^\s*import\s+"([^"]+)""#);
 
         // Aliased import pattern
-        let alias_pattern = re!(r#"import\s+"([^"]+)"\s+as\s+(\w+)"#);
+        let alias_pattern = re!(r#"^\s*import\s+"([^"]+)"\s+as\s+(\w+)"#);
 
         for (idx, line) in content.lines().enumerate() {
             if let Some(caps) = import_pattern.captures(line) {
@@ -241,7 +268,9 @@ impl DependencyAnalyzer {
 
     /// Extract version from import path if present
     fn extract_version_from_path(&self, path: &str) -> Option<String> {
-        let version_pattern = re!(r"@(\d+\.\d+\.\d+)");
+        // Only an exact stable version is evidence. Do not truncate prereleases
+        // or version ranges to a different stable release.
+        let version_pattern = re!(r"@(\d+\.\d+\.\d+)(?:/|$)");
         version_pattern
             .captures(path)
             .and_then(|c| c.get(1))
@@ -251,9 +280,57 @@ impl DependencyAnalyzer {
     /// Check for known vulnerabilities in dependencies
     fn check_known_vulnerabilities(&self, imports: &[ImportedDependency]) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
+        let mut seen = HashSet::new();
 
         for import in imports {
             for known_vuln in &self.known_vulnerabilities {
+                if let Some((introduced, fixed)) = known_vuln.version_range {
+                    let Some(version) = import.version.as_deref() else {
+                        continue;
+                    };
+                    // Both npm packages are covered by the cited OZ advisories.
+                    let version_suffix = format!("@{version}/");
+                    let matches_package = [
+                        "@openzeppelin/contracts",
+                        "@openzeppelin/contracts-upgradeable",
+                    ]
+                    .iter()
+                    .any(|package| {
+                        import
+                            .path
+                            .strip_prefix(package)
+                            .is_some_and(|suffix| suffix.starts_with(&version_suffix))
+                    });
+                    let component = import.path.rsplit('/').next().unwrap_or("");
+                    if !matches_package || !known_vuln.components.contains(&component) {
+                        continue;
+                    }
+                    let parts: Option<Vec<u32>> =
+                        version.split('.').map(|part| part.parse().ok()).collect();
+                    let Some(parts) = parts else { continue };
+                    let [major, minor, patch] = parts.as_slice() else {
+                        continue;
+                    };
+                    let release = (*major, *minor, *patch);
+                    if release < introduced || release >= fixed {
+                        continue;
+                    }
+                    if !seen.insert((import.path.as_str(), known_vuln.cve.as_deref())) {
+                        continue;
+                    }
+                    vulnerabilities.push(Vulnerability::new(
+                        known_vuln.severity.clone(),
+                        VulnerabilityCategory::CompilerBug,
+                        format!("Dependency Advisory: {} ({})", component, known_vuln.cve.as_deref().unwrap_or("")),
+                        format!("Pinned dependency version {} is in the affected range >={}.{}.{} <{}.{}.{}. {}. Import/version evidence does not establish exploitability. Advisory: {}",
+                            version, introduced.0, introduced.1, introduced.2, fixed.0, fixed.1, fixed.2,
+                            known_vuln.description, known_vuln.advisory_url.unwrap_or("")),
+                        import.line,
+                        format!("import \"{}\"", import.path),
+                        known_vuln.recommendation.clone(),
+                    ));
+                    continue;
+                }
                 if import.path.contains(&known_vuln.package) {
                     if let Some(ref version) = import.version {
                         if known_vuln.affected_versions.contains(version) {
@@ -297,9 +374,10 @@ impl DependencyAnalyzer {
     ) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
 
-        // Group imports by package
-        let mut package_versions: HashMap<String, Vec<(&ImportedDependency, String)>> =
-            HashMap::new();
+        // Group imports by package (ordered: the findings are emitted in map order and the
+        // version list is printed into the description).
+        let mut package_versions: BTreeMap<String, Vec<(&ImportedDependency, String)>> =
+            BTreeMap::new();
 
         for import in imports {
             // Extract package name
@@ -319,7 +397,7 @@ impl DependencyAnalyzer {
 
         // Check for mismatches
         for (package, versions) in package_versions {
-            let unique_versions: HashSet<_> = versions.iter().map(|(_, v)| v.clone()).collect();
+            let unique_versions: BTreeSet<_> = versions.iter().map(|(_, v)| v.clone()).collect();
 
             if unique_versions.len() > 1 {
                 let version_list: Vec<_> = unique_versions.into_iter().collect();
@@ -413,10 +491,6 @@ impl DependencyAnalyzer {
 
             // Check for deprecated import paths
             let deprecated_paths = vec![
-                (
-                    "@openzeppelin/contracts/access/Ownable.sol",
-                    "Consider using OwnableUpgradeable for upgradeable contracts",
-                ),
                 (
                     "@openzeppelin/contracts/security/Pausable.sol",
                     "Consider using PausableUpgradeable for upgradeable contracts",
@@ -588,8 +662,9 @@ impl DependencyAnalyzer {
             ));
         }
 
-        // Check for different ERC20 implementations
-        let erc20_sources: HashSet<_> = imports
+        // Check for different ERC20 implementations. Ordered set: the names are printed
+        // into the description, and a HashSet's `{:?}` order differed between runs.
+        let erc20_sources: BTreeSet<_> = imports
             .iter()
             .filter(|i| i.path.contains("ERC20"))
             .map(|i| {
@@ -621,5 +696,120 @@ impl DependencyAnalyzer {
         }
 
         vulnerabilities
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn advisory_ids(path: &str) -> Vec<String> {
+        DependencyAnalyzer::new()
+            .analyze(&format!("import \"{path}\";\ncontract Example {{}}"))
+            .into_iter()
+            .filter(|finding| finding.title.starts_with("Dependency Advisory:"))
+            .map(|finding| finding.title)
+            .collect()
+    }
+
+    #[test]
+    fn uups_advisory_matches_component_and_full_affected_range() {
+        for version in ["4.1.0", "4.2.0", "4.3.0", "4.3.1"] {
+            for package in ["contracts", "contracts-upgradeable"] {
+                let path =
+                    format!("@openzeppelin/{package}@{version}/proxy/utils/UUPSUpgradeable.sol");
+                let findings = advisory_ids(&path);
+                assert_eq!(findings.len(), 1, "{path}");
+                assert!(findings[0].contains("CVE-2021-41264"));
+            }
+        }
+        for path in [
+            "@openzeppelin/contracts@4.0.0/proxy/utils/UUPSUpgradeable.sol",
+            "@openzeppelin/contracts@4.3.2/proxy/utils/UUPSUpgradeable.sol",
+            "@openzeppelin/contracts@4.2.0/token/ERC20/ERC20.sol",
+            "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol",
+            "@openzeppelin/contracts@4.2.0-rc.1/proxy/utils/UUPSUpgradeable.sol",
+            "@openzeppelin/contracts-other@4.2.0/proxy/utils/UUPSUpgradeable.sol",
+            "@openzeppelin/contracts/proxy/@4.2.0/UUPSUpgradeable.sol",
+        ] {
+            assert!(advisory_ids(path).is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn erc165_advisory_does_not_flag_patched_releases() {
+        for version in ["4.0.0", "4.6.0", "4.7.0"] {
+            let findings = advisory_ids(&format!(
+                "@openzeppelin/contracts@{version}/utils/introspection/ERC165Checker.sol"
+            ));
+            assert_eq!(findings.len(), 1);
+            assert!(findings[0].contains("CVE-2022-31170"));
+        }
+        for version in ["4.7.1", "4.7.2", "4.7.3", "5.0.0"] {
+            assert!(advisory_ids(&format!(
+                "@openzeppelin/contracts@{version}/utils/introspection/ERC165Checker.sol"
+            ))
+            .is_empty());
+        }
+    }
+
+    #[test]
+    fn bytes_advisory_requires_affected_pinned_component() {
+        for version in ["5.2.0", "5.3.0"] {
+            let findings = advisory_ids(&format!(
+                "@openzeppelin/contracts@{version}/utils/Bytes.sol"
+            ));
+            assert_eq!(findings.len(), 1);
+            assert!(findings[0].contains("CVE-2025-54070"));
+        }
+        for path in [
+            "@openzeppelin/contracts@5.1.0/utils/Bytes.sol",
+            "@openzeppelin/contracts@5.4.0/utils/Bytes.sol",
+            "@openzeppelin/contracts@5.3.0/utils/Strings.sol",
+            "@openzeppelin/contracts/utils/Bytes.sol",
+        ] {
+            assert!(advisory_ids(path).is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn comments_and_current_ownable_do_not_produce_advisories() {
+        let source = r#"
+            // import "@openzeppelin/contracts@4.2.0/proxy/utils/UUPSUpgradeable.sol";
+            /* import "@openzeppelin/contracts@5.3.0/utils/Bytes.sol"; */
+            import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+            contract Example is Ownable {}
+        "#;
+        let findings = DependencyAnalyzer::new().analyze(source);
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn unrelated_prometheus_cve_is_not_an_openzeppelin_advisory() {
+        let findings = DependencyAnalyzer::new().analyze(
+            "import \"@openzeppelin/contracts@4.4.1/governance/extensions/GovernorVotesQuorumFraction.sol\";",
+        );
+        assert!(findings
+            .iter()
+            .all(|finding| !finding.description.contains("CVE-2022-21698")));
+        assert!(findings
+            .iter()
+            .all(|finding| !finding.title.starts_with("Dependency Advisory:")));
+    }
+
+    #[test]
+    fn duplicate_import_alias_has_one_advisory_with_moderate_confidence() {
+        let findings = DependencyAnalyzer::new().analyze(
+            "import \"@openzeppelin/contracts@4.2.0/proxy/utils/UUPSUpgradeable.sol\" as UUPS;",
+        );
+        let advisories: Vec<_> = findings
+            .iter()
+            .filter(|finding| finding.title.starts_with("Dependency Advisory:"))
+            .collect();
+        assert_eq!(advisories.len(), 1);
+        assert_eq!(advisories[0].confidence_percent, 65);
+        assert!(advisories[0]
+            .description
+            .contains("Import/version evidence does not establish exploitability"));
     }
 }

@@ -28,6 +28,7 @@
 //! this codebase previously accumulated a large vestigial surface.
 
 // Public API — the surface an embedder needs to run a scan and render results.
+pub mod compiler_advisories; // Pinned official Solidity security knowledge
 pub mod config; // TOML-based custom rules and scanner settings
 pub mod cvss; // CVSS 3.1 base score calculator
 pub mod parser; // Solidity source parsing (line splitting, compiler version extraction)
@@ -62,6 +63,7 @@ pub(crate) mod ast; // AST/CFG/taint structural analysis
 pub(crate) mod cache; // Incremental scan cache
 pub(crate) mod defi; // AMM, lending, oracle, MEV protocol analyzers
 pub(crate) mod dependency_analyzer; // Import/dependency CVE detection
+pub(crate) mod detections_2026; // September-2026 modern-standard detections (41S-095..104)
 pub(crate) mod eip_analyzer; // ERC/EIP standard compliance checks
 pub(crate) mod false_positive_filter; // Multi-pass false positive reduction
 pub(crate) mod inheritance; // Cross-file import and inheritance resolution

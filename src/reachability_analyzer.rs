@@ -435,7 +435,16 @@ impl ReachabilityAnalyzer {
             if node.line <= line && line <= node.end_line {
                 // Keep the function whose declaration starts closest to the target
                 // line — that's the innermost enclosing function.
-                if best_match.is_none() || node.line > best_match.as_ref().unwrap().1 {
+                // Equal start lines are broken by name: `nodes` is a HashMap, so without a
+                // tie-break the winner (and with it the confidence adjustment) changed
+                // from run to run.
+                let better = match &best_match {
+                    None => true,
+                    Some((best_name, best_line)) => {
+                        node.line > *best_line || (node.line == *best_line && name < best_name)
+                    }
+                };
+                if better {
                     best_match = Some((name.clone(), node.line));
                 }
             }
@@ -624,7 +633,13 @@ impl ReachabilityAnalyzer {
     fn external_call_chains(&self, call_graph: &CallGraph) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
 
-        for (func_name, node) in &call_graph.nodes {
+        // Walk the graph in source order. `nodes` is a HashMap, whose iteration order is
+        // randomly seeded per process; later de-duplication keeps the first finding, so the
+        // surviving "Nested External Calls" finding used to differ from run to run.
+        let mut ordered: Vec<(&String, &CallGraphNode)> = call_graph.nodes.iter().collect();
+        ordered.sort_by(|a, b| a.1.line.cmp(&b.1.line).then_with(|| a.0.cmp(b.0)));
+
+        for &(func_name, node) in &ordered {
             // Check if this function or any function it transitively calls makes an external call
             let makes_external_call = self.check_transitive_external_calls(call_graph, func_name);
 
@@ -632,8 +647,10 @@ impl ReachabilityAnalyzer {
             if makes_external_call && !node.modifiers.iter().any(|m| m.contains("nonReentrant")) {
                 // Look for callers of this function that also make external calls —
                 // this creates a nested external call chain (caller -> callee, both with external calls)
-                for (caller_name, caller_node) in &call_graph.nodes {
-                    if caller_node.calls.contains(func_name) {
+                for &(caller_name, caller_node) in &ordered {
+                    // A self-edge (`slash -> slash`) is not a caller/callee chain: it comes from
+                    // the function's own header being read as a call, or from plain recursion.
+                    if caller_name != func_name && caller_node.calls.contains(func_name) {
                         // Only report if the caller's own body makes an external call
                         // (not the whole contract) and it's externally accessible
                         if caller_node.makes_external_call

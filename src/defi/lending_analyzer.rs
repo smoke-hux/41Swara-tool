@@ -130,14 +130,15 @@ impl LendingAnalyzer {
         let mut vulnerabilities = Vec::new();
 
         // Check for voting/governance functions
-        let governance_patterns = [
-            r"function\s+vote\w*\s*\(",
-            r"function\s+propose\w*\s*\(",
-            r"function\s+castVote\w*\s*\(",
+        // Compiled once per process (was: recompiled for every scanned file).
+        // Order is significant: findings are emitted pattern-major, line-minor.
+        let governance_patterns: [&Regex; 3] = [
+            re!(r"function\s+vote\w*\s*\("),
+            re!(r"function\s+propose\w*\s*\("),
+            re!(r"function\s+castVote\w*\s*\("),
         ];
 
-        for pattern in governance_patterns {
-            let regex = Regex::new(pattern).unwrap();
+        for regex in governance_patterns {
             for (idx, line) in content.lines().enumerate() {
                 if regex.is_match(line) {
                     let func_body = self.extract_function_body(content, idx);

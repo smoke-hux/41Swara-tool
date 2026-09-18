@@ -10,9 +10,15 @@ contract CheckedAccounting {
 
     mapping(address => uint256) public shares;
     uint256 public totalShares;
+    address public immutable minter;
+
+    constructor() {
+        minter = msg.sender;
+    }
 
     /// @dev 0.8.x reverts on overflow, so `+=` needs no SafeMath.
     function mintShares(address to, uint256 amount) external {
+        require(msg.sender == minter, "not minter");
         require(to != address(0), "zero address");
         shares[to] += amount;
         totalShares += amount;

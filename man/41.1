@@ -64,7 +64,9 @@ Show performance statistics after scanning
 Exit with code 1 if findings at or above severity threshold
 .TP
 .BR \-o ", " \-\-output " " \fIFILE\fR
-Save output to file instead of stdout
+Save output to file instead of stdout, in the format selected by
+.BR \-\-format
+(JSON and SARIF documents are written verbatim; the text format saves a Markdown report)
 .TP
 .BR \-\-no\-color
 Disable colored output (useful for CI/CD logs)
@@ -193,7 +195,12 @@ Medium severity findings only
 Low or Info severity findings only
 .TP
 .B 10
-Scanner error (invalid path, parse error, etc.)
+Scan error: a file could not be read or analysed, an output path was unwritable,
+or a
+.B \-\-config
+file failed to load; with
+.B \-\-fail\-on
+the gate never passes on a scan that skipped files
 .SH VULNERABILITY CATEGORIES
 .SS "Critical Severity"
 .TS

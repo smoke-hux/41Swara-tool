@@ -76,6 +76,53 @@ impl AdvancedAnalyzer {
         crate::parser::strip_comments(content)
     }
 
+    /// Does a reentrancy guard cover the FUNCTION containing 1-based `line`?
+    ///
+    /// Several detectors used to bail out on `content.contains("nonReentrant")` -- a guard
+    /// anywhere in the file -- so a single guarded function switched the detector off for
+    /// every unguarded function beside it. The guard must be on the enclosing function's
+    /// header, or a lock taken in its body / an in-file modifier or helper it invokes.
+    ///
+    /// `guards` comes from [`Self::reentrancy_guard_index`], built once per detector run.
+    fn reentrancy_guard_covers_function(
+        guards: Option<&crate::false_positive_filter::SourceIndex>,
+        line: usize,
+    ) -> bool {
+        guards.is_some_and(|index| {
+            let evidence = index.local_evidence(line);
+            evidence.in_function
+                && crate::false_positive_filter::has_local_reentrancy_guard(&evidence)
+        })
+    }
+
+    /// Does the CONTRACT containing 1-based `line` (or an in-file base) use a reentrancy
+    /// guard? For properties of a whole contract -- read-only reentrancy through its view
+    /// functions, "integrates ERC-777 with no guard" -- where a per-function answer makes
+    /// no sense, but where another contract in the same file must not supply the answer.
+    fn reentrancy_guard_in_contract(
+        guards: Option<&crate::false_positive_filter::SourceIndex>,
+        line: usize,
+    ) -> bool {
+        guards.is_some_and(|index| Self::mentions_reentrancy_guard(&index.contract_scope(line)))
+    }
+
+    /// The brace-matched index needed to answer the two questions above, or `None` when
+    /// the file mentions no guard at all (the common case: nothing to build or look up).
+    fn reentrancy_guard_index(
+        &self,
+        content: &str,
+    ) -> Option<std::rc::Rc<crate::false_positive_filter::SourceIndex>> {
+        Self::mentions_reentrancy_guard(content)
+            .then(|| crate::false_positive_filter::SourceIndex::for_source(content))
+    }
+
+    fn mentions_reentrancy_guard(text: &str) -> bool {
+        text.contains("nonReentrant")
+            || text.contains("ReentrancyGuard")
+            || text.contains("_locked")
+            || text.contains("_status")
+    }
+
     // ========================================================================
     // CONTROL FLOW ANALYSIS
     // Detects reentrancy, flash loan vectors, and sandwich attack surfaces
@@ -105,6 +152,280 @@ impl AdvancedAnalyzer {
         }
 
         vulnerabilities
+    }
+
+    /// Detect protocol invariants that are common to lending pools and token bridges.
+    ///
+    /// These checks are deliberately function-scoped. A nonce, caller check, or balance
+    /// update in an unrelated function must not suppress a finding in the vulnerable path.
+    pub fn analyze_protocol_invariants(&self, content: &str) -> Vec<Vulnerability> {
+        let mut findings = Vec::new();
+        let address_param = re!(r"\baddress(?:\s+payable)?\s+(\w+)");
+        let transfer_from = re!(r"(?:safeTransferFrom|transferFrom)\s*\(\s*(\w+)\s*,");
+        let auth_modifier = re!(r"\bonly[A-Za-z0-9_]*\b");
+        let replay_guard =
+            re!(r"(?i)\b(?:nonce|nonces|used\w*|consumed\w*|executed\w*|processed\w*)\b");
+        let replay_write = re!(r"(?i)(?:\[[^\]]+\]\s*=\s*true|\+\+|\+=\s*1|_useNonce\s*\()");
+        // A call that consumes a nonce by name: `_useNonce(owner)`, `_useCheckedNonce(a, n)`,
+        // `_useUnorderedNonce(...)`, `consumeNonce(...)`, `invalidateNonce(...)`. The old
+        // pairing of `replay_guard` (a standalone word `nonce`) with `replay_write` missed
+        // these: in ERC20Permit the only nonce token is `_useNonce`, which is not the *word*
+        // `nonce`, so a correctly replay-protected permit() was reported Critical.
+        let nonce_consume_call =
+            re!(r"(?i)\b_?(?:use|consume|spend|invalidate|increment|burn)\w*nonce\w*\s*\(");
+        // An EXTERNAL allowance spend: `token.transferFrom(src, ..)`, `IERC20(t).safeTransferFrom(src, ..)`.
+        // Group 1 = receiver, 2 = first argument, 3 = second argument. A receiver is
+        // required on purpose: a bare `transferFrom(from, to, id)` / `_safeTransferFrom(from, ..)`
+        // is a token calling ITS OWN transfer logic (ERC721.safeTransferFrom -> transferFrom),
+        // where no third-party allowance held by this contract is being spent.
+        // The receiver may be indexed or a member chain: `tokens[i].transferFrom(..)`,
+        // `pools[id].token.transferFrom(..)`, `IERC20(t).transferFrom(..)`.
+        let external_transfer_from = re!(
+            r"([A-Za-z_][\w$]*(?:\([^()]*\))?(?:\[[^\]]*\])*(?:\s*\.\s*[A-Za-z_][\w$]*(?:\[[^\]]*\])*)*)\s*\.\s*(?:safeTransferFrom|transferFrom)\s*\(\s*(\w+)\s*(?:,\s*(\w+))?"
+        );
+        let caller_alias = re!(r"\baddress\s+(\w+)\s*=\s*(?:msg\.sender|_msgSender\s*\(\s*\))\s*;");
+        let guard_condition = re!(r"(?:require|if)\s*\(([^;{}]{0,240})");
+        let comparison =
+            re!(r"([A-Za-z_][\w.]*(?:\(\s*\))?)\s*(?:==|!=)\s*([A-Za-z_][\w.]*(?:\(\s*\))?)");
+
+        let functions = self.extract_functions(content);
+
+        // Signature verification is frequently factored into a view/pure helper
+        // (`_verify`, `_recoverSigner`, ECDSA.tryRecover itself). Such a helper cannot
+        // consume a nonce -- it cannot write state at all -- so reporting "missing replay
+        // protection" ON the helper is wrong twice over: it flags pure library primitives,
+        // and it points away from the function that actually performs the signed action.
+        // The obligation belongs to the state-changing callers, so collect the helpers
+        // here and treat a call to one as "this function verifies a signature".
+        let readonly = re!(r"\b(?:view|pure)\b");
+        // Member-call forms count too: `digest.recover(sig)` (`using ECDSA for bytes32`, the
+        // dominant OpenZeppelin style) and `SigLib.tryRecover(...)`. Without them, moving
+        // the replay obligation off pure primitives would lose every project whose
+        // primitive lives in a different file from the function that acts on the signer.
+        let member_recover = re!(r"\.\s*(?:recover|tryRecover)\s*\(");
+        let recovers = |text: &str| {
+            text.contains("ECDSA.recover")
+                || text.contains("ecrecover(")
+                || member_recover.is_match(text)
+        };
+        let verifier_helpers: Vec<&str> = functions
+            .iter()
+            .filter(|f| !f.body.is_empty() && readonly.is_match(&f.signature) && recovers(&f.body))
+            .map(|f| f.name.as_str())
+            .collect();
+
+        for function in &functions {
+            if function.body.is_empty() {
+                continue;
+            }
+            let text = format!("{}\n{}", function.signature, function.body);
+
+            // A public entrypoint that takes an arbitrary `from` and spends its allowance
+            // lets any caller steal previously approved tokens. Binding that exact parameter
+            // to msg.sender (in either comparison order) or requiring authorization is safe.
+            let params: HashSet<&str> = address_param
+                .captures_iter(&function.signature)
+                .filter_map(|caps| caps.get(1).map(|m| m.as_str()))
+                .collect();
+            // Locals that are just the caller under another name:
+            // `address sender = _msgSender();` (the OpenZeppelin house style).
+            let caller_aliases: HashSet<&str> = caller_alias
+                .captures_iter(&function.body)
+                .filter_map(|caps| caps.get(1).map(|m| m.as_str()))
+                .collect();
+            let is_caller = |expr: &str| {
+                let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+                compact == "msg.sender"
+                    || compact == "_msgSender()"
+                    || caller_aliases.contains(expr)
+            };
+
+            for caps in external_transfer_from.captures_iter(&function.body) {
+                let receiver = caps.get(1).map_or("", |m| m.as_str());
+                // `super.transferFrom(from, ..)` is this token's own inherited logic.
+                if receiver == "super" {
+                    continue;
+                }
+                // Library call style puts the token first and the source second:
+                // `SafeERC20.safeTransferFrom(token, from, to, amount)`.
+                let library_style = matches!(
+                    receiver,
+                    "SafeERC20" | "SafeTransferLib" | "TransferHelper" | "SafeTransfer"
+                );
+                let Some(source) = caps
+                    .get(if library_style { 3 } else { 2 })
+                    .map(|m| m.as_str())
+                else {
+                    continue;
+                };
+                if source == "msg" || !params.contains(source) {
+                    continue;
+                }
+                // Bound to the caller: `require(from == msg.sender)`, and equally the
+                // custom-error form `if (from != sender) revert ...` with `sender` an
+                // alias of `_msgSender()`. Either operand order.
+                let bound_to_caller = guard_condition.captures_iter(&function.body).any(|g| {
+                    let condition = g.get(1).map_or("", |m| m.as_str());
+                    comparison.captures_iter(condition).any(|c| {
+                        let lhs = c.get(1).map_or("", |m| m.as_str());
+                        let rhs = c.get(2).map_or("", |m| m.as_str());
+                        (lhs == source && is_caller(rhs)) || (rhs == source && is_caller(lhs))
+                    })
+                });
+                // Or the caller's authority over `source` is checked explicitly.
+                let approval_checked = [
+                    "isApprovedForAll(",
+                    "_spendAllowance(",
+                    "_isAuthorized(",
+                    "_checkAuthorized(",
+                ]
+                .iter()
+                .any(|helper| {
+                    function.body.match_indices(helper).any(|(at, _)| {
+                        function.body[at + helper.len()..]
+                            .split([',', ')'])
+                            .next()
+                            .is_some_and(|first_arg| first_arg.trim() == source)
+                    })
+                });
+                if !bound_to_caller
+                    && !approval_checked
+                    && !auth_modifier.is_match(&function.signature)
+                {
+                    findings.push(Vulnerability::high_confidence(
+                        VulnerabilitySeverity::Critical,
+                        VulnerabilityCategory::InputValidationFailure,
+                        "Caller-Controlled Token Source".to_string(),
+                        format!("{}() spends allowance from caller-selected address `{source}` without binding it to msg.sender", function.name),
+                        function.start_line,
+                        function.signature.clone(),
+                        "Remove the source parameter and transfer from msg.sender, or explicitly authorize the caller for that source account".to_string(),
+                    ));
+                    break;
+                }
+            }
+
+            // An event-driven bridge must prove that assets actually moved. If source and
+            // destination can be the same address, transferFrom may succeed with zero balance
+            // delta while the event causes off-chain minting.
+            if function.body.contains("emit ")
+                && transfer_from.is_match(&function.body)
+                && re!(r"(?i)\b(?:deposit|lock|bridge)\w*\b").is_match(&function.name)
+                && !function.body.contains("balanceBefore")
+                && !function.body.contains("receivedAmount")
+                && !function.body.contains("beforeBalance")
+            {
+                let same_address_possible = transfer_from
+                    .captures(&function.body)
+                    .and_then(|c| c.get(1))
+                    .map(|source| {
+                        params.contains(source.as_str())
+                            && (function.body.contains("address(vault)")
+                                || function.body.contains("address(pool)")
+                                || function.body.contains("address(this)"))
+                    })
+                    .unwrap_or(false);
+                if same_address_possible {
+                    findings.push(Vulnerability::high_confidence(
+                        VulnerabilitySeverity::High,
+                        VulnerabilityCategory::BridgeVulnerability,
+                        "Bridge Deposit Without Asset Movement".to_string(),
+                        "The deposit event can be emitted when transfer source and destination are identical, enabling unbacked off-chain minting".to_string(),
+                        function.start_line,
+                        function.signature.clone(),
+                        "Bind the source to msg.sender, reject source == vault, and emit the measured destination balance delta".to_string(),
+                    ));
+                }
+            }
+
+            // A read-only function performs no action that could be replayed and has
+            // nowhere to record consumption; its state-changing callers carry the
+            // obligation instead (see `verifier_helpers` above).
+            let is_readonly = readonly.is_match(&function.signature);
+            let calls_verifier_helper = verifier_helpers.iter().any(|helper| {
+                *helper != function.name
+                    && function.body.match_indices(helper).any(|(at, _)| {
+                        let before_ok = function.body[..at]
+                            .chars()
+                            .next_back()
+                            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+                        let after = function.body[at + helper.len()..].trim_start();
+                        before_ok && after.starts_with('(')
+                    })
+            });
+            let verifies_signature = !is_readonly && (recovers(&text) || calls_verifier_helper);
+            if verifies_signature {
+                let has_replay_consumption = nonce_consume_call.is_match(&function.body)
+                    || (replay_guard.is_match(&text) && replay_write.is_match(&function.body));
+                if !has_replay_consumption {
+                    findings.push(Vulnerability::high_confidence(
+                        VulnerabilitySeverity::Critical,
+                        VulnerabilityCategory::SignatureReplay,
+                        "Signed Action Missing Replay Protection".to_string(),
+                        format!("{}() accepts a recovered signer but does not consume a nonce or message hash in the same execution path", function.name),
+                        function.start_line,
+                        function.signature.clone(),
+                        "Include chain ID, contract, action, nonce, and deadline in the signed digest; mark the nonce or digest consumed before interaction".to_string(),
+                    ));
+                }
+
+                let decodes_call =
+                    re!(r"abi\.decode\s*\([^;]{0,240}\baddress\b[^;]{0,240}\bbytes\b")
+                        .is_match(&function.body);
+                let low_level_call = re!(r"\b\w+\.call\s*(?:\{|\()").is_match(&function.body);
+                let target_restricted = re!(r"(?:require|if)\s*\([^;{}]{0,180}\btarget\s*==|(?:require|if)\s*\([^;{}]{0,180}(?:allowlist|allowedTarget|trustedTarget)").is_match(&function.body);
+                if decodes_call && low_level_call && !target_restricted {
+                    findings.push(Vulnerability::high_confidence(
+                        VulnerabilitySeverity::Critical,
+                        VulnerabilityCategory::ArbitraryExternalCall,
+                        "Signed Message Authorizes Arbitrary External Call".to_string(),
+                        "Signer-approved bytes are decoded into an unrestricted target, value, and calldata, turning one valid signature into arbitrary contract execution".to_string(),
+                        function.start_line,
+                        function.signature.clone(),
+                        "Use typed, action-specific messages and restrict target, selector, value, token, recipient, and amount on-chain".to_string(),
+                    ));
+                }
+            }
+
+            // A flash lender must distinguish repayment from deposits/donations. Merely
+            // observing that the vault balance rose lets callback code repay through a
+            // share-minting path and later redeem the same assets.
+            if re!(r"(?i)flash\w*(?:loan|borrow)").is_match(&function.name)
+                && re!(r"\bstartingBalance\b|\bbalanceBefore\b").is_match(&function.body)
+                && re!(r"\bendingBalance\b|\bbalanceAfter\b").is_match(&function.body)
+                && re!(r"(?:functionCall|\.call\s*\(|executeOperation|onFlashLoan)")
+                    .is_match(&function.body)
+                && !re!(r"(?i)\b(?:debt|outstanding|repaid|repayment)\w*\s*(?:=|\[)")
+                    .is_match(&function.body)
+            {
+                findings.push(Vulnerability::high_confidence(
+                    VulnerabilitySeverity::Critical,
+                    VulnerabilityCategory::FlashLoanAttack,
+                    "Flash Loan Repayment Uses Ambiguous Balance Delta".to_string(),
+                    "Repayment is inferred only from the pool's ending token balance, so deposits or donations during the callback can satisfy the check while creating a redeemable claim".to_string(),
+                    function.start_line,
+                    function.signature.clone(),
+                    "Track explicit per-loan debt/repayment and block deposit/share-minting for the borrowed asset during its callback".to_string(),
+                ));
+            }
+
+            if re!(r"(?i)\bdeposit\w*\b").is_match(&function.name)
+                && re!(r"updateExchangeRate\s*\(").is_match(&function.body)
+                && re!(r"(?i)(?:calculated)?fee").is_match(&function.body)
+            {
+                findings.push(Vulnerability::new(
+                    VulnerabilitySeverity::High,
+                    VulnerabilityCategory::LogicError,
+                    "Deposit Incorrectly Accrues Borrowing Fee".to_string(),
+                    "A deposit path increases the share exchange rate using a borrowing/flash-loan fee, distorting depositor accounting and potentially making redemptions insolvent".to_string(),
+                    function.start_line,
+                    function.signature.clone(),
+                    "Accrue exchange-rate fees only when protocol revenue is actually received; deposits should mint shares from the pre-deposit rate".to_string(),
+                ));
+            }
+        }
+
+        findings
     }
 
     // Checks-Effects-Interactions analysis, scoped per function.
@@ -908,11 +1229,29 @@ impl AdvancedAnalyzer {
                     || fn_body.contains("isApprovedForAll")
                     || fn_body.contains("_burn(msg.sender")
                     || fn_body.contains("_burn(_msgSender()")
-                    // Caller acts on their own behalf: forwarding _msgSender()/msg.sender
-                    // as the subject is self-service, not an admin operation.
-                    || fn_body.contains("(_msgSender()")
-                    || fn_body.contains("(msg.sender,")
                 {
+                    continue;
+                }
+
+                // Caller acts on their own behalf (self-service, not an admin operation).
+                //
+                // This used to be `fn_body.contains("(_msgSender()") || contains("(msg.sender,")`
+                // over a 20-line window, which was wrong in both directions. It excused
+                // `function mint(uint a) public { _mint(msg.sender, a); }` -- a free mint,
+                // where the caller is the BENEFICIARY -- and any function whose 20-line
+                // window happened to reach a neighbour mentioning `(msg.sender,`. It also
+                // missed OZ v5 `ERC721Burnable.burn`, where the caller is the LAST argument
+                // (`_update(address(0), tokenId, _msgSender())`, the auth slot). The shared
+                // helper reads the brace-matched body and accepts only the caller as the
+                // debited principal or the authority being checked.
+                let exact_fn_text =
+                    crate::false_positive_filter::function_text(lines.iter().skip(idx).copied());
+                if crate::false_positive_filter::caller_scoped_authorization(
+                    &exact_fn_text,
+                    function_name,
+                    content,
+                    idx + 1,
+                ) {
                     continue;
                 }
 
@@ -946,8 +1285,17 @@ impl AdvancedAnalyzer {
                     sig
                 };
 
-                // Check if it has any custom modifier defined in this contract
-                let has_modifier = modifiers.iter().any(|m| full_sig.contains(m.as_str()));
+                // Check if it has any custom modifier defined in this contract -- matched as
+                // a whole identifier. As a substring, a modifier named `on` or `is` occurs
+                // in every signature ("functi-on").
+                // ...and only in the MODIFIER POSITION of the signature: a parameter
+                // named `auth` or `onlyOwnerOverride` is not a modifier.
+                let full_sig = crate::false_positive_filter::modifier_position(&full_sig);
+                let sig_tokens: Vec<&str> = full_sig
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                let has_modifier = modifiers.iter().any(|m| sig_tokens.contains(&m.as_str()));
 
                 // Check for well-known imported/inherited modifiers
                 let has_known_modifier = full_sig.contains("nonReentrant")
@@ -1112,7 +1460,9 @@ impl AdvancedAnalyzer {
 
         // Check for multiple storage writes that could be batched
         let storage_write_pattern = re!(r"(\w+)\s*=\s*");
-        let mut storage_writes = HashMap::new();
+        // Ordered map: later de-duplication keeps the first of these findings, so with a
+        // HashMap the reported snippet changed from run to run.
+        let mut storage_writes = std::collections::BTreeMap::new();
 
         for line in content.lines() {
             if storage_write_pattern.is_match(line) {
@@ -1556,6 +1906,7 @@ impl AdvancedAnalyzer {
     // appears before a balance state update, without nonReentrant guard.
     // Scans up to 25 lines of the function body.
     fn detect_dao_attack_pattern(&self, content: &str) -> Vec<Vulnerability> {
+        let guards = self.reentrancy_guard_index(content);
         let mut vulnerabilities = Vec::new();
 
         // Look for withdraw pattern with external call before state update
@@ -1584,7 +1935,10 @@ impl AdvancedAnalyzer {
                     }
                 }
 
-                if has_call && has_state_update_after && !content.contains("nonReentrant") {
+                if has_call
+                    && has_state_update_after
+                    && !Self::reentrancy_guard_covers_function(guards.as_deref(), idx + 1)
+                {
                     vulnerabilities.push(Vulnerability::high_confidence(
                         VulnerabilitySeverity::Critical,
                         VulnerabilityCategory::Reentrancy,
@@ -1840,6 +2194,7 @@ impl AdvancedAnalyzer {
     // Omni NFT Pattern ($1.43M - 2024)
     // Callback reentrancy in ERC721/ERC1155 operations
     fn detect_omni_callback_pattern(&self, content: &str) -> Vec<Vulnerability> {
+        let guards = self.reentrancy_guard_index(content);
         let mut vulnerabilities = Vec::new();
 
         // Check if this is an NFT contract
@@ -1847,10 +2202,6 @@ impl AdvancedAnalyzer {
         if !is_nft {
             return vulnerabilities;
         }
-
-        // Check for ReentrancyGuard
-        let has_reentrancy_guard =
-            content.contains("ReentrancyGuard") || content.contains("nonReentrant");
 
         // Critical pattern: State-changing functions using safeTransferFrom
         let lines: Vec<&str> = content.lines().collect();
@@ -1870,7 +2221,10 @@ impl AdvancedAnalyzer {
                     .iter()
                     .any(|l| l.contains("safeTransferFrom") || l.contains("_safeMint"));
 
-                if uses_safe_transfer && !has_reentrancy_guard {
+                // Guard checked per function (was: `nonReentrant` anywhere in the file).
+                if uses_safe_transfer
+                    && !Self::reentrancy_guard_covers_function(guards.as_deref(), idx + 1)
+                {
                     // Check if state changes happen after the transfer
                     let mut transfer_idx = 0;
                     let mut state_change_after = false;
@@ -2003,9 +2357,29 @@ impl AdvancedAnalyzer {
         // Missing nonce tracking
         let ecrecover_pattern = re!(r"ecrecover\s*\(");
         let has_nonce_mapping = content.contains("mapping") && content.contains("nonce");
+        let all_lines: Vec<&str> = content.lines().collect();
 
         for (idx, line) in content.lines().enumerate() {
             if ecrecover_pattern.is_match(line) {
+                // A `pure` function is a recovery PRIMITIVE (OpenZeppelin `ECDSA.tryRecover`,
+                // a hand-written `_recover`). It cannot read `block.chainid`, cannot read a
+                // nonce and cannot consume one, so "add a nonce / add the chain id here" is
+                // advice that cannot be followed at this location. The obligation sits with
+                // the state-changing function that acts on the recovered signer, and
+                // `analyze_protocol_invariants` reports it THERE ("Signed Action Missing
+                // Replay Protection"), following calls into read-only verifier helpers.
+                let header =
+                    crate::false_positive_filter::enclosing_function_header(&all_lines, idx)
+                        .unwrap_or_default();
+                if re!(r"\bpure\b").is_match(&header) {
+                    continue;
+                }
+                // A `view` verifier can read `block.chainid` (so the chain-id finding below
+                // still applies to it) but it can no more consume a nonce than a `pure`
+                // one: "increment the nonce after use" cannot be done here. Its
+                // state-changing callers are checked instead.
+                let cannot_consume_nonce = re!(r"\bview\b").is_match(&header);
+
                 // Check for nonce in the signature verification function
                 let func_body: Vec<&str> = content
                     .lines()
@@ -2016,7 +2390,7 @@ impl AdvancedAnalyzer {
                     .iter()
                     .any(|l| l.contains("nonce") && (l.contains("++") || l.contains("+=")));
 
-                if !has_nonce_mapping || !uses_nonce {
+                if (!has_nonce_mapping || !uses_nonce) && !cannot_consume_nonce {
                     vulnerabilities.push(Vulnerability::high_confidence(
                         VulnerabilitySeverity::Critical,
                         VulnerabilityCategory::SignatureReplay,
@@ -2298,6 +2672,7 @@ impl AdvancedAnalyzer {
 
     // Logic Error Detection (OWASP #2 - $63.8M in 2024)
     fn detect_logic_error_patterns(&self, content: &str) -> Vec<Vulnerability> {
+        let guards = self.reentrancy_guard_index(content);
         let mut vulnerabilities = Vec::new();
 
         // First depositor attack in vaults
@@ -2353,10 +2728,14 @@ impl AdvancedAnalyzer {
         let lines: Vec<&str> = content.lines().collect();
         for (idx, line) in lines.iter().enumerate() {
             // Skip comments
+            // ...and declarations: `function safeTransfer(address to, ...) external {`
+            // matches the `safeTransfer` call pattern by NAME, but declares a function;
+            // nothing is called on that line, so no state change can come "after" it.
             if line.trim().starts_with("//")
                 || line.trim().starts_with("*")
                 || line.trim().starts_with("/*")
                 || line.trim().starts_with("///")
+                || line.trim_start().starts_with("function ")
             {
                 continue;
             }
@@ -2374,9 +2753,9 @@ impl AdvancedAnalyzer {
                             || future_line.contains("shares")
                             || future_line.contains("debt"))
                     {
-                        // Check if there's a reentrancy guard
-                        if !content.contains("nonReentrant") && !content.contains("ReentrancyGuard")
-                        {
+                        // Check if a reentrancy guard covers THIS function (was: a guard
+                        // anywhere in the file).
+                        if !Self::reentrancy_guard_covers_function(guards.as_deref(), idx + 1) {
                             vulnerabilities.push(Vulnerability::high_confidence(
                                 VulnerabilitySeverity::Critical,
                                 VulnerabilityCategory::LogicError,
@@ -2833,6 +3212,7 @@ impl AdvancedAnalyzer {
     // Read-Only Reentrancy (Critical)
     // Exploits view functions during callback to get stale state
     fn detect_read_only_reentrancy(&self, content: &str) -> Vec<Vulnerability> {
+        let guards = self.reentrancy_guard_index(content);
         let mut vulnerabilities = Vec::new();
 
         // Check for external calls that can trigger callbacks
@@ -2875,10 +3255,6 @@ impl AdvancedAnalyzer {
             "exchangeRate",
         ];
 
-        // Check if contract has ReentrancyGuard
-        let has_reentrancy_guard =
-            content.contains("ReentrancyGuard") || content.contains("nonReentrant");
-
         // Look for state-reading patterns that could be exploited
         let lines: Vec<&str> = content.lines().collect();
 
@@ -2893,8 +3269,9 @@ impl AdvancedAnalyzer {
                     // Check if dangerous view functions are called
                     for view_fn in &dangerous_views {
                         if check_line.contains(view_fn) && check_line.contains("(") {
-                            // Check if there's a lock mechanism
-                            if !has_reentrancy_guard && !content.contains("_locked") {
+                            // Check if there's a lock mechanism -- in THIS contract (or an
+                            // in-file base). Was: a guard anywhere in the file.
+                            if !Self::reentrancy_guard_in_contract(guards.as_deref(), idx + 1) {
                                 vulnerabilities.push(Vulnerability::high_confidence(
                                     VulnerabilitySeverity::Critical,
                                     VulnerabilityCategory::Reentrancy,
@@ -3530,6 +3907,15 @@ impl AdvancedAnalyzer {
 
             for (idx, line) in content.lines().enumerate() {
                 if claim_pattern.is_match(line) {
+                    // A prototype (`function mint(address to, uint256 amount) external;` in
+                    // the token interface an airdrop mints through) has no body in which a
+                    // claim could be tracked or replayed. Without this, the 20-line window
+                    // below read on into whatever followed the interface.
+                    if !crate::false_positive_filter::function_text(content.lines().skip(idx))
+                        .contains('{')
+                    {
+                        continue;
+                    }
                     let func_body: Vec<&str> = content.lines().skip(idx).take(20).collect();
 
                     let has_claimed_check = func_body.iter().any(|l| {
@@ -3793,6 +4179,17 @@ impl AdvancedAnalyzer {
     // FN-6: PUSH0 Opcode Compatibility Detection - warn for ALL 0.8.20+ contracts
     fn detect_push0_compatibility(&self, content: &str) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
+
+        // This is, in its own words below, "a deployment note, not a vulnerability in the
+        // contract itself" -- so it belongs on deployable units. A file declaring only
+        // abstract contracts, libraries or interfaces is never deployed on its own; the
+        // concrete contract that pulls it in is compiled with the same compiler and EVM
+        // target and receives this note itself. Reporting it on every library file was
+        // one Info finding per file on OpenZeppelin. (Matched on raw source: a stray
+        // `contract X` at the start of a comment line only makes this keep the finding.)
+        if !re!(r"(?m)^\s*contract\s+\w+").is_match(content) {
+            return vulnerabilities;
+        }
 
         // Check pragma version for PUSH0 compatibility
         let pragma_pattern = re!(r"pragma\s+solidity\s*[\^>=<\s]*(\d+\.\d+\.\d+)");
@@ -4071,6 +4468,7 @@ impl AdvancedAnalyzer {
     /// Detect ERC-777 callback reentrancy (dForce $24M attack pattern)
     /// ERC-777 tokens have hooks (tokensReceived/tokensToSend) that can enable reentrancy
     fn detect_erc777_reentrancy(&self, content: &str) -> Vec<Vulnerability> {
+        let guards = self.reentrancy_guard_index(content);
         let mut vulnerabilities = Vec::new();
 
         // Check for ERC-777 usage
@@ -4085,17 +4483,16 @@ impl AdvancedAnalyzer {
             return vulnerabilities;
         }
 
-        // Check for reentrancy protection
-        let has_protection = content.contains("ReentrancyGuard")
-            || content.contains("nonReentrant")
-            || content.contains("_status");
-
-        if !has_protection {
+        // Check for reentrancy protection -- of the contract that uses ERC-777, not of
+        // whichever contract in the file happens to have a guard.
+        {
             // Find where ERC-777 is used
             let erc777_pattern = re!(r"IERC777|ERC777|tokensReceived|tokensToSend");
 
             for (idx, line) in content.lines().enumerate() {
-                if erc777_pattern.is_match(line) {
+                if erc777_pattern.is_match(line)
+                    && !Self::reentrancy_guard_in_contract(guards.as_deref(), idx + 1)
+                {
                     vulnerabilities.push(Vulnerability::high_confidence(
                         VulnerabilitySeverity::Critical,
                         VulnerabilityCategory::ERC777CallbackReentrancy,
@@ -4121,7 +4518,8 @@ impl AdvancedAnalyzer {
                             || future_line.contains("total")
                             || future_line.contains("amount")
                             || future_line.contains("debt"))
-                        && !has_protection
+                        // Guard on THIS function (was: a guard anywhere in the file).
+                        && !Self::reentrancy_guard_covers_function(guards.as_deref(), idx + 1)
                     {
                         vulnerabilities.push(Vulnerability::high_confidence(
                                 VulnerabilitySeverity::Critical,
@@ -4176,8 +4574,31 @@ impl AdvancedAnalyzer {
                 r"(receive|fallback)\s*\(\s*\)\s*(external\s+)?payable|function\s+\w+\([^)]*\)\s+(external|public)\s+payable"
             );
 
+            let all_lines: Vec<&str> = content.lines().collect();
+            let container = re!(r"^\s*(abstract\s+contract|contract|interface|library)\s+\w+");
             for (idx, line) in content.lines().enumerate() {
                 if payable_pattern.is_match(line) {
+                    // "This contract has no way to move ETH out" is a claim about a WHOLE
+                    // contract, so it is only decidable for a concrete one:
+                    //  * an interface prototype (`function upgradeToAndCall(..) external
+                    //    payable;` in ITransparentUpgradeableProxy) receives nothing;
+                    //  * an abstract contract (UUPSUpgradeable) is completed by an
+                    //    inheritor, which is where a withdrawal path would live.
+                    let enclosing_kind = all_lines[..=idx]
+                        .iter()
+                        .rev()
+                        .find_map(|l| container.captures(l))
+                        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_string()));
+                    if enclosing_kind.as_deref() != Some("contract") {
+                        continue;
+                    }
+                    let has_body = crate::false_positive_filter::function_text(
+                        all_lines[idx..].iter().copied(),
+                    )
+                    .contains('{');
+                    if !has_body {
+                        continue;
+                    }
                     vulnerabilities.push(Vulnerability::high_confidence(
                         VulnerabilitySeverity::High,
                         VulnerabilityCategory::GreedyContract,
@@ -4485,13 +4906,18 @@ impl AdvancedAnalyzer {
             return vulnerabilities;
         }
 
-        // Already has storage gap - safe
-        if content.contains("__gap") {
+        // Already has storage gap - safe. Checked in code only: a comment mentioning
+        // `__gap` reserves nothing.
+        if self.strip_comment_lines(content).contains("__gap") {
             return vulnerabilities;
         }
 
-        // ERC-7201 namespaced storage (OZ v5 style) replaces storage gaps entirely
-        if content.contains("@custom:storage-location") {
+        // ERC-7201 namespaced storage (OZ v5 style) replaces storage gaps entirely.
+        // The `@custom:storage-location` tag is a comment: only a claim, and invisible
+        // whenever this analyzer is handed comment-stripped source (which is how the
+        // scanner calls it -- the old tag check could never fire). The constant-slot
+        // accessor is the actual mechanism, so that is the evidence required.
+        if crate::false_positive_filter::uses_namespaced_storage(content) {
             return vulnerabilities;
         }
 
@@ -4519,6 +4945,17 @@ impl AdvancedAnalyzer {
                         continue;
                     }
                     if line.contains("Upgradeable") || line.contains("Initializable") {
+                        // A gap reserves room after a contract's OWN sequential storage.
+                        // The file-level `has_state_vars` test above is satisfied by any
+                        // indented local declaration and by `immutable`s, so confirm that
+                        // THIS contract really declares slot-occupying state. A contract
+                        // without any (UUPSUpgradeable holds a single immutable) has
+                        // nothing for a gap to protect; move on to the next declaration.
+                        if !crate::false_positive_filter::contract_declares_sequential_state(
+                            content.lines().skip(idx),
+                        ) {
+                            continue;
+                        }
                         vulnerabilities.push(Vulnerability::new(
                             VulnerabilitySeverity::High,
                             VulnerabilityCategory::MissingStorageGap,
@@ -5142,10 +5579,8 @@ impl AdvancedAnalyzer {
     }
 
     fn detect_read_only_reentrancy_view(&self, content: &str) -> Vec<Vulnerability> {
+        let guards = self.reentrancy_guard_index(content);
         let mut vulns = Vec::new();
-        if content.contains("ReentrancyGuard") || content.contains("nonReentrant") {
-            return vulns;
-        }
 
         let view_fn_re = re!(
             r"(?i)function\s+(\w*(?:price|rate|share|value|balance|total|getRate|getPrice|convertToAssets|convertToShares)\w*)\s*\([^)]*\)\s*(?:external|public)\s+view"
@@ -5155,9 +5590,19 @@ impl AdvancedAnalyzer {
         if !external_call_re.is_match(content) {
             return vulns;
         }
+        // The reentrancy window is opened by an external call made by the view function's
+        // OWN contract. "Some contract in this file makes an external call" is the same
+        // whole-file reasoning as the guard check was, pointing the other way: it blamed a
+        // pure price-math contract for a `.call` in its file neighbour.
+        let scopes = crate::false_positive_filter::SourceIndex::for_source(content);
 
         for (idx, line) in content.lines().enumerate() {
-            if view_fn_re.is_match(line) {
+            // Guarded per CONTRACT: the view function's readers are protected by the guard
+            // on its own contract's state-changing functions. Was a whole-file early return.
+            if view_fn_re.is_match(line)
+                && !Self::reentrancy_guard_in_contract(guards.as_deref(), idx + 1)
+                && external_call_re.is_match(&scopes.contract_body(idx + 1))
+            {
                 vulns.push(Vulnerability::new(
                     VulnerabilitySeverity::High,
                     VulnerabilityCategory::ReadOnlyReentrancy,
@@ -6041,6 +6486,7 @@ impl AdvancedAnalyzer {
 #[cfg(test)]
 mod tests {
     use super::AdvancedAnalyzer;
+    use std::collections::HashSet;
 
     #[test]
     fn extract_functions_skips_interface_prototypes() {
@@ -6128,6 +6574,266 @@ contract ERC4626SlashLiabilityDrift {
         assert!(findings
             .iter()
             .any(|finding| finding.title == "ERC4626 Liability Drift After Slash"));
+    }
+
+    #[test]
+    fn detects_bridge_source_replay_and_arbitrary_call_invariants() {
+        let analyzer = AdvancedAnalyzer::new();
+        let source = r#"
+contract Bridge {
+    function depositTokens(address from, address recipient, uint256 amount) external {
+        token.safeTransferFrom(from, address(vault), amount);
+        emit Deposit(from, recipient, amount);
+    }
+
+    function send(uint8 v, bytes32 r, bytes32 s, bytes memory message) public {
+        address signer = ECDSA.recover(keccak256(message), v, r, s);
+        require(signers[signer]);
+        (address target, uint256 value, bytes memory data) =
+            abi.decode(message, (address, uint256, bytes));
+        (bool success,) = target.call{value: value}(data);
+        require(success);
+    }
+}
+"#;
+
+        let titles: HashSet<String> = analyzer
+            .analyze_protocol_invariants(source)
+            .into_iter()
+            .map(|finding| finding.title)
+            .collect();
+        assert!(titles.contains("Caller-Controlled Token Source"));
+        assert!(titles.contains("Bridge Deposit Without Asset Movement"));
+        assert!(titles.contains("Signed Action Missing Replay Protection"));
+        assert!(titles.contains("Signed Message Authorizes Arbitrary External Call"));
+    }
+
+    #[test]
+    fn protocol_invariants_accept_bound_sources_and_consumed_typed_messages() {
+        let analyzer = AdvancedAnalyzer::new();
+        let source = r#"
+contract SafeBridge {
+    mapping(bytes32 => bool) usedMessages;
+
+    function depositTokens(address recipient, uint256 amount) external {
+        uint256 balanceBefore = token.balanceOf(address(vault));
+        token.safeTransferFrom(msg.sender, address(vault), amount);
+        emit Deposit(msg.sender, recipient, token.balanceOf(address(vault)) - balanceBefore);
+    }
+
+    function withdraw(uint256 nonce, address to, uint256 amount, bytes calldata signature) external {
+        bytes32 digest = keccak256(abi.encode(block.chainid, address(this), nonce, to, amount));
+        address signer = ECDSA.recover(digest, signature);
+        require(signers[signer]);
+        require(!usedMessages[digest]);
+        usedMessages[digest] = true;
+        token.safeTransfer(to, amount);
+    }
+}
+"#;
+
+        let findings = analyzer.analyze_protocol_invariants(source);
+        assert!(findings.is_empty(), "unexpected findings: {findings:#?}");
+    }
+
+    #[test]
+    fn detects_ambiguous_flash_repayment_and_deposit_fee_accrual() {
+        let analyzer = AdvancedAnalyzer::new();
+        let source = r#"
+contract Pool {
+    function deposit(address token, uint256 amount) external {
+        uint256 calculatedFee = getCalculatedFee(token, amount);
+        asset.updateExchangeRate(calculatedFee);
+        token.safeTransferFrom(msg.sender, address(asset), amount);
+    }
+
+    function flashloan(address receiver, address token, uint256 amount) external {
+        uint256 startingBalance = token.balanceOf(address(asset));
+        asset.transferUnderlyingTo(receiver, amount);
+        receiver.functionCall(abi.encodeCall(IReceiver.executeOperation, (token, amount)));
+        uint256 endingBalance = token.balanceOf(address(asset));
+        require(endingBalance >= startingBalance + fee);
+    }
+}
+"#;
+        let titles: HashSet<String> = analyzer
+            .analyze_protocol_invariants(source)
+            .into_iter()
+            .map(|finding| finding.title)
+            .collect();
+        assert!(titles.contains("Flash Loan Repayment Uses Ambiguous Balance Delta"));
+        assert!(titles.contains("Deposit Incorrectly Accrues Borrowing Fee"));
+    }
+
+    fn replay_findings(source: &str) -> Vec<(usize, String)> {
+        AdvancedAnalyzer::new()
+            .analyze_protocol_invariants(source)
+            .into_iter()
+            .filter(|f| f.title == "Signed Action Missing Replay Protection")
+            .map(|f| (f.line_number, f.code_snippet))
+            .collect()
+    }
+
+    #[test]
+    fn replay_obligation_moves_from_readonly_verifier_to_its_state_changing_caller() {
+        let source = r#"
+contract VoucherPayout {
+    function _isIssuerSignature(bytes32 digest, uint8 v, bytes32 r, bytes32 s) internal view returns (bool) {
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && signer == issuer;
+    }
+
+    function redeem(address payable to, uint256 amount, uint8 v, bytes32 r, bytes32 s) external {
+        bytes32 digest = keccak256(abi.encode(address(this), block.chainid, to, amount));
+        require(_isIssuerSignature(digest, v, r, s), "bad signature");
+        to.transfer(amount);
+    }
+}
+"#;
+        let findings = replay_findings(source);
+        assert_eq!(
+            findings.len(),
+            1,
+            "exactly the caller is reported: {findings:?}"
+        );
+        assert!(
+            findings[0].1.contains("function redeem"),
+            "reported on the state-changing caller, not the view helper: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn replay_is_quiet_when_the_caller_of_a_readonly_verifier_consumes_the_digest() {
+        let source = r#"
+contract VoucherPayoutFixed {
+    mapping(bytes32 => bool) public usedDigests;
+
+    function _isIssuerSignature(bytes32 digest, uint8 v, bytes32 r, bytes32 s) internal view returns (bool) {
+        address signer = ecrecover(digest, v, r, s);
+        return signer != address(0) && signer == issuer;
+    }
+
+    function redeemOnce(address payable to, uint256 amount, uint8 v, bytes32 r, bytes32 s) external {
+        bytes32 digest = keccak256(abi.encode(address(this), block.chainid, to, amount));
+        require(!usedDigests[digest], "already redeemed");
+        require(_isIssuerSignature(digest, v, r, s), "bad signature");
+        usedDigests[digest] = true;
+        to.transfer(amount);
+    }
+}
+"#;
+        let findings = replay_findings(source);
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+    }
+
+    #[test]
+    fn replay_accepts_named_nonce_consuming_calls_and_ignores_pure_primitives() {
+        // ERC20Permit shape: the only nonce token is the CALL `_useNonce(owner)`.
+        let permit = r#"
+contract Permit {
+    function permit(address owner, address spender, uint256 value, uint256 deadline, uint8 v, bytes32 r, bytes32 s) public {
+        bytes32 structHash = keccak256(abi.encode(PERMIT_TYPEHASH, owner, spender, value, _useNonce(owner), deadline));
+        address signer = ECDSA.recover(_hashTypedDataV4(structHash), v, r, s);
+        if (signer != owner) revert ERC2612InvalidSigner(signer, owner);
+        _approve(owner, spender, value);
+    }
+}
+"#;
+        assert!(replay_findings(permit).is_empty());
+
+        // Votes.delegateBySig shape: `_useCheckedNonce(signer, nonce)`.
+        let checked = permit
+            .replace("_useNonce(owner), deadline));", "nonce, deadline));")
+            .replace(
+                "_approve(owner, spender, value);",
+                "_useCheckedNonce(signer, nonce);",
+            );
+        assert!(replay_findings(&checked).is_empty());
+
+        // The recovery primitive itself: pure, cannot hold a nonce, performs no action.
+        let primitive = r#"
+library ECDSA {
+    function tryRecover(bytes32 hash, uint8 v, bytes32 r, bytes32 s) internal pure returns (address) {
+        return ecrecover(hash, v, r, s);
+    }
+}
+"#;
+        assert!(replay_findings(primitive).is_empty());
+
+        // Control: same permit with the nonce dropped entirely is still reported.
+        let broken = permit.replace("_useNonce(owner), ", "");
+        assert_eq!(replay_findings(&broken).len(), 1);
+    }
+
+    #[test]
+    fn caller_controlled_source_requires_an_external_allowance_spend() {
+        let titles = |source: &str| -> Vec<String> {
+            AdvancedAnalyzer::new()
+                .analyze_protocol_invariants(source)
+                .into_iter()
+                .map(|f| f.title)
+                .filter(|t| t == "Caller-Controlled Token Source")
+                .collect()
+        };
+
+        // A token calling its OWN transfer logic is not spending a third-party allowance.
+        let own_logic = r#"
+contract ERC721 {
+    function safeTransferFrom(address from, address to, uint256 tokenId, bytes memory data) public {
+        transferFrom(from, to, tokenId);
+        _checkReceiver(from, to, tokenId, data);
+    }
+    function safeTransferFrom1155(address from, address to, uint256 id, uint256 value) public {
+        address sender = _msgSender();
+        if (from != sender && !isApprovedForAll(from, sender)) revert Missing(sender, from);
+        _safeTransferFrom(from, to, id, value);
+    }
+}
+"#;
+        assert!(titles(own_logic).is_empty(), "{:?}", titles(own_logic));
+
+        // Custom-error binding through an alias of the caller.
+        let bound = r#"
+contract Puller {
+    function pull(address from, uint256 amount) external {
+        address sender = _msgSender();
+        if (from != sender) revert NotYours();
+        token.safeTransferFrom(from, address(this), amount);
+    }
+}
+"#;
+        assert!(titles(bound).is_empty(), "{:?}", titles(bound));
+
+        // Still reported: external spend from an unbound, caller-chosen source --
+        // including the library call style, where the source is the SECOND argument.
+        let stealing = r#"
+contract Thief {
+    function pull(address from, uint256 amount) external {
+        token.safeTransferFrom(from, address(this), amount);
+    }
+    function pullLib(address from, uint256 amount) external {
+        SafeERC20.safeTransferFrom(token, from, address(this), amount);
+    }
+}
+"#;
+        assert_eq!(titles(stealing).len(), 2, "{:?}", titles(stealing));
+
+        // Review item 7: indexed and member-chain receivers are external calls too.
+        let indexed = r#"
+contract MultiPuller {
+    function pullIndexed(uint256 i, address from, uint256 amount) external {
+        tokens[i].transferFrom(from, address(this), amount);
+    }
+    function pullPool(uint256 id, address from, uint256 amount) external {
+        pools[id].token.transferFrom(from, address(this), amount);
+    }
+    function pullMine(uint256 i, address from, uint256 amount) external {
+        require(from == msg.sender, "not yours");
+        tokens[i].transferFrom(from, address(this), amount);
+    }
+}
+"#;
+        assert_eq!(titles(indexed).len(), 2, "{:?}", titles(indexed));
     }
 }
 
