@@ -208,6 +208,39 @@ fn output_flag_honours_format_for_directory_scans() {
 }
 
 #[test]
+fn machine_formats_do_not_auto_save_a_markdown_report() {
+    // `-f json > out.json` in CI used to leave `reports/41swara_report_*.md` in the working
+    // directory on every run (and `cargo test` littered ~300 of them). Only the text
+    // format auto-saves its Markdown form.
+    let scratch = Scratch::new("no-autosave");
+    scratch.write("src/Vault.sol", VULNERABLE);
+    for (format, target) in [("json", "src"), ("sarif", "src"), ("json", "src/Vault.sol")] {
+        let out = run_in(scratch.path(), &[target, "-f", format, "-q"], &[]);
+        assert_no_crash(&out);
+        let document = parse_json(&stdout(&out));
+        let reported = if format == "sarif" {
+            document["runs"][0]["results"]
+                .as_array()
+                .map_or(0, Vec::len) as u64
+        } else {
+            total(&document)
+        };
+        assert!(reported > 0, "-f {format} on {target} reported nothing");
+        assert!(
+            !scratch.path().join("reports").exists(),
+            "-f {format} on {target} auto-saved a report"
+        );
+    }
+    let out = run_in(scratch.path(), &["src", "-q"], &[]);
+    assert_no_crash(&out);
+    let reports: Vec<_> = fs::read_dir(scratch.path().join("reports"))
+        .expect("text format still auto-saves under reports/")
+        .flatten()
+        .collect();
+    assert_eq!(reports.len(), 1);
+}
+
+#[test]
 fn output_flag_honours_format_for_single_file_scans() {
     let scratch = Scratch::new("out-file");
     scratch.write("Vault.sol", VULNERABLE);

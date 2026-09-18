@@ -21,7 +21,7 @@
 use crate::vulnerabilities::{Vulnerability, VulnerabilityCategory, VulnerabilitySeverity};
 use once_cell::sync::Lazy;
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Per-call-site regex cache. Each macro expansion creates its own `static Lazy<Regex>`,
 /// so the pattern is compiled exactly once for the lifetime of the process — even when
@@ -624,8 +624,10 @@ impl LogicAnalyzer {
     ) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
 
-        // Build a map of which functions write to which variables
-        let mut write_map: HashMap<String, Vec<&FunctionInfo>> = HashMap::new();
+        // Build a map of which functions write to which variables. Ordered: the findings
+        // below are de-duplicated per function later ("keep the first"), so with a HashMap
+        // the surviving "writes to <var>" name changed from run to run.
+        let mut write_map: BTreeMap<String, Vec<&FunctionInfo>> = BTreeMap::new();
 
         for func in functions {
             for write_var in &func.state_writes {

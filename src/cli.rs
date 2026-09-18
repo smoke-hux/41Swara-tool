@@ -1059,16 +1059,18 @@ fn sarif_scan_errors(errors: &[FileScanError]) -> Vec<(PathBuf, String)> {
 /// `--output FILE` names the report in the requested `--format`: for json/sarif the
 /// document has already been written there by `emit_machine_document` (it used to receive
 /// the Markdown report regardless of `--format`, so `-f json -o out.json` produced a
-/// Markdown file). For the text format the file form of the report is Markdown, written to
-/// `--output` or auto-saved under `reports/`. An auto-save failure is only a warning; a
-/// failure to write an explicitly requested `--output` fails the run.
+/// Markdown file). A machine format never auto-saves anything else: a CI run of
+/// `-f json > out.json` used to leave a Markdown report under `reports/` in the working
+/// directory on every invocation. For the text format the file form of the report is
+/// Markdown, written to `--output` or auto-saved under `reports/`. An auto-save failure is
+/// only a warning; a failure to write an explicitly requested `--output` fails the run.
 fn save_report_file(
     args: &Args,
     reporter: &VulnerabilityReporter,
     target_path: &Path,
     machine_written: bool,
 ) -> bool {
-    if machine_format(args) && args.output.is_some() {
+    if machine_format(args) {
         return machine_written;
     }
     let saved = save_markdown_report(reporter, target_path, &args.output, args.quiet);

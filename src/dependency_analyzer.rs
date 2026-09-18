@@ -6,7 +6,7 @@
 use crate::vulnerabilities::{Vulnerability, VulnerabilityCategory, VulnerabilitySeverity};
 use once_cell::sync::Lazy;
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Per-call-site regex cache. Each macro expansion creates its own `static Lazy<Regex>`,
 /// so the pattern is compiled exactly once for the lifetime of the process — even when
@@ -374,9 +374,10 @@ impl DependencyAnalyzer {
     ) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
 
-        // Group imports by package
-        let mut package_versions: HashMap<String, Vec<(&ImportedDependency, String)>> =
-            HashMap::new();
+        // Group imports by package (ordered: the findings are emitted in map order and the
+        // version list is printed into the description).
+        let mut package_versions: BTreeMap<String, Vec<(&ImportedDependency, String)>> =
+            BTreeMap::new();
 
         for import in imports {
             // Extract package name
@@ -396,7 +397,7 @@ impl DependencyAnalyzer {
 
         // Check for mismatches
         for (package, versions) in package_versions {
-            let unique_versions: HashSet<_> = versions.iter().map(|(_, v)| v.clone()).collect();
+            let unique_versions: BTreeSet<_> = versions.iter().map(|(_, v)| v.clone()).collect();
 
             if unique_versions.len() > 1 {
                 let version_list: Vec<_> = unique_versions.into_iter().collect();
@@ -661,8 +662,9 @@ impl DependencyAnalyzer {
             ));
         }
 
-        // Check for different ERC20 implementations
-        let erc20_sources: HashSet<_> = imports
+        // Check for different ERC20 implementations. Ordered set: the names are printed
+        // into the description, and a HashSet's `{:?}` order differed between runs.
+        let erc20_sources: BTreeSet<_> = imports
             .iter()
             .filter(|i| i.path.contains("ERC20"))
             .map(|i| {

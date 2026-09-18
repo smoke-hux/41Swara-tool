@@ -1261,7 +1261,9 @@ fn sponge256(input: &[u8], domain: u8) -> [u8; 32] {
 
     let mut padded = input.to_vec();
     padded.push(domain);
-    while !padded.len().is_multiple_of(RATE) {
+    // `usize::is_multiple_of` needs Rust 1.87; the CI MSRV job builds with 1.85.
+    #[allow(clippy::manual_is_multiple_of)]
+    while padded.len() % RATE != 0 {
         padded.push(0x00);
     }
     let last = padded.len() - 1;
