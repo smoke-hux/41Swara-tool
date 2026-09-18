@@ -195,7 +195,8 @@ and a safe twin that stays silent.
 - **Deterministic output.** Identical runs used to differ (`HashMap` iteration order); output
   is now byte-identical across runs and thread counts, so baselines and CI diffs are stable.
 - `-o/--output` honours `--format`: `-f json -o out.json` writes JSON (it used to write a
-  Markdown report stamped "v0.8.1").
+  Markdown report stamped "v0.8.1"). Machine formats write nothing else: `-f json` / `-f sarif`
+  no longer auto-save a Markdown report under `reports/` (only the text format does).
 - One file can no longer take down a scan: analyzer panics are contained per file, reported
   on stderr and in the JSON `errors[]`, and reflected in the exit code (**0** clean,
   **1** findings at/above `--fail-on`, **10** scan error).

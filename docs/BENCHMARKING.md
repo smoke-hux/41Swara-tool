@@ -132,8 +132,9 @@ Exit codes: **0** no regression, **1** regression detected, **2** usage or
 setup error.
 
 The harness respects `CARGO_TARGET_DIR`, and runs the scanner from a temporary
-working directory so that the auto-saved markdown report does not litter the
-repository.
+working directory as a precaution (since 0.13.0 the JSON runs it performs write
+only their `--output` document; the text format still auto-saves a markdown
+report under `reports/`).
 
 ### The `--min-severity` lock
 

@@ -413,8 +413,9 @@ conclusions and the quoted evidence.
 
 ## Operational note
 
-The scanner writes `reports/41swara_report_<name>_<ts>.md` into its **current working
-directory**. A research loop run from the project tree will litter it (the path is gitignored,
+The text format writes `reports/41swara_report_<name>_<ts>.md` into the scanner's **current
+working directory** (since 0.13.0, `-f json` / `-f sarif` runs write only their own document).
+A text-format research loop run from the project tree will litter it (the path is gitignored,
 so `git status` stays clean and the litter is easy to miss). Run the binary from a scratch
 directory. The project tree was verified clean after this batch.
 

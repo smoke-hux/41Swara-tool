@@ -147,7 +147,8 @@ struct Args {
     watch: bool,
 
     /// Write the report to FILE in the requested --format (json/sarif: instead of
-    /// stdout; text: a Markdown report, default reports/41swara_report_<name>_<time>.md)
+    /// stdout, and no other file is written; text: a Markdown report, default
+    /// reports/41swara_report_<name>_<time>.md)
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
 
@@ -1059,16 +1060,18 @@ fn sarif_scan_errors(errors: &[FileScanError]) -> Vec<(PathBuf, String)> {
 /// `--output FILE` names the report in the requested `--format`: for json/sarif the
 /// document has already been written there by `emit_machine_document` (it used to receive
 /// the Markdown report regardless of `--format`, so `-f json -o out.json` produced a
-/// Markdown file). For the text format the file form of the report is Markdown, written to
-/// `--output` or auto-saved under `reports/`. An auto-save failure is only a warning; a
-/// failure to write an explicitly requested `--output` fails the run.
+/// Markdown file). A machine format never auto-saves anything else: a CI run of
+/// `-f json > out.json` used to leave a Markdown report under `reports/` in the working
+/// directory on every invocation. For the text format the file form of the report is
+/// Markdown, written to `--output` or auto-saved under `reports/`. An auto-save failure is
+/// only a warning; a failure to write an explicitly requested `--output` fails the run.
 fn save_report_file(
     args: &Args,
     reporter: &VulnerabilityReporter,
     target_path: &Path,
     machine_written: bool,
 ) -> bool {
-    if machine_format(args) && args.output.is_some() {
+    if machine_format(args) {
         return machine_written;
     }
     let saved = save_markdown_report(reporter, target_path, &args.output, args.quiet);
@@ -1518,7 +1521,6 @@ fn process_file(args: &Args, path: &PathBuf) -> i32 {
                             args,
                             &serde_json::to_string_pretty(&json_output).unwrap_or_default(),
                         );
-                        reporter.add_file_results_silent(path, vulnerabilities.clone());
                     } else if args.format == "sarif" {
                         let sarif_results = vec![(path.clone(), vulnerabilities.clone())];
                         let sarif_report =
@@ -1527,8 +1529,10 @@ fn process_file(args: &Args, path: &PathBuf) -> i32 {
                             args,
                             &serde_json::to_string_pretty(&sarif_report).unwrap_or_default(),
                         );
-                        reporter.add_file_results_silent(path, vulnerabilities.clone());
                     } else {
+                        // Only the text format renders through the reporter (terminal
+                        // summary + Markdown file); machine formats serialise `results`
+                        // directly, so the copies would be discarded.
                         reporter.add_file_results(path, vulnerabilities.clone());
                         reporter.print_summary();
                         if let Some(report) = &dynamic_report {
@@ -2252,13 +2256,13 @@ fn process_directory(args: &Args, dir: &PathBuf) -> i32 {
         export_baseline(&results, export_path);
     }
 
-    // Build a reporter with all results (used for both terminal output and markdown save)
+    // Build a reporter for the text format (terminal output and the Markdown save).
+    // Machine formats serialise `results` directly and never read the reporter, so the
+    // per-file copies are only made for text.
     let mut reporter = VulnerabilityReporter::new("text");
     reporter.set_scan_stats(files_scanned, scan_errors.len());
-    for (path, vulns) in results.iter() {
-        if args.format != "text" {
-            reporter.add_file_results_silent(path, vulns.clone());
-        } else {
+    if args.format == "text" {
+        for (path, vulns) in results.iter() {
             reporter.add_file_results(path, vulns.clone());
         }
     }
