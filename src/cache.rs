@@ -150,7 +150,7 @@ impl ScanCache {
             // Check TTL
             let now = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default() // a pre-1970 clock must not panic the scan
                 .as_secs();
 
             if now < entry.scan_timestamp
@@ -180,7 +180,7 @@ impl ScanCache {
         let hash = Self::compute_hash(content);
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default() // a pre-1970 clock must not panic the scan
             .as_secs();
 
         let last_modified = fs::metadata(file_path)
@@ -280,7 +280,7 @@ impl ScanCache {
     pub fn prune_expired(&self) {
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default() // a pre-1970 clock must not panic the scan
             .as_secs();
 
         let ttl_secs = self.ttl.as_secs();
@@ -293,8 +293,18 @@ impl ScanCache {
 
 impl Drop for ScanCache {
     fn drop(&mut self) {
-        // Auto-save on drop
-        let _ = self.save_to_disk();
+        // Auto-save on drop. A failure never affects results (the scan already happened),
+        // but it must be visible: with an unwritable --cache-dir every run silently
+        // rescanned everything while the user believed caching was on.
+        if let Err(error) = self.save_to_disk() {
+            if let Some(path) = &self.cache_path {
+                eprintln!(
+                    "Warning: scan cache could not be saved to {}: {}",
+                    path.display(),
+                    error
+                );
+            }
+        }
     }
 }
 

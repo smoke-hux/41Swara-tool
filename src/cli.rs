@@ -146,7 +146,8 @@ struct Args {
     #[arg(long, conflicts_with = "git_diff")]
     watch: bool,
 
-    /// Output file path (default: stdout)
+    /// Write the report to FILE in the requested --format (json/sarif: instead of
+    /// stdout; text: a Markdown report, default reports/41swara_report_<name>_<time>.md)
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
 
@@ -397,8 +398,20 @@ pub fn run() -> i32 {
 
     // Configure thread pool for parallel scanning
     if args.threads > 0 {
+        // `--threads 100000` made rayon try to spawn 100000 OS threads: the process sat
+        // there exhausting memory instead of scanning. Nothing here benefits from more
+        // workers than a generous multiple of the core count.
+        let threads = args.threads.min(MAX_THREADS);
+        if threads != args.threads {
+            eprintln!(
+                "{} --threads {} is capped at {}",
+                "Warning:".yellow(),
+                args.threads,
+                MAX_THREADS
+            );
+        }
         rayon::ThreadPoolBuilder::new()
-            .num_threads(args.threads)
+            .num_threads(threads)
             .build_global()
             .unwrap_or_else(|e| eprintln!("Warning: Could not set thread count: {e}"));
     }
@@ -438,6 +451,26 @@ pub fn run() -> i32 {
         println!("{}", "=".repeat(55).bright_blue());
     }
 
+    // An explicitly requested `--config` that cannot be loaded is fatal. It used to print
+    // the parse error (twice) and then scan without the user's rules, overrides and
+    // excludes - results that look authoritative but were produced under the wrong policy.
+    if let Some(ref config_path) = args.config {
+        if let Err(e) = config::ScanConfig::load_from_file(config_path) {
+            eprintln!("{} {}", "Config error:".red().bold(), e);
+            return EXIT_SCAN_ERROR;
+        }
+    }
+
+    // These modes print their own human-readable report. Say so rather than silently
+    // handing prose to a consumer that asked for JSON/SARIF.
+    if machine_format(&args) && (args.report || args.audit || args.project_analysis) {
+        eprintln!(
+            "{} --report/--audit/--project-analysis produce a text report; --format {} is ignored",
+            "Warning:".yellow(),
+            args.format
+        );
+    }
+
     // Validate path exists
     if !path.exists() {
         eprintln!(
@@ -450,14 +483,30 @@ pub fn run() -> i32 {
 
     let start_time = Instant::now();
 
-    // Process based on path type
-    let exit_code = if path.is_file() {
-        process_file(&args, &path)
-    } else if path.is_dir() {
-        process_directory(&args, &path)
-    } else {
-        eprintln!("{} Invalid path type", "Error:".red().bold());
-        10
+    // Process based on path type. Per-file scanning contains its own panics; this outer
+    // guard covers everything else (report/audit/project modes, reporters), so an internal
+    // bug always ends in one clear message and the scan-error exit code rather than a raw
+    // panic trace and Rust's generic 101.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if path.is_file() {
+            process_file(&args, &path)
+        } else if path.is_dir() {
+            process_directory(&args, &path)
+        } else {
+            eprintln!("{} Invalid path type", "Error:".red().bold());
+            EXIT_SCAN_ERROR
+        }
+    }));
+    let exit_code = match outcome {
+        Ok(code) => code,
+        Err(_) => {
+            eprintln!(
+                "{} internal scanner error (details above); the scan did not complete. \
+                 Please report this with the input that triggered it.",
+                "Error:".red().bold()
+            );
+            EXIT_SCAN_ERROR
+        }
     };
 
     // Show performance stats
@@ -504,7 +553,11 @@ fn create_scanner(args: &Args) -> ContractScanner {
         }
     };
 
-    let mut scanner = ContractScanner::with_config(args.verbose, config);
+    // The scanner's verbose progress goes to stdout. With `-f json|sarif` stdout *is* the
+    // document, so `-v` used to interleave "Analyzing ..." lines with the JSON and make it
+    // unparseable. Verbose scanner chatter is therefore a text-format feature only.
+    let scanner_verbose = args.verbose && !machine_format(args);
+    let mut scanner = ContractScanner::with_config(scanner_verbose, config);
 
     // Load TOML configuration (custom rules + overrides)
     let scan_config = load_scan_config(args);
@@ -817,6 +870,209 @@ fn compile_exclude_patterns(patterns: &[String]) -> Vec<Pattern> {
                 .ok()
         })
         .collect()
+}
+
+/// Upper bound for `--threads`.
+const MAX_THREADS: usize = 256;
+
+/// Exit code for "the scan itself did not (fully) succeed": unreadable/skipped files, an
+/// analyzer panic, an unwritable `--output`, bad git state. Distinct from the finding
+/// codes (1 = critical/high, 2 = medium, 3 = low/info) so CI can tell "vulnerable" from
+/// "not actually scanned", and never 0.
+const EXIT_SCAN_ERROR: i32 = 10;
+
+/// True when stdout (or `--output`) carries a machine-readable document.
+fn machine_format(args: &Args) -> bool {
+    args.format == "json" || args.format == "sarif"
+}
+
+/// One file that was discovered but could not be analysed.
+#[derive(Debug, Clone, serde::Serialize)]
+struct FileScanError {
+    file: String,
+    /// `skipped` (oversized / not source text), `unreadable` (I/O error) or `panic`
+    /// (an analyzer crashed on this input — a scanner bug, the rest of the scan continued).
+    kind: &'static str,
+    error: String,
+}
+
+/// Scan one file so that nothing it contains can take the whole run down.
+///
+/// Analyzer code slices strings by regex offsets and indexes by line number; a bug there
+/// panics, and inside the rayon pool a panic aborts the entire directory scan and loses
+/// every other file's findings. The panic is contained here and turned into a per-file
+/// error that is reported on stderr, in the JSON/SARIF document and in the exit code.
+fn scan_file_guarded(
+    scanner: &ContractScanner,
+    path: &Path,
+) -> Result<crate::scanner::ScanResult, FileScanError> {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Test-only fault injection so the containment above has a regression test that
+        // does not depend on a real analyzer bug staying unfixed.
+        if let Ok(marker) = std::env::var("SWARA_TEST_INJECT_PANIC") {
+            if !marker.is_empty() && path.to_string_lossy().contains(&marker) {
+                panic!("injected test panic for {}", path.display());
+            }
+        }
+        scanner.scan_file(path)
+    }));
+
+    let file = path.to_string_lossy().to_string();
+    match outcome {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(e)) => Err(FileScanError {
+            file,
+            kind: if e.kind() == std::io::ErrorKind::InvalidData {
+                "skipped"
+            } else {
+                "unreadable"
+            },
+            error: e.to_string(),
+        }),
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            Err(FileScanError {
+                file,
+                kind: "panic",
+                error: format!("internal scanner error (please report): {message}"),
+            })
+        }
+    }
+}
+
+/// Report files that were not analysed. Always on stderr — including `--quiet` and the
+/// machine formats — because a file that silently drops out of a scan is indistinguishable
+/// from a clean one, which is the worst possible failure mode for a security tool.
+fn report_scan_errors(errors: &[FileScanError], discovered: usize, verbose: bool) {
+    if errors.is_empty() {
+        return;
+    }
+    const SHOWN: usize = 20;
+    let limit = if verbose { errors.len() } else { SHOWN };
+    for e in errors.iter().take(limit) {
+        eprintln!(
+            "{} [{}] {}: {}",
+            "Not scanned".red().bold(),
+            e.kind,
+            e.file,
+            e.error
+        );
+    }
+    if errors.len() > limit {
+        eprintln!(
+            "  ... and {} more (use --verbose to list all)",
+            errors.len() - limit
+        );
+    }
+    eprintln!(
+        "{} {} of {} files could not be scanned; results are incomplete",
+        "Warning:".yellow().bold(),
+        errors.len(),
+        discovered
+    );
+}
+
+/// Deliver a JSON/SARIF document: to `--output` when given, otherwise to stdout.
+/// Returns false when the requested output file could not be written.
+fn emit_machine_document(args: &Args, document: &str) -> bool {
+    match args.output {
+        Some(ref path) => match std::fs::write(path, format!("{document}\n")) {
+            Ok(()) => {
+                if !args.quiet {
+                    eprintln!(
+                        "{} {} report saved to: {}",
+                        "Saved".green().bold(),
+                        args.format.to_uppercase(),
+                        path.display()
+                    );
+                }
+                true
+            }
+            Err(e) => {
+                eprintln!(
+                    "{} Failed to write {} output to {}: {}",
+                    "Error:".red().bold(),
+                    args.format,
+                    path.display(),
+                    e
+                );
+                false
+            }
+        },
+        None => {
+            println!("{document}");
+            true
+        }
+    }
+}
+
+/// Emit the JSON/SARIF document for a run that produced no results at all (nothing to
+/// scan, or every file failed). No-op for the text format. Returns false if `--output`
+/// could not be written.
+fn emit_failed_scan_document(args: &Args, errors: &[FileScanError], discovered: usize) -> bool {
+    if args.format == "json" {
+        let json_output = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "files_scanned": discovered.saturating_sub(errors.len()),
+            "files_discovered": discovered,
+            "files_with_findings": 0,
+            "files_errored": errors.len(),
+            "scan_complete": errors.is_empty(),
+            "errors": errors,
+            "total_vulnerabilities": 0,
+            "min_severity_filter": format!("{:?}", args.min_severity),
+            "dynamic_analysis": serde_json::Value::Null,
+            "results": [],
+        });
+        emit_machine_document(
+            args,
+            &serde_json::to_string_pretty(&json_output).unwrap_or_default(),
+        )
+    } else if args.format == "sarif" {
+        let report = SarifReport::with_scan_errors(
+            Vec::new(),
+            env!("CARGO_PKG_VERSION"),
+            &sarif_scan_errors(errors),
+        );
+        emit_machine_document(
+            args,
+            &serde_json::to_string_pretty(&report).unwrap_or_default(),
+        )
+    } else {
+        true
+    }
+}
+
+fn sarif_scan_errors(errors: &[FileScanError]) -> Vec<(PathBuf, String)> {
+    errors
+        .iter()
+        .map(|e| (PathBuf::from(&e.file), format!("[{}] {}", e.kind, e.error)))
+        .collect()
+}
+
+/// Save the report file for this run and say whether that worked.
+///
+/// `--output FILE` names the report in the requested `--format`: for json/sarif the
+/// document has already been written there by `emit_machine_document` (it used to receive
+/// the Markdown report regardless of `--format`, so `-f json -o out.json` produced a
+/// Markdown file). For the text format the file form of the report is Markdown, written to
+/// `--output` or auto-saved under `reports/`. An auto-save failure is only a warning; a
+/// failure to write an explicitly requested `--output` fails the run.
+fn save_report_file(
+    args: &Args,
+    reporter: &VulnerabilityReporter,
+    target_path: &Path,
+    machine_written: bool,
+) -> bool {
+    if machine_format(args) && args.output.is_some() {
+        return machine_written;
+    }
+    let saved = save_markdown_report(reporter, target_path, &args.output, args.quiet);
+    saved.is_some() || args.output.is_none()
 }
 
 /// Generate an auto-save markdown report from collected scan results.
@@ -1163,7 +1419,7 @@ fn process_file(args: &Args, path: &PathBuf) -> i32 {
                 .unwrap_or_default();
 
             // Scan once and reuse results for all output paths
-            match scanner.scan_file(path) {
+            match scan_file_guarded(&scanner, path) {
                 Ok(scan_result) => {
                     let compiler_info = scan_result.compiler_info;
                     let mut vulnerabilities = scan_result.vulnerabilities;
@@ -1233,15 +1489,22 @@ fn process_file(args: &Args, path: &PathBuf) -> i32 {
 
                     // Build a reporter for both terminal output and report saving
                     let mut reporter = VulnerabilityReporter::new(&args.format);
+                    reporter.set_scan_stats(1, 0);
                     if let Some(ref info) = compiler_info {
                         reporter.set_compiler_info(path, info.clone());
                     }
 
                     // Output results based on format (single scan, no double-scan)
+                    let mut machine_written = true;
                     if args.format == "json" {
                         let json_output = serde_json::json!({
                             "version": env!("CARGO_PKG_VERSION"),
                             "files_scanned": 1,
+                            "files_discovered": 1,
+                            "files_with_findings": usize::from(!vulnerabilities.is_empty()),
+                            "files_errored": 0,
+                            "scan_complete": true,
+                            "errors": [],
                             "total_vulnerabilities": vulnerabilities.len(),
                             "compiler_info": compiler_info_to_json(&compiler_info),
                             "min_severity_filter": format!("{:?}", args.min_severity),
@@ -1251,13 +1514,19 @@ fn process_file(args: &Args, path: &PathBuf) -> i32 {
                             }],
                             "dynamic_analysis": dynamic_report.as_ref(),
                         });
-                        println!("{}", serde_json::to_string_pretty(&json_output).unwrap());
+                        machine_written = emit_machine_document(
+                            args,
+                            &serde_json::to_string_pretty(&json_output).unwrap_or_default(),
+                        );
                         reporter.add_file_results_silent(path, vulnerabilities.clone());
                     } else if args.format == "sarif" {
                         let sarif_results = vec![(path.clone(), vulnerabilities.clone())];
                         let sarif_report =
                             SarifReport::new(sarif_results, env!("CARGO_PKG_VERSION"));
-                        println!("{}", serde_json::to_string_pretty(&sarif_report).unwrap());
+                        machine_written = emit_machine_document(
+                            args,
+                            &serde_json::to_string_pretty(&sarif_report).unwrap_or_default(),
+                        );
                         reporter.add_file_results_silent(path, vulnerabilities.clone());
                     } else {
                         reporter.add_file_results(path, vulnerabilities.clone());
@@ -1267,8 +1536,10 @@ fn process_file(args: &Args, path: &PathBuf) -> i32 {
                         }
                     }
 
-                    // Auto-save markdown report with compiler info
-                    save_markdown_report(&reporter, path, &args.output, args.quiet);
+                    // Save the report file (`--output` honours `--format`)
+                    if !save_report_file(args, &reporter, path, machine_written) {
+                        return EXIT_SCAN_ERROR;
+                    }
 
                     let static_exit = if let Some(ref fail_severity) = args.fail_on {
                         let has_failures = vulnerabilities
@@ -1291,21 +1562,16 @@ fn process_file(args: &Args, path: &PathBuf) -> i32 {
 
                     merge_exit_codes(static_exit, dynamic_exit_code(dynamic_report.as_ref()))
                 }
-                Err(e) => {
-                    eprintln!(
-                        "{} scanning {}: {}",
-                        "Error".red().bold(),
-                        path.display(),
-                        e
-                    );
-                    10 // Scanner error
+                Err(error) => {
+                    report_scan_errors(std::slice::from_ref(&error), 1, args.verbose);
+                    // A machine-format consumer still gets a well-formed document that says
+                    // what went wrong, instead of empty stdout it cannot parse.
+                    emit_failed_scan_document(args, &[error], 1);
+                    EXIT_SCAN_ERROR
                 }
             }
         }
-        Some("json") if args.abi => {
-            scan_abi_file(path, args);
-            0
-        }
+        Some("json") if args.abi => scan_abi_file(path, args),
         Some("json") => {
             eprintln!(
                 "{} Use --abi flag for JSON ABI files",
@@ -1509,7 +1775,21 @@ fn perform_quick_scan(scanner: &ContractScanner, dir: &PathBuf, args: &Args) {
         Arc::new(Mutex::new(Vec::new()));
 
     sol_files.par_iter().for_each(|file_path| {
-        if let Ok(scan_result) = scanner.scan_file(file_path) {
+        // Guarded: a panic inside the rayon pool would otherwise end the watch session.
+        let scan_result = match scan_file_guarded(scanner, file_path) {
+            Ok(scan_result) => scan_result,
+            Err(error) => {
+                eprintln!(
+                    "{} [{}] {}: {}",
+                    "Not scanned".red(),
+                    error.kind,
+                    error.file,
+                    error.error
+                );
+                return;
+            }
+        };
+        {
             let mut vulns = scan_result.vulnerabilities;
             vulns.retain(|v| args.min_severity.matches(&v.severity));
             // Suppress threat model findings unless opted-in
@@ -1573,6 +1853,72 @@ fn perform_quick_scan(scanner: &ContractScanner, dir: &PathBuf, args: &Args) {
     println!("{}", "━".repeat(60).blue());
 }
 
+/// Collect the `.sol` files under `dir`, sorted, recording anything that could not be
+/// inspected instead of dropping it silently (`filter_map(|e| e.ok())` used to hide
+/// unreadable sub-directories, and symlinked sources were skipped without a word).
+fn discover_sol_files(
+    dir: &Path,
+    exclude_patterns: &[Pattern],
+    errors: &mut Vec<FileScanError>,
+) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut symlinked: Vec<PathBuf> = Vec::new();
+
+    for entry in WalkDir::new(dir) {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                errors.push(FileScanError {
+                    file: e
+                        .path()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|| dir.to_string_lossy().to_string()),
+                    kind: "unreadable",
+                    error: format!("could not be traversed: {e}"),
+                });
+                continue;
+            }
+        };
+        let path = entry.path();
+        let is_sol = path.extension().is_some_and(|ext| ext == "sol");
+        if !is_sol || should_exclude_file(path, exclude_patterns) {
+            continue;
+        }
+        if entry.file_type().is_file() {
+            if let Ok(canonical) = std::fs::canonicalize(path) {
+                seen.insert(canonical);
+            }
+            files.push(path.to_path_buf());
+        } else if entry.file_type().is_symlink() {
+            symlinked.push(path.to_path_buf());
+        }
+    }
+
+    // A symlink to a regular source file is scanned (once); directory links are not
+    // followed, which also rules out symlink loops.
+    symlinked.sort();
+    for link in symlinked {
+        match std::fs::canonicalize(&link) {
+            Ok(target) if target.is_file() => {
+                if seen.insert(target) {
+                    files.push(link);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!(
+                "{} ignoring broken symlink {}: {}",
+                "Warning:".yellow(),
+                link.display(),
+                e
+            ),
+        }
+    }
+
+    files.sort();
+    files
+}
+
 /// Process a directory of Solidity files using parallel scanning with rayon.
 /// Supports git-diff mode, watch mode, project analysis, audit reports, and normal scanning.
 /// Returns exit code based on the highest severity finding discovered.
@@ -1621,6 +1967,7 @@ fn process_directory(args: &Args, dir: &PathBuf) -> i32 {
         .unwrap_or_default();
 
     // Collect .sol files
+    let mut discovery_errors: Vec<FileScanError> = Vec::new();
     let sol_files: Vec<PathBuf> = if args.git_diff {
         // Git diff mode - only scan modified files
         match get_git_modified_files(dir, &args.git_branch) {
@@ -1644,26 +1991,33 @@ fn process_directory(args: &Args, dir: &PathBuf) -> i32 {
                     "{} Make sure you're in a git repository and the branch exists",
                     "Hint:".yellow()
                 );
-                return 1;
+                // Not 1: that code means "critical/high findings". Nothing was scanned.
+                let failure = FileScanError {
+                    file: dir.to_string_lossy().to_string(),
+                    kind: "unreadable",
+                    error: format!("git diff failed: {e}"),
+                };
+                emit_failed_scan_document(args, &[failure], 0);
+                return EXIT_SCAN_ERROR;
             }
         }
     } else {
         // Normal mode - scan all files, applying exclude patterns
-        WalkDir::new(dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-            .filter(|e| e.path().extension().is_some_and(|ext| ext == "sol"))
-            .filter(|e| !should_exclude_file(e.path(), &exclude_patterns))
-            .map(|e| e.path().to_path_buf())
-            .collect()
+        discover_sol_files(dir, &exclude_patterns, &mut discovery_errors)
     };
 
     if sol_files.is_empty() {
         if !args.quiet {
             eprintln!("{}", "No .sol files found in directory".yellow());
         }
-        return 0;
+        report_scan_errors(&discovery_errors, discovery_errors.len(), args.verbose);
+        // Machine formats always get a parseable document, even for "nothing to scan".
+        let written = emit_failed_scan_document(args, &discovery_errors, discovery_errors.len());
+        return if written && discovery_errors.is_empty() {
+            0
+        } else {
+            EXIT_SCAN_ERROR
+        };
     }
 
     if !args.quiet && args.format != "json" && args.format != "sarif" {
@@ -1693,7 +2047,7 @@ fn process_directory(args: &Args, dir: &PathBuf) -> i32 {
     let scanner = create_scanner(args);
     let all_results: SharedResults<(PathBuf, Vec<Vulnerability>)> =
         Arc::new(Mutex::new(Vec::new()));
-    let error_count: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+    let scan_errors: SharedResults<FileScanError> = Arc::new(Mutex::new(discovery_errors));
     let min_severity = args.min_severity;
     let progress_ref = progress.as_ref();
 
@@ -1758,7 +2112,7 @@ fn process_directory(args: &Args, dir: &PathBuf) -> i32 {
             }
         }
 
-        match scanner.scan_file(file_path) {
+        match scan_file_guarded(&scanner, file_path) {
             Ok(scan_result) => {
                 let mut vulns = scan_result.vulnerabilities;
 
@@ -1777,11 +2131,13 @@ fn process_directory(args: &Args, dir: &PathBuf) -> i32 {
                     all_results.lock().unwrap().push((file_path.clone(), vulns));
                 }
             }
-            Err(e) => {
-                if args.verbose {
-                    eprintln!("{} scanning {}: {}", "Error".red(), file_path.display(), e);
-                }
-                *error_count.lock().unwrap() += 1;
+            Err(error) => {
+                // Reported after the parallel phase (sorted), not from inside it: the old
+                // code only printed these under --verbose, so a skipped file was invisible.
+                scan_errors
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(error);
             }
         }
         if let Some(pb) = progress_ref {
@@ -1806,11 +2162,33 @@ fn process_directory(args: &Args, dir: &PathBuf) -> i32 {
         pb.finish_and_clear();
     }
 
+    // Files that were discovered but not analysed, in a stable order.
+    let mut scan_errors: Vec<FileScanError> = scan_errors
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    scan_errors.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.error.cmp(&b.error)));
+    report_scan_errors(&scan_errors, sol_files.len(), args.verbose);
+    // Only errors that belong to a discovered source file reduce the scanned count
+    // (traversal errors for unreadable directories are not files we would have scanned).
+    let failed_files = scan_errors
+        .iter()
+        .filter(|e| sol_files.iter().any(|f| f.to_string_lossy() == e.file))
+        .count();
+    let files_scanned = sol_files.len().saturating_sub(failed_files);
+
     // Apply CLI filters (confidence, SWC, baseline) to all results
     let mut results: Vec<(PathBuf, Vec<Vulnerability>)> = match Arc::try_unwrap(all_results) {
-        Ok(mutex) => mutex.into_inner().unwrap(),
-        Err(arc) => arc.lock().unwrap().clone(),
+        Ok(mutex) => mutex
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        Err(arc) => arc
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone(),
     };
+    // Deterministic output: rayon completes files in arbitrary order, so files are sorted
+    // by path here (findings inside a file keep the scanner's risk-ranked order).
     results.sort_by(|(left, _), (right, _)| left.cmp(right));
 
     // Slither correlation: merge findings if --slither-json is provided
@@ -1876,6 +2254,7 @@ fn process_directory(args: &Args, dir: &PathBuf) -> i32 {
 
     // Build a reporter with all results (used for both terminal output and markdown save)
     let mut reporter = VulnerabilityReporter::new("text");
+    reporter.set_scan_stats(files_scanned, scan_errors.len());
     for (path, vulns) in results.iter() {
         if args.format != "text" {
             reporter.add_file_results_silent(path, vulns.clone());
@@ -1885,10 +2264,18 @@ fn process_directory(args: &Args, dir: &PathBuf) -> i32 {
     }
 
     // Generate terminal output
+    let mut machine_written = true;
     if args.format == "json" {
         let json_output = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "files_scanned": sol_files.len(),
+            // Files actually analysed (cache hits included). `results` lists only the files
+            // that have findings, so `files_scanned - files_with_findings` files were clean.
+            "files_scanned": files_scanned,
+            "files_discovered": sol_files.len(),
+            "files_with_findings": results.len(),
+            "files_errored": scan_errors.len(),
+            "scan_complete": scan_errors.is_empty(),
+            "errors": &scan_errors,
             "total_vulnerabilities": total_vulns,
             "min_severity_filter": format!("{:?}", args.min_severity),
             "dynamic_analysis": dynamic_report.as_ref(),
@@ -1899,14 +2286,24 @@ fn process_directory(args: &Args, dir: &PathBuf) -> i32 {
                 })
             }).collect::<Vec<_>>(),
         });
-        println!("{}", serde_json::to_string_pretty(&json_output).unwrap());
+        machine_written = emit_machine_document(
+            args,
+            &serde_json::to_string_pretty(&json_output).unwrap_or_default(),
+        );
     } else if args.format == "sarif" {
         let sarif_results: Vec<(PathBuf, Vec<Vulnerability>)> = results
             .iter()
             .map(|(path, vulns)| (path.clone(), vulns.clone()))
             .collect();
-        let sarif_report = SarifReport::new(sarif_results, env!("CARGO_PKG_VERSION"));
-        println!("{}", serde_json::to_string_pretty(&sarif_report).unwrap());
+        let sarif_report = SarifReport::with_scan_errors(
+            sarif_results,
+            env!("CARGO_PKG_VERSION"),
+            &sarif_scan_errors(&scan_errors),
+        );
+        machine_written = emit_machine_document(
+            args,
+            &serde_json::to_string_pretty(&sarif_report).unwrap_or_default(),
+        );
     } else {
         reporter.print_summary();
         if let Some(report) = &dynamic_report {
@@ -1914,9 +2311,9 @@ fn process_directory(args: &Args, dir: &PathBuf) -> i32 {
         }
     }
 
-    // Auto-save markdown report to file
-    if !args.watch {
-        save_markdown_report(&reporter, dir, &args.output, args.quiet);
+    // Save the report file (`--output` honours `--format`)
+    if !args.watch && !save_report_file(args, &reporter, dir, machine_written) {
+        return EXIT_SCAN_ERROR;
     }
 
     // Determine exit code based on severity or --fail-on override
@@ -1927,13 +2324,17 @@ fn process_directory(args: &Args, dir: &PathBuf) -> i32 {
         if has_failures {
             return merge_exit_codes(1, dynamic_exit_code(dynamic_report.as_ref()));
         }
+        // A gate must not pass on a scan that skipped files: "no findings at or above the
+        // threshold" is only a meaningful statement about files that were analysed.
+        if !scan_errors.is_empty() {
+            return EXIT_SCAN_ERROR;
+        }
         return dynamic_exit_code(dynamic_report.as_ref());
     }
 
     // Default exit codes based on max severity
-    let errors = *error_count.lock().unwrap();
-    if errors > 0 && total_vulns == 0 {
-        return 10;
+    if !scan_errors.is_empty() && total_vulns == 0 {
+        return EXIT_SCAN_ERROR;
     }
 
     let max_severity = results
@@ -2133,7 +2534,7 @@ fn run_project_analysis(dir: &Path, args: &Args) -> i32 {
         }
         Err(e) => {
             eprintln!("{} during project analysis: {}", "Error".red(), e);
-            1
+            EXIT_SCAN_ERROR // not 1: that means "critical/high findings"
         }
     }
 }
@@ -2150,7 +2551,8 @@ fn scan_file_clean_report(
         }
         Err(e) => {
             eprintln!("Error scanning {}: {}", path.display(), e);
-            std::process::exit(1);
+            // Not 1 (= "critical/high findings"): the file was never analysed.
+            std::process::exit(EXIT_SCAN_ERROR);
         }
     }
 }
@@ -2185,7 +2587,8 @@ fn scan_file_professional_audit(path: &PathBuf, args: &Args) {
         }
         Err(e) => {
             eprintln!("Error scanning {}: {}", path.display(), e);
-            std::process::exit(1);
+            // Not 1 (= "critical/high findings"): the file was never analysed.
+            std::process::exit(EXIT_SCAN_ERROR);
         }
     }
 }
@@ -2251,15 +2654,20 @@ fn scan_directory_professional_audit(dir: &PathBuf, args: &Args) {
         let relative_path = path.strip_prefix(dir).unwrap_or(&path);
         let file_path_str = relative_path.to_string_lossy().to_string();
 
-        match scanner.scan_file(&path) {
+        match scan_file_guarded(&scanner, &path) {
             Ok(scan_result) => {
                 audit_results
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push((file_path_str, scan_result.vulnerabilities));
             }
             Err(e) => {
-                eprintln!("  Error scanning {}: {}", relative_path.display(), e);
+                eprintln!(
+                    "  Error scanning {} [{}]: {}",
+                    relative_path.display(),
+                    e.kind,
+                    e.error
+                );
             }
         }
         if let Some(pb) = progress_ref {
@@ -2288,7 +2696,12 @@ fn scan_directory_professional_audit(dir: &PathBuf, args: &Args) {
 
     let mut professional_reporter = ProfessionalReporter::new(audit_info);
 
-    let results = audit_results.lock().unwrap();
+    // Files finish in arbitrary order under rayon; sort so finding numbering (H-01, ...)
+    // and section order are identical from run to run.
+    let mut results = audit_results
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    results.sort_by(|a, b| a.0.cmp(&b.0));
     for (file_path_str, vulnerabilities) in results.iter() {
         professional_reporter.add_vulnerabilities(vulnerabilities.clone(), file_path_str);
     }
@@ -2303,7 +2716,7 @@ fn scan_directory_clean_report(
     reporter: &VulnerabilityReporter,
     dir: &PathBuf,
 ) {
-    use std::collections::HashMap;
+    use std::collections::BTreeMap;
 
     println!("\n{} {}", "Generating report for:".green(), dir.display());
 
@@ -2319,19 +2732,33 @@ fn scan_directory_clean_report(
         return;
     }
 
-    let mut all_vulnerabilities: HashMap<PathBuf, Vec<Vulnerability>> = HashMap::new();
+    // Ordered by path: a HashMap made the section order of this report differ between runs.
+    let mut all_vulnerabilities: BTreeMap<PathBuf, Vec<Vulnerability>> = BTreeMap::new();
+    let mut not_scanned: Vec<FileScanError> = Vec::new();
 
     for entry in &sol_files {
         let path = entry.path().to_path_buf();
-        if let Ok(scan_result) = scanner.scan_file(&path) {
-            all_vulnerabilities.insert(path.clone(), scan_result.vulnerabilities);
+        match scan_file_guarded(scanner, &path) {
+            Ok(scan_result) => {
+                all_vulnerabilities.insert(path.clone(), scan_result.vulnerabilities);
+            }
+            // Used to be dropped without a word while still counted as "scanned".
+            Err(error) => not_scanned.push(error),
         }
     }
+    not_scanned.sort_by(|a, b| a.file.cmp(&b.file));
+    report_scan_errors(&not_scanned, sol_files.len(), true);
 
     // Generate combined report
     println!("# Smart Contract Vulnerability Report\n");
     println!("**Directory**: `{}`", dir.display());
-    println!("**Files scanned**: {}", sol_files.len());
+    println!("**Files scanned**: {}", all_vulnerabilities.len());
+    if !not_scanned.is_empty() {
+        println!(
+            "**Files not scanned**: {} (results are incomplete)",
+            not_scanned.len()
+        );
+    }
     println!(
         "**Date**: {}\n",
         chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
@@ -2350,46 +2777,73 @@ fn scan_directory_clean_report(
     }
 }
 
-/// Parse and scan an ABI JSON file for interface-level security issues.
-fn scan_abi_file(path: &PathBuf, args: &Args) {
-    println!("\n{} {}", "Scanning ABI:".green(), path.display());
+/// Scan an ABI JSON file for interface-level security issues. Returns the process exit code: 0, 1 when `--fail-on` matches a
+/// finding, `EXIT_SCAN_ERROR` when the ABI cannot be read or parsed (this used to be
+/// `exit(1)`, indistinguishable from "critical findings").
+fn scan_abi_file(path: &PathBuf, args: &Args) -> i32 {
+    // Status lines belong to the text format only; with json/sarif they preceded the
+    // document on stdout and made it unparseable.
+    let chatty = !machine_format(args) && !args.quiet;
+    if chatty {
+        println!("\n{} {}", "Scanning ABI:".green(), path.display());
+    }
 
-    let abi_scanner = ABIScanner::new(args.verbose);
+    // The scanner's own verbose output also goes to stdout.
+    let abi_scanner = ABIScanner::new(args.verbose && !machine_format(args));
 
-    match std::fs::read_to_string(path) {
-        Ok(abi_content) => match abi_scanner.parse_abi(&abi_content) {
-            Ok(analysis) => {
-                println!(
-                    "{} {} functions, {} events",
-                    "Parsed:".green(),
-                    analysis.functions.len(),
-                    analysis.events.len()
-                );
-
-                let vulnerabilities = abi_scanner.scan_abi(&analysis);
-
-                if args.format == "json" {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&vulnerabilities).unwrap()
-                    );
-                } else if args.format == "sarif" {
-                    let sarif_results = vec![(path.clone(), vulnerabilities)];
-                    let sarif_report = SarifReport::new(sarif_results, env!("CARGO_PKG_VERSION"));
-                    println!("{}", serde_json::to_string_pretty(&sarif_report).unwrap());
-                } else {
-                    print_abi_vulnerabilities(&vulnerabilities, path);
-                }
-            }
-            Err(e) => {
-                eprintln!("{} Failed to parse ABI: {}", "Error:".red().bold(), e);
-                std::process::exit(1);
-            }
-        },
+    let abi_content = match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(e) => {
             eprintln!("{} Failed to read file: {}", "Error:".red().bold(), e);
-            std::process::exit(1);
+            return EXIT_SCAN_ERROR;
         }
+    };
+    let analysis = match abi_scanner.parse_abi(&abi_content) {
+        Ok(analysis) => analysis,
+        Err(e) => {
+            eprintln!("{} Failed to parse ABI: {}", "Error:".red().bold(), e);
+            return EXIT_SCAN_ERROR;
+        }
+    };
+    if chatty {
+        println!(
+            "{} {} functions, {} events",
+            "Parsed:".green(),
+            analysis.functions.len(),
+            analysis.events.len()
+        );
+    }
+
+    let mut vulnerabilities = abi_scanner.scan_abi(&analysis);
+    vulnerabilities.retain(|v| args.min_severity.matches(&v.severity));
+    let gate_failed = args
+        .fail_on
+        .as_ref()
+        .is_some_and(|gate| vulnerabilities.iter().any(|v| gate.matches(&v.severity)));
+
+    let written = if args.format == "json" {
+        emit_machine_document(
+            args,
+            &serde_json::to_string_pretty(&vulnerabilities).unwrap_or_default(),
+        )
+    } else if args.format == "sarif" {
+        let sarif_results = vec![(path.clone(), vulnerabilities)];
+        let sarif_report = SarifReport::new(sarif_results, env!("CARGO_PKG_VERSION"));
+        emit_machine_document(
+            args,
+            &serde_json::to_string_pretty(&sarif_report).unwrap_or_default(),
+        )
+    } else {
+        print_abi_vulnerabilities(&vulnerabilities, path);
+        true
+    };
+
+    if !written {
+        EXIT_SCAN_ERROR
+    } else if gate_failed {
+        1
+    } else {
+        0
     }
 }
 

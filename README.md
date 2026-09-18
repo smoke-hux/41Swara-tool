@@ -6,7 +6,7 @@
 <p align="center">
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.85%2B-orange.svg" alt="Rust"></a>
-  <img src="https://img.shields.io/badge/version-0.11.0-blue.svg" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.13.0-blue.svg" alt="Version">
   <img src="https://img.shields.io/badge/offline-100%25-green.svg" alt="Offline">
   <img src="https://img.shields.io/badge/CVSS_3.1-scoring-blueviolet.svg" alt="CVSS 3.1">
 </p>
@@ -144,6 +144,87 @@ scripts/benchmark.sh --update-baseline  # deliberate, reviewed baseline change
 It scans a clean corpus (every finding is a suspected false positive) and a vulnerable
 corpus (a missing finding is a false negative), and fails on regression. See
 `docs/BENCHMARKING.md`.
+
+---
+
+## What's New in v0.13.0
+
+A four-track overhaul: precision, coverage of 2026-era standards, robustness and speed.
+Every change was measured on OpenZeppelin Contracts 5.4.0 (audited code, so every
+Critical/High there is a suspected false positive) and on the vulnerable corpora.
+
+### Precision: 484 &rarr; 269 findings on OpenZeppelin 5.4.0 (Critical+High 89 &rarr; 47; 20 outside `mocks/`)
+
+No planted bug in `tests/corpus/vuln`, `tests/contracts` or `test_contracts` was lost, and
+several that had been hidden are now reported.
+
+| Cluster | Root cause | Fix |
+|---|---|---|
+| "Missing Access Control" on `transfer`/`burn`/`approve` | Name-based rule | Caller-scoped authorization: the caller's own balance/allowance is debited, or the caller is compared to something other than `address(0)` |
+| Floating pragma on every library file (255) | Rule ignored what the file declares | Reported only for files with a concrete `contract`; libraries, interfaces and abstract contracts are pinned by their importer |
+| "Storage Collision in Upgradeable Contracts" (Critical &times;12) | `contract X is ...Initializable` alone | Requires sequential state variables in the contract and no `__gap`; ERC-7201 namespaced storage passes; now Medium |
+| ERC-721/1155 receiver hooks (&times;8) | Bare identifier match, hit `.selector` and pass-through hooks | Only hooks that write state or make calls |
+| Signature replay on `ECDSA.sol` / view helpers | `_useNonce`/`_useCheckedNonce` unrecognised; pure helpers can't hold a nonce | Obligation moves to the state-changing caller |
+| Findings merged across adjacent functions | Dedup used "within 15 lines" as "same function" | Real brace-matched function spans (surfaces distinct bugs that used to be swallowed) |
+| **A guard anywhere in the file silenced every finding in it** | Whole-file `onlyOwner`/`nonReentrant`/`SafeERC20`/`ECDSA` shortcuts in three layers | Evidence must be local to the flagged function (header modifiers, body, in-file helpers it invokes). "Four setters have `onlyOwner`, the fifth forgot it" is now reported |
+| `CFG-Confirmed`/`Taint Flow` line numbers | Off-by-one in the AST statement parser | Findings point at the call, not the line after it |
+| "Nested External Calls: f -> f" | Function header read as a self-call | Self-edges ignored |
+
+### Coverage: ten detections for the 2026 landscape (41S-095 .. 41S-104, `src/detections_2026.rs`)
+
+| ID | Detection | Severity |
+|---|---|---|
+| 41S-095 | Uniswap v4 `unlockCallback()` without a PoolManager caller check | Critical |
+| 41S-096 | EIP-7951 / RIP-7212 P-256 precompile (`0x100`) result accepted on `success` alone &mdash; it never reverts, empty return means invalid | Critical |
+| 41S-097 | Pyth `getPriceUnsafe()` without `publishTime` staleness check; price used without `conf` | High / Medium |
+| 41S-098 | ERC-2612 `permit()` not wrapped in `try/catch` before a pull &mdash; front-run DoS | Medium |
+| 41S-099 | LayerZero v2 `lzCompose()` without endpoint check / without originating-OApp `_from` check | Critical / High |
+| 41S-100 | ERC-7540 `requestDeposit`/`requestRedeem` spends `owner` funds without owner/operator authorization | Critical |
+| 41S-101 | ERC-1363 `onTransferReceived`/`onApprovalReceived` credits state without authenticating the token | High |
+| 41S-102 | ERC-7201 slot constant does not match the annotated namespace (recomputed with built-in Keccak-256); incomplete formula | High / Medium |
+| 41S-103 | Solidity `transient` state variable / lock set but never cleared &mdash; leaks across calls in one transaction | Medium |
+| 41S-104 | EIP-7825 (Fusaka) per-transaction gas cap: `gasleft()` guard above 2^24 is unsatisfiable; gas forward above 2^24 | High / Low |
+
+Each rule needs local structural evidence (the callback exists AND the guard is absent from
+its modifiers, body and in-file callees), matches on comment/string-masked source, and adds
+zero findings on OpenZeppelin 5.4.0. Every rule ships with a vulnerable fixture that fires
+and a safe twin that stays silent.
+
+### Robustness
+
+- **Deterministic output.** Identical runs used to differ (`HashMap` iteration order); output
+  is now byte-identical across runs and thread counts, so baselines and CI diffs are stable.
+- `-o/--output` honours `--format`: `-f json -o out.json` writes JSON (it used to write a
+  Markdown report stamped "v0.8.1").
+- One file can no longer take down a scan: analyzer panics are contained per file, reported
+  on stderr and in the JSON `errors[]`, and reflected in the exit code (**0** clean,
+  **1** findings at/above `--fail-on`, **10** scan error).
+- Non-UTF-8 bytes, BOMs and lone-CR line endings are decoded instead of dropping the file;
+  binaries and UTF-16 are refused with a reason. `files_scanned` now counts every scanned
+  file; `files_with_findings`, `files_errored` and `errors[]` are new (additive) JSON fields.
+- `-f json -v` no longer mixes log lines into stdout; SARIF URIs are relative and
+  percent-encoded, line numbers are &ge; 1; `--threads` is capped at 256; a broken
+  `--config` is a clean fatal error instead of a silent fallback; malformed `import {`
+  lines no longer panic `--project-analysis`.
+
+### Speed
+
+- Regexes that were compiled per file in the DeFi analyzers (a fixed ~2 ms per file) are
+  compiled once; the rule set compiles in parallel at start-up; single-line rules are
+  skipped for files they cannot match (provably equivalent whole-file prefilter).
+- The AST bridge was quadratic in the number of contracts per file: 800 chained contracts
+  in one file went from 13.8 s to 1.8 s, and 20 000 functions in one contract from 64 s to
+  2.7 s.
+- Net on OpenZeppelin 5.4.0 (319 files): about 25% less CPU than v0.12.0 with more analysis
+  running.
+
+### Benchmark
+
+`tests/corpus/baseline.json` was regenerated (a deliberate act, see `docs/BENCHMARKING.md`):
+the v0.11.0 baseline recorded a `CompilerBug` finding on every `0.8.24` file from version
+membership alone; v0.12.0 reserves that category for an exact pin plus a recognised source
+trigger, and `tests/corpus/vuln/20_compiler_bug_trigger.sol` now pins the category with a
+real detection. `scripts/benchmark.sh` was updated for the new `--output` semantics.
 
 ---
 
@@ -301,7 +382,13 @@ Service integrations such as Tenderly, Defender, Forta, and Phalcon are reported
 
 ```json
 {
-  "version": "0.8.1",
+  "version": "0.13.0",
+  "files_discovered": 319,
+  "files_scanned": 319,
+  "files_with_findings": 137,
+  "files_errored": 0,
+  "errors": [],
+  "scan_complete": true,
   "results": [{
     "vulnerabilities": [{
       "severity": "Critical",

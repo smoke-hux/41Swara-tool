@@ -150,6 +150,71 @@ pub struct CompilerInfo {
     pub security_note: String,
 }
 
+/// Decode raw file bytes into analysable source text.
+///
+/// Returns the text plus whether invalid UTF-8 had to be replaced, or a human-readable
+/// reason when the bytes are not source text at all. Normalisations applied:
+/// - a leading UTF-8 byte-order mark is dropped (it otherwise hides a first-line pragma);
+/// - lone `\r` line endings become `\n` (Solidity treats CR as a line terminator; without
+///   this a classic-Mac file is one giant line and everything after the first `//` is
+///   swallowed as a comment). `\r\n` is left untouched so CRLF files scan exactly as before.
+pub fn decode_source(bytes: &[u8]) -> std::result::Result<(String, bool), String> {
+    let nul_count = bytes.iter().filter(|&&b| b == 0).count();
+    let (text, lossy) = match std::str::from_utf8(bytes) {
+        Ok(text) => {
+            // Valid UTF-8 that is mostly NULs is UTF-16/UTF-32 text or a sparse binary.
+            if nul_count * 10 > bytes.len() {
+                return Err("not UTF-8 text (looks like UTF-16 or binary data)".to_string());
+            }
+            (text.to_string(), false)
+        }
+        Err(_) => {
+            if nul_count > 0 {
+                return Err(
+                    "binary or non-UTF-8 (UTF-16?) content, not Solidity source".to_string()
+                );
+            }
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            let replaced = text.chars().filter(|&c| c == '\u{FFFD}').count();
+            // More than 5% undecodable (and not just a couple of stray bytes in a tiny
+            // file) means this is not text in any encoding we can usefully analyse.
+            if replaced >= 16 && replaced * 20 > bytes.len() {
+                return Err("mostly undecodable bytes, not Solidity source".to_string());
+            }
+            (text, true)
+        }
+    };
+
+    let text = match text.strip_prefix('\u{FEFF}') {
+        Some(stripped) => stripped.to_string(),
+        None => text,
+    };
+
+    Ok((normalize_lone_cr(text), lossy))
+}
+
+/// Replace `\r` that is not part of a `\r\n` pair with `\n`.
+fn normalize_lone_cr(text: String) -> String {
+    let bytes = text.as_bytes();
+    let has_lone_cr = bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'));
+    if !has_lone_cr {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' && chars.peek() != Some(&'\n') {
+            out.push('\n');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 pub struct SolidityParser;
 
 impl Default for SolidityParser {
@@ -163,8 +228,24 @@ impl SolidityParser {
         Self
     }
 
+    /// Read a source file for analysis, tolerating the encodings real repositories contain.
+    ///
+    /// `fs::read_to_string` rejects a whole file over a single stray byte, so one Latin-1
+    /// character in a comment made the scanner skip the contract entirely. Invalid UTF-8
+    /// is now decoded lossily (with a warning on stderr), while content that is clearly not
+    /// text (NUL bytes: binaries, UTF-16) is still refused with an explicit reason.
     pub fn read_file<P: AsRef<Path>>(&self, path: P) -> Result<String> {
-        fs::read_to_string(path)
+        let path = path.as_ref();
+        let bytes = fs::read(path)?;
+        let (content, lossy) = decode_source(&bytes)
+            .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidData, reason))?;
+        if lossy {
+            eprintln!(
+                "Warning: {} is not valid UTF-8; invalid bytes were replaced before scanning",
+                path.display()
+            );
+        }
+        Ok(content)
     }
 
     pub fn get_pragma_version(&self, content: &str) -> Option<String> {
@@ -369,6 +450,23 @@ impl SolidityParser {
 /// Note: non-ASCII characters inside comments each become one ASCII space, so *byte*
 /// offsets are not preserved for such files — line and character indices are.
 pub fn strip_comments(content: &str) -> String {
+    strip(content, false)
+}
+
+/// Like [`strip_comments`], and additionally blanks the CONTENTS of string literals
+/// (the quotes stay, so the token structure is unchanged). Line numbers and character
+/// indices are preserved.
+///
+/// This is the input every brace matcher must use. `strip_comments` keeps literals, so
+/// `emit Log("{");` -- or any on-chain-metadata contract building `'{"name":"'` -- left an
+/// unbalanced `{` that made the enclosing function's block never close. The function was
+/// then not indexed, its findings were judged as contract-level, and a neighbour's
+/// `onlyOwner` excused them.
+pub fn strip_comments_and_strings(content: &str) -> String {
+    strip(content, true)
+}
+
+fn strip(content: &str, mask_strings: bool) -> String {
     #[derive(PartialEq)]
     enum State {
         Code,
@@ -427,15 +525,23 @@ pub fn strip_comments(content: &str) -> String {
                     '\''
                 };
                 if c == '\\' {
-                    out.push(c);
+                    out.push(if mask_strings { ' ' } else { c });
                     if let Some(next) = chars.next() {
-                        out.push(next);
+                        out.push(if mask_strings && next != '\n' {
+                            ' '
+                        } else {
+                            next
+                        });
                     }
                 } else {
                     if c == quote || c == '\n' {
                         state = State::Code;
                     }
-                    out.push(c);
+                    out.push(if mask_strings && c != quote && c != '\n' {
+                        ' '
+                    } else {
+                        c
+                    });
                 }
             }
         }

@@ -163,14 +163,40 @@ impl ASTParser {
     fn parse_contracts(&self, content: &str) -> Vec<ContractDefinition> {
         let mut contracts = Vec::new();
 
+        // Newline offsets are collected once per file; every line-number lookup below is
+        // then a binary search instead of a re-count from the start of the text.
+        let line_index = LineIndex::new(content);
+
+        // Comments and string literals blanked out (same byte length), so that braces and
+        // `contract Foo {` text inside them cannot open, close or fake a contract.
+        let masked = mask_comments_and_strings(content);
+
         for captures in self.contract_pattern.captures_iter(content) {
-            let match_start = captures.get(0).map(|m| m.start()).unwrap_or(0);
-            let start_line = content[..match_start].matches('\n').count() + 1;
-            let contract_content = &content[match_start..];
+            let Some(whole) = captures.get(0) else {
+                continue;
+            };
+            let match_start = whole.start();
+            // A declaration that only exists inside a comment or string is not code.
+            if masked[match_start] != content.as_bytes()[match_start] {
+                continue;
+            }
+            let start_line = line_index.newlines_before(match_start) + 1;
+            // The pattern ends with the contract's opening `{`. The contract is the text up
+            // to the matching `}`. It used to be "everything to the end of the file", which
+            // attributed every later contract's functions and state variables to this one
+            // as well and made parsing quadratic in the number of contracts per file.
+            let open_brace = whole.end() - 1;
+            let contract_end = matching_brace_end(&masked, open_brace).unwrap_or(content.len());
+            let contract_content = &content[match_start..contract_end];
 
             contracts.push(ContractDefinition {
                 state_variables: self.parse_state_variables(contract_content),
-                functions: self.parse_functions(contract_content, start_line),
+                functions: self.parse_functions(
+                    contract_content,
+                    start_line,
+                    &line_index,
+                    match_start,
+                ),
             });
         }
 
@@ -198,7 +224,15 @@ impl ASTParser {
         variables
     }
 
-    fn parse_functions(&self, content: &str, base_line: usize) -> Vec<FunctionDefinition> {
+    /// `content` is the slice of the file starting at byte `content_offset`; `line_index`
+    /// indexes the whole file.
+    fn parse_functions(
+        &self,
+        content: &str,
+        base_line: usize,
+        line_index: &LineIndex,
+        content_offset: usize,
+    ) -> Vec<FunctionDefinition> {
         let mut functions = Vec::new();
 
         // Also check for constructor, fallback, and receive
@@ -217,7 +251,13 @@ impl ASTParser {
                     .map(|m| self.parse_parameters(m.as_str()))
                     .unwrap_or_default();
 
-                let body = self.extract_function_body(content, match_start, base_line);
+                let body = self.extract_function_body(
+                    content,
+                    match_start,
+                    base_line,
+                    line_index,
+                    content_offset,
+                );
 
                 functions.push(FunctionDefinition {
                     name: name.to_string(),
@@ -238,7 +278,13 @@ impl ASTParser {
             let match_start = captures.get(0).map(|m| m.start()).unwrap_or(0);
 
             let parameters = self.parse_parameters(params_str);
-            let body = self.extract_function_body(content, match_start, base_line);
+            let body = self.extract_function_body(
+                content,
+                match_start,
+                base_line,
+                line_index,
+                content_offset,
+            );
 
             functions.push(FunctionDefinition {
                 name,
@@ -280,6 +326,8 @@ impl ASTParser {
         content: &str,
         start: usize,
         base_line: usize,
+        line_index: &LineIndex,
+        content_offset: usize,
     ) -> Option<FunctionBody> {
         // Find opening brace
         let brace_start = content[start..].find('{')?;
@@ -307,7 +355,10 @@ impl ASTParser {
         // Compute file-level line number for the body start:
         // base_line is the contract's start line (1-based), plus newlines from
         // the contract start to the body opening brace.
-        let body_base_line = base_line + content[..body_start].matches('\n').count();
+        // (Newlines in `content[..body_start]`, looked up instead of re-counted.)
+        let body_base_line = base_line
+            + (line_index.newlines_before(content_offset + body_start)
+                - line_index.newlines_before(content_offset));
 
         Some(FunctionBody {
             statements: self.parse_statements(raw_content, body_base_line),
@@ -325,7 +376,9 @@ impl ASTParser {
         let mut statements = Vec::new();
 
         for (line_idx, line) in content.lines().enumerate() {
-            let line_num = base_line + line_idx + 1;
+            // `content` starts right after the body's `{`, so index 0 is the rest of the
+            // brace line itself: `base_line` is already that line's 1-based number.
+            let line_num = base_line + line_idx;
             let trimmed = line.trim();
 
             // Skip empty lines and comments
@@ -414,8 +467,179 @@ impl ASTParser {
     }
 }
 
+/// Copy of `content` as bytes with every comment and string literal replaced by spaces
+/// (newlines are kept), so byte offsets and line structure are unchanged.
+fn mask_comments_and_strings(content: &str) -> Vec<u8> {
+    let mut out = content.as_bytes().to_vec();
+    let len = out.len();
+    let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
+        for b in &mut out[from..to] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+    };
+    let mut i = 0;
+    while i < len {
+        match out[i] {
+            b'/' if i + 1 < len && out[i + 1] == b'/' => {
+                let end = out[i..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(len, |p| i + p);
+                blank(&mut out, i, end);
+                i = end;
+            }
+            b'/' if i + 1 < len && out[i + 1] == b'*' => {
+                let end = out[i + 2..]
+                    .windows(2)
+                    .position(|w| w == b"*/")
+                    .map_or(len, |p| i + 2 + p + 2);
+                blank(&mut out, i, end);
+                i = end;
+            }
+            quote @ (b'"' | b'\'') => {
+                let mut j = i + 1;
+                // String literals cannot span lines; an unterminated one ends at the newline.
+                while j < len && out[j] != quote && out[j] != b'\n' {
+                    j += if out[j] == b'\\' { 2 } else { 1 };
+                }
+                let end = (j + 1).min(len);
+                blank(&mut out, i, end);
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// Offset one past the `}` that closes the `{` at `open_brace`, scanning masked text.
+/// `None` when the braces never balance (truncated source).
+fn matching_brace_end(masked: &[u8], open_brace: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, &b) in masked.iter().enumerate().skip(open_brace) {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Byte offsets of every `\n` in a text, for O(log n) line-number lookups.
+struct LineIndex {
+    newline_offsets: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(text: &str) -> Self {
+        Self {
+            newline_offsets: text
+                .bytes()
+                .enumerate()
+                .filter(|&(_, b)| b == b'\n')
+                .map(|(i, _)| i)
+                .collect(),
+        }
+    }
+
+    /// Number of `\n` bytes in `text[..offset]`.
+    fn newlines_before(&self, offset: usize) -> usize {
+        self.newline_offsets.partition_point(|&nl| nl < offset)
+    }
+}
+
 impl Default for ASTParser {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn function_names(contract: &ContractDefinition) -> Vec<&str> {
+        contract.functions.iter().map(|f| f.name.as_str()).collect()
+    }
+
+    #[test]
+    fn functions_and_state_belong_to_their_own_contract_only() {
+        let src = "pragma solidity ^0.8.20;\n\
+                   contract A {\n    uint256 public a;\n    function fa() external { a = 1; }\n}\n\
+                   contract B {\n    uint256 public b;\n    constructor() {}\n    function fb() external { b = 2; }\n}\n";
+        let ast = ASTParser::new().parse(src);
+        assert_eq!(ast.contracts.len(), 2);
+        assert_eq!(function_names(&ast.contracts[0]), ["fa"]);
+        assert_eq!(function_names(&ast.contracts[1]), ["constructor", "fb"]);
+        let vars = |c: &ContractDefinition| -> Vec<String> {
+            c.state_variables.iter().map(|v| v.name.clone()).collect()
+        };
+        assert!(vars(&ast.contracts[0]).contains(&"a".to_string()));
+        assert!(!vars(&ast.contracts[0]).contains(&"b".to_string()));
+        assert!(vars(&ast.contracts[1]).contains(&"b".to_string()));
+    }
+
+    #[test]
+    fn braces_in_comments_and_strings_do_not_end_a_contract() {
+        let src = "contract A {\n    // stray } brace\n    string s = \"}}}\";\n    /* } */\n    function fa() external { x = 1; }\n}\n\
+                   // contract Ghost {\ncontract B { function fb() external {} }\n";
+        let ast = ASTParser::new().parse(src);
+        assert_eq!(
+            ast.contracts.len(),
+            2,
+            "commented-out declaration is not a contract"
+        );
+        assert_eq!(function_names(&ast.contracts[0]), ["fa"]);
+        assert_eq!(function_names(&ast.contracts[1]), ["fb"]);
+    }
+
+    #[test]
+    fn statement_lines_are_real_source_lines() {
+        // A statement's line is its 1-based source line (it used to come out one too
+        // high, so CFG/taint findings pointed at the line after the external call).
+        let src = "\n\ncontract A {\n    function f() external {\n        x = 1;\n        y = 2;\n    }\n}\n";
+        let ast = ASTParser::new().parse(src);
+        let body = ast.contracts[0].functions[0].body.as_ref().unwrap();
+        let lines: Vec<usize> = body
+            .statements
+            .iter()
+            .map(|s| match s {
+                Statement::Assignment { line, .. } => *line,
+                _ => 0,
+            })
+            .collect();
+        let brace_line = 4; // 1-based line of `function f() external {`
+        assert_eq!(lines, [brace_line + 1, brace_line + 2]);
+    }
+
+    #[test]
+    fn unterminated_contract_still_parses_to_end_of_file() {
+        let src = "contract A {\n    function fa() external { x = 1; }\n";
+        let ast = ASTParser::new().parse(src);
+        assert_eq!(function_names(&ast.contracts[0]), ["fa"]);
+    }
+
+    #[test]
+    fn many_contracts_parse_in_linear_time() {
+        let mut src = String::from("pragma solidity ^0.8.20;\n");
+        for i in 0..3000 {
+            src.push_str(&format!(
+                "contract C{i} {{ function f{i}() external {{}} }}\n"
+            ));
+        }
+        let started = std::time::Instant::now();
+        let ast = ASTParser::new().parse(&src);
+        assert_eq!(ast.contracts.len(), 3000);
+        assert!(ast.contracts.iter().all(|c| c.functions.len() == 1));
+        // The quadratic version needed minutes here even in release builds.
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 }

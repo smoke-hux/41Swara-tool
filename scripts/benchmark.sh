@@ -137,9 +137,11 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/41swara-bench.XXXXXX")"
 cleanup() { rm -rf "${WORK_DIR}"; }
 trap cleanup EXIT
 
-# The scanner auto-saves a markdown report relative to its working directory, so
-# run it from a scratch directory and redirect that report there. Otherwise a
-# benchmark run litters the repository with report files.
+# Since 0.13.0 `--output` honours `--format`, so the JSON document is written
+# straight to the output file and nothing lands on stdout. (Older releases wrote
+# JSON to stdout and used `--output` for the auto-saved markdown report.) Without
+# `--output` the scanner still auto-saves a markdown report under `reports/` in
+# the working directory, so run from a scratch directory regardless.
 scan_corpus() {
     local corpus_dir="$1" out_file="$2" label="$3"
     log "==> scanning ${label} corpus: ${corpus_dir}"
@@ -150,8 +152,7 @@ scan_corpus() {
             --quiet \
             --no-color \
             --min-severity "${MIN_SEVERITY}" \
-            --output "${WORK_DIR}/${label}-report.md" \
-            > "${out_file}"
+            --output "${out_file}"
     ) || {
         # A non-zero exit is normal here only if --fail-on were set; it is not,
         # so treat it as a real failure unless the JSON still parsed.
@@ -213,8 +214,7 @@ run_upstream() {
             "${SCANNER}" "${scan_path}" \
                 --format json --quiet --no-color \
                 --min-severity "${MIN_SEVERITY}" \
-                --output "${WORK_DIR}/upstream-${name}-report.md" \
-                > "${raw}"
+                --output "${raw}"
         ) || true
 
         if [[ -s "${raw}" ]]; then
