@@ -139,9 +139,9 @@ trap cleanup EXIT
 
 # Since 0.13.0 `--output` honours `--format`, so the JSON document is written
 # straight to the output file and nothing lands on stdout. (Older releases wrote
-# JSON to stdout and used `--output` for the auto-saved markdown report.) Without
-# `--output` the scanner still auto-saves a markdown report under `reports/` in
-# the working directory, so run from a scratch directory regardless.
+# JSON to stdout and used `--output` for the auto-saved markdown report.) Only the
+# text format auto-saves a markdown report under `reports/`; run from a scratch
+# directory regardless so nothing can litter the repository.
 scan_corpus() {
     local corpus_dir="$1" out_file="$2" label="$3"
     log "==> scanning ${label} corpus: ${corpus_dir}"

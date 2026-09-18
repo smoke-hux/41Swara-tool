@@ -635,7 +635,10 @@ impl LogicAnalyzer {
             }
         }
 
-        // Check for variables written by multiple functions with different patterns
+        // Check for variables written by multiple functions with different patterns.
+        // Collected per FUNCTION first: a function that writes two such variables used to
+        // push two findings with the same title and line, and de-duplication kept only one.
+        let mut unchecked_writes: BTreeMap<(usize, String), Vec<&str>> = BTreeMap::new();
         for (var_name, writing_funcs) in &write_map {
             // Only consider declared state variables. state_writes is extracted with a
             // heuristic that also captures local variables and named return values
@@ -659,18 +662,25 @@ impl LogicAnalyzer {
 
                 if !funcs_with_checks.is_empty() && !funcs_without_checks.is_empty() {
                     for func in funcs_without_checks {
-                        vulnerabilities.push(Vulnerability::new(
-                            VulnerabilitySeverity::Medium,
-                            VulnerabilityCategory::LogicError,
-                            format!("Inconsistent State Write in {}", func.name),
-                            format!("Variable '{var_name}' written without validation here, but validated in other functions"),
-                            func.line_start,
-                            format!("function {} writes to {}", func.name, var_name),
-                            "Add consistent validation when writing state variables".to_string(),
-                        ));
+                        unchecked_writes
+                            .entry((func.line_start, func.name.clone()))
+                            .or_default()
+                            .push(var_name);
                     }
                 }
             }
+        }
+        for ((line_start, func_name), vars) in unchecked_writes {
+            let list = vars.join("', '");
+            vulnerabilities.push(Vulnerability::new(
+                VulnerabilitySeverity::Medium,
+                VulnerabilityCategory::LogicError,
+                format!("Inconsistent State Write in {func_name}"),
+                format!("Variable '{list}' written without validation here, but validated in other functions"),
+                line_start,
+                format!("function {func_name} writes to {}", vars.join(", ")),
+                "Add consistent validation when writing state variables".to_string(),
+            ));
         }
 
         // Check for partial updates to tightly-coupled variable pairs

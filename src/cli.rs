@@ -147,7 +147,8 @@ struct Args {
     watch: bool,
 
     /// Write the report to FILE in the requested --format (json/sarif: instead of
-    /// stdout; text: a Markdown report, default reports/41swara_report_<name>_<time>.md)
+    /// stdout, and no other file is written; text: a Markdown report, default
+    /// reports/41swara_report_<name>_<time>.md)
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
 
@@ -1520,7 +1521,6 @@ fn process_file(args: &Args, path: &PathBuf) -> i32 {
                             args,
                             &serde_json::to_string_pretty(&json_output).unwrap_or_default(),
                         );
-                        reporter.add_file_results_silent(path, vulnerabilities.clone());
                     } else if args.format == "sarif" {
                         let sarif_results = vec![(path.clone(), vulnerabilities.clone())];
                         let sarif_report =
@@ -1529,8 +1529,10 @@ fn process_file(args: &Args, path: &PathBuf) -> i32 {
                             args,
                             &serde_json::to_string_pretty(&sarif_report).unwrap_or_default(),
                         );
-                        reporter.add_file_results_silent(path, vulnerabilities.clone());
                     } else {
+                        // Only the text format renders through the reporter (terminal
+                        // summary + Markdown file); machine formats serialise `results`
+                        // directly, so the copies would be discarded.
                         reporter.add_file_results(path, vulnerabilities.clone());
                         reporter.print_summary();
                         if let Some(report) = &dynamic_report {
@@ -2254,13 +2256,13 @@ fn process_directory(args: &Args, dir: &PathBuf) -> i32 {
         export_baseline(&results, export_path);
     }
 
-    // Build a reporter with all results (used for both terminal output and markdown save)
+    // Build a reporter for the text format (terminal output and the Markdown save).
+    // Machine formats serialise `results` directly and never read the reporter, so the
+    // per-file copies are only made for text.
     let mut reporter = VulnerabilityReporter::new("text");
     reporter.set_scan_stats(files_scanned, scan_errors.len());
-    for (path, vulns) in results.iter() {
-        if args.format != "text" {
-            reporter.add_file_results_silent(path, vulns.clone());
-        } else {
+    if args.format == "text" {
+        for (path, vulns) in results.iter() {
             reporter.add_file_results(path, vulns.clone());
         }
     }
