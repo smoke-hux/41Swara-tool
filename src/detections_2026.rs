@@ -125,8 +125,8 @@ impl Func {
 
 struct Source<'a> {
     raw_lines: Vec<&'a str>,
-    /// Comments and string literals blanked; byte offsets and newlines preserved
-    /// relative to `stripped`.
+    /// Comments and string literals blanked; line structure preserved relative to
+    /// `stripped` (every offset used below is an offset into `code` itself).
     code: String,
     raw: &'a str,
     funcs: once_cell::unsync::OnceCell<Vec<Func>>,
@@ -137,7 +137,10 @@ impl<'a> Source<'a> {
     fn new(raw: &'a str, stripped: &'a str) -> Self {
         Self {
             raw_lines: raw.lines().collect(),
-            code: mask_strings(stripped),
+            // String-literal contents blanked (quotes kept; comments are already gone, and
+            // the shared stripper is idempotent on stripped input). Newlines are preserved,
+            // so offsets into `code` map straight back to lines.
+            code: crate::parser::strip_comments_and_strings(stripped),
             raw,
             funcs: once_cell::unsync::OnceCell::new(),
             modifiers: once_cell::unsync::OnceCell::new(),
@@ -264,39 +267,6 @@ const BENIGN_HEADER_WORDS: [&str; 17] = [
     "reinitializer",
     "lock",
 ];
-
-/// Blanks string-literal contents (quotes kept) in comment-stripped source. Byte
-/// length and newlines are preserved, so offsets map straight back to lines.
-fn mask_strings(stripped: &str) -> String {
-    let mut bytes = stripped.as_bytes().to_vec();
-    let mut i = 0;
-    while i < bytes.len() {
-        let quote = bytes[i];
-        if quote == b'"' || quote == b'\'' {
-            i += 1;
-            while i < bytes.len() && bytes[i] != quote {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    if bytes[i + 1] != b'\n' {
-                        bytes[i + 1] = b' ';
-                    }
-                    bytes[i] = b' ';
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'\n' {
-                    // Unterminated literal: Solidity strings cannot span lines.
-                    break;
-                }
-                bytes[i] = b' ';
-                i += 1;
-            }
-        }
-        i += 1;
-    }
-    // Only ASCII spaces were written over whole characters' bytes, so this is
-    // still valid UTF-8; fall back to the input if that ever stops holding.
-    String::from_utf8(bytes).unwrap_or_else(|_| stripped.to_string())
-}
 
 fn line_of(text: &str, offset: usize) -> usize {
     let end = offset.min(text.len());

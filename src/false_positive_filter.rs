@@ -119,9 +119,10 @@ pub struct ContractContext {
     /// Line ranges (1-based, inclusive) of the BODIES of `interface` declarations -- from
     /// the line after `interface X {` to its closing brace. See `interface_body_spans`.
     pub interface_spans: Vec<(usize, usize)>,
-    /// Titles of the findings under review that lie OUTSIDE every interface body. Filled in
-    /// by `filter()` (it depends on the findings, not just the source); used to decide
-    /// whether a finding anchored on a prototype duplicates one on real code.
+    /// Titles of the findings that SURVIVED filtering outside every interface body. Filled
+    /// in by `filter()` after its first pass (it depends on the findings, not just the
+    /// source); used to decide whether a finding anchored on a prototype duplicates one
+    /// on real code.
     pub titles_outside_interfaces: HashSet<String>,
     /// Brace-matched functions, modifiers and contracts of `code_only`; the basis of
     /// every local-evidence decision. See [`SourceIndex`].
@@ -1109,13 +1110,6 @@ pub(crate) fn caller_scoped_authorization(
         return true;
     }
 
-    // A function with no statements at all changes no state and moves no value: there is
-    // nothing for a modifier to protect, whatever its name suggests. (`function_text` has
-    // already stripped comments, so a body holding only a comment is empty here.)
-    if body.trim().trim_end_matches('}').trim().is_empty() {
-        return true;
-    }
-
     // Locals that are the caller under another name: `address owner = _msgSender();`.
     let aliases: Vec<&str> =
         re!(r"\baddress(?:\s+payable)?\s+(\w+)\s*=\s*(?:msg\.sender|_msgSender\s*\(\s*\))\s*;")
@@ -1368,7 +1362,9 @@ impl FalsePositiveFilter {
     /// Only compiler-level facts qualify. Everything else that used to live in this
     /// table matched the whole file and so let one guarded function excuse every
     /// unguarded one; those entries now require evidence local to the finding and live in
-    /// [`Self::locally_mitigated`]. Audit of the former table:
+    /// the per-category filters (`filter_reentrancy`, `filter_unchecked_returns`,
+    /// `filter_proxy_upgrade`, `filter_signature`) and, for the contract-level
+    /// access-control case, [`Self::locally_mitigated`]. Audit of the former table:
     ///
     /// | former entry (whole file)                         | now                                   |
     /// |---------------------------------------------------|---------------------------------------|
@@ -1411,22 +1407,29 @@ impl FalsePositiveFilter {
 
     /// The statement a finding points at: its line, extended to the terminating `;`.
     fn flagged_statement(ctx: &ContractContext, line: usize) -> String {
+        Self::flagged_statement_span(ctx, line).0
+    }
+
+    /// [`Self::flagged_statement`] plus the number of source lines it spans.
+    fn flagged_statement_span(ctx: &ContractContext, line: usize) -> (String, usize) {
         let mut statement = String::new();
+        let mut spanned = 0;
         for text in ctx.code_only.lines().skip(line.saturating_sub(1)).take(6) {
             statement.push_str(text);
             statement.push(' ');
+            spanned += 1;
             if text.contains(';') || text.contains('{') {
                 break;
             }
         }
-        statement
+        (statement, spanned)
     }
 
     /// Does the flagged call itself go through a reverting wrapper, or have its result
     /// checked? `using SafeERC20 for IERC20` elsewhere in the file says nothing about a
     /// raw `token.transfer(to, amount);` on THIS line.
     fn return_value_handled_here(vuln: &Vulnerability, ctx: &ContractContext) -> bool {
-        let statement = Self::flagged_statement(ctx, vuln.line_number);
+        let (statement, statement_lines) = Self::flagged_statement_span(ctx, vuln.line_number);
         if re!(r"\.\s*safe(?:Transfer|TransferFrom|Approve|IncreaseAllowance|DecreaseAllowance)\s*\(|\bSafeERC20\s*\.|\bSafeTransferLib\s*\.|\bTransferHelper\s*\.")
             .is_match(&statement)
             || re!(r"\b(?:require|assert|if)\s*\(|\breturn\b").is_match(&statement)
@@ -1446,8 +1449,9 @@ impl FalsePositiveFilter {
         let Some(callable) = ctx.index.callable_at(vuln.line_number) else {
             return false;
         };
-        // Everything in the function AFTER the capturing statement's line(s).
-        let statement_lines = statement.trim_end().matches('\n').count() + 1;
+        // Everything in the function AFTER the capturing statement's line(s). (The
+        // statement is assembled with spaces, not newlines, so its span is counted while
+        // it is built rather than read back from the text.)
         let rest: String = ctx
             .index
             .lines
@@ -1473,31 +1477,20 @@ impl FalsePositiveFilter {
 
     /// Category mitigations that need evidence LOCAL to the finding (see
     /// [`Self::create_safe_patterns`] for the audit of what moved here and why).
+    ///
+    /// Only the access-control entry lives here: it is the one former whole-file pattern
+    /// whose local form also answers CONTRACT-level findings, which `filter_access_control`
+    /// deliberately leaves alone. The other moved entries (reentrancy guard, SafeERC20,
+    /// guarded `_authorizeUpgrade`, ECDSA malleability) are exactly what the unconditional
+    /// category filters (`filter_reentrancy`, `filter_unchecked_returns`,
+    /// `filter_proxy_upgrade`, `filter_signature`) already decide, so repeating them here
+    /// only ran the same local-evidence walk twice per finding.
     fn locally_mitigated(&self, vuln: &Vulnerability, ctx: &ContractContext) -> bool {
         match vuln.category {
-            VulnerabilityCategory::Reentrancy => {
-                has_local_reentrancy_guard(&ctx.index.local_evidence(vuln.line_number))
-            }
             VulnerabilityCategory::AccessControl => has_local_access_control(
                 &ctx.index.local_evidence(vuln.line_number),
                 &ctx.custom_modifiers,
             ),
-            VulnerabilityCategory::UncheckedReturnValues => {
-                if ctx.index.callable_at(vuln.line_number).is_some() {
-                    Self::return_value_handled_here(vuln, ctx)
-                } else {
-                    // A contract-level claim ("this contract does not use SafeERC20") is
-                    // answered at contract level.
-                    re!(r"using\s+SafeERC20\s+for|\.safeTransfer\(|\.safeTransferFrom\(")
-                        .is_match(&ctx.index.contract_scope(vuln.line_number))
-                }
-            }
-            VulnerabilityCategory::UnprotectedProxyUpgrade => {
-                Self::authorize_upgrade_is_guarded(ctx, vuln.line_number)
-            }
-            VulnerabilityCategory::SignatureVulnerabilities => {
-                Self::malleability_handled_locally(vuln, ctx)
-            }
             _ => false,
         }
     }
@@ -1518,7 +1511,7 @@ impl FalsePositiveFilter {
         }
         let evidence = ctx.index.local_evidence(vuln.line_number);
         let scope = if evidence.in_function {
-            format!("{}\n{}", evidence.body, evidence.closure)
+            evidence.reachable_code()
         } else {
             evidence.closure
         };
@@ -1686,19 +1679,36 @@ impl FalsePositiveFilter {
             return vec![];
         }
 
-        if !ctx.interface_spans.is_empty() {
-            ctx.titles_outside_interfaces = vulnerabilities
-                .iter()
-                .filter(|v| !ctx.is_in_interface_body(v.line_number))
-                .map(|v| v.title.clone())
+        // Stage 2: apply per-finding safe-pattern and category-specific filters.
+        //
+        // Two passes when the file declares an interface beside its code: a finding
+        // anchored on a prototype is dropped as redundant only if the same title SURVIVES
+        // on real code. Judging that from the pre-filter titles lost both instances when
+        // the real one was filtered out afterwards. The original order is restored so the
+        // later "keep the first" de-duplication sees the findings as they were reported.
+        let mut filtered: Vec<Vulnerability> = if ctx.interface_spans.is_empty() {
+            vulnerabilities
+                .into_iter()
+                .filter(|v| self.should_keep(v, content, &ctx))
+                .collect()
+        } else {
+            let (inside, outside): (Vec<_>, Vec<_>) = vulnerabilities
+                .into_iter()
+                .enumerate()
+                .partition(|(_, v)| ctx.is_in_interface_body(v.line_number));
+            let mut kept: Vec<(usize, Vulnerability)> = outside
+                .into_iter()
+                .filter(|(_, v)| self.should_keep(v, content, &ctx))
                 .collect();
-        }
-
-        // Stage 2: apply per-finding safe-pattern and category-specific filters
-        let mut filtered: Vec<Vulnerability> = vulnerabilities
-            .into_iter()
-            .filter(|v| self.should_keep(v, content, &ctx))
-            .collect();
+            ctx.titles_outside_interfaces = kept.iter().map(|(_, v)| v.title.clone()).collect();
+            kept.extend(
+                inside
+                    .into_iter()
+                    .filter(|(_, v)| self.should_keep(v, content, &ctx)),
+            );
+            kept.sort_by_key(|(order, _)| *order);
+            kept.into_iter().map(|(_, v)| v).collect()
+        };
 
         // Stage 3: adjust confidence scores based on contract context
         for vuln in &mut filtered {
@@ -2640,7 +2650,7 @@ impl FalsePositiveFilter {
             return !Self::return_value_handled_here(vuln, ctx);
         }
         // Contract-level claim: answered by the contract, not by its file neighbours.
-        !re!(r"using\s+SafeERC20\s+for|\bSafeERC20\s*\.|\.safeTransfer\(")
+        !re!(r"using\s+SafeERC20\s+for|\bSafeERC20\s*\.|\.safeTransfer(?:From)?\(")
             .is_match(&ctx.index.contract_scope(vuln.line_number))
     }
 
@@ -3678,6 +3688,35 @@ mod accuracy_tests {
             kept.contains(&(4, "Chainlink Decimals Not Checked".to_string())),
             "{kept:?}"
         );
+    }
+
+    #[test]
+    fn prototype_finding_survives_when_its_real_twin_is_filtered_out() {
+        // The twin outside the interface sits in a mock contract, which strict mode drops.
+        // The prototype instance is then the only report left and must not be judged
+        // "redundant" against the pre-filter titles (that lost both instances).
+        let filter = FalsePositiveFilter::new(FilterConfig {
+            strict_mode: true,
+            ..FilterConfig::default()
+        });
+        let source = "pragma solidity 0.8.24;\n\ninterface IFeed {\n    function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80);\n}\n\ncontract MockConsumer {\n    IFeed feed;\n    function price() external view returns (int256 p) {\n        (, p, , , ) = feed.latestRoundData();\n    }\n}\n";
+        let title = "Chainlink Decimals Not Checked";
+        let proto = "function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80);";
+        let findings = vec![
+            finding(VulnerabilityCategory::LogicError, title, 4, proto),
+            finding(
+                VulnerabilityCategory::LogicError,
+                title,
+                10,
+                "(, p, , , ) = feed.latestRoundData();",
+            ),
+        ];
+        let kept: Vec<(usize, String)> = filter
+            .filter(findings, source)
+            .into_iter()
+            .map(|v| (v.line_number, v.title))
+            .collect();
+        assert_eq!(kept, vec![(4, title.to_string())]);
     }
 
     #[test]

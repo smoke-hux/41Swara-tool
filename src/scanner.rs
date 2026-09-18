@@ -273,6 +273,8 @@ struct LineState {
 
 struct ScanContext {
     has_safemath: bool,
+    /// `__gap` (or a `uint256[..] private` reservation) declared in code, not comments.
+    has_storage_gap_in_code: bool,
     has_safe_erc20: bool,
     has_reentrancy_guard: bool,
     uses_openzeppelin: bool,
@@ -284,6 +286,9 @@ struct ScanContext {
     /// heuristics apply unchanged.
     inherited: Option<std::sync::Arc<ResolvedFile>>,
     line_states: Vec<LineState>,
+    /// Brace-matched index of the file, built on first use by `local_index` and shared by
+    /// every match of the file (see that function).
+    index: once_cell::unsync::OnceCell<std::rc::Rc<crate::false_positive_filter::SourceIndex>>,
 }
 
 // =============================================================================
@@ -380,9 +385,32 @@ static RE_TYPED_LOCAL_DECL: Lazy<Regex> = Lazy::new(|| {
 /// SOMEWHERE in the file ("nonReentrant appears", "SafeERC20 appears"). That fact used to
 /// suppress the finding outright; it now only decides whether it is worth asking the real
 /// question -- does the mitigation cover THIS finding? Files without the mitigation never
-/// pay for the index.
-fn local_index(full_content: &str) -> std::rc::Rc<crate::false_positive_filter::SourceIndex> {
-    crate::false_positive_filter::SourceIndex::for_source(full_content)
+/// pay for the index. Built at most once per file: the per-file cell on the scan context
+/// hands the same index to every match of the file, so no match pays a hash of the whole
+/// source to find it.
+fn local_index<'a>(
+    scan_context: &'a ScanContext,
+    full_content: &str,
+) -> &'a crate::false_positive_filter::SourceIndex {
+    scan_context
+        .index
+        .get_or_init(|| crate::false_positive_filter::SourceIndex::for_source(full_content))
+}
+
+/// Does this RAW source line declare a function, constructor, modifier, receive or
+/// fallback -- in code? Comment lines and comment/string contents are ignored, so a
+/// `// ... this function ...` remark inside a body is not mistaken for the body's header.
+fn line_declares_callable(text: &str) -> bool {
+    let head = text.trim_start();
+    if head.starts_with("//") || head.starts_with('*') || head.starts_with("/*") {
+        return false;
+    }
+    let code = crate::parser::strip_comments_and_strings(text);
+    code.contains("function ")
+        || code.contains("constructor")
+        || code.contains("modifier ")
+        || code.contains("receive()")
+        || code.contains("fallback()")
 }
 
 /// Line range `[start, end)` of the function (or constructor/modifier) enclosing
@@ -390,14 +418,15 @@ fn local_index(full_content: &str) -> std::rc::Rc<crate::false_positive_filter::
 fn enclosing_function_range(lines: &[ParsedLine<'_>], line_idx: usize) -> Option<(usize, usize)> {
     const MAX_LOOKBACK: usize = 400;
     let floor = line_idx.saturating_sub(MAX_LOOKBACK);
-    let start = (floor..=line_idx).rev().find(|&i| {
-        let text = lines[i].1;
-        text.contains("function ")
-            || text.contains("constructor")
-            || text.contains("modifier ")
-            || text.contains("receive()")
-            || text.contains("fallback()")
-    })?;
+    // The header is searched for in CODE: matched on raw text, a comment such as
+    // `// this function is the only recovery primitive` between the header and
+    // `line_idx` became the "header", the brace walk then never opened the function's
+    // block (or closed an inner `if` block instead), and the function-scoped checks that
+    // rely on this range -- the low-s malleability check, the callback look-ahead bound --
+    // silently judged the wrong span.
+    let start = (floor..=line_idx)
+        .rev()
+        .find(|&i| line_declares_callable(lines[i].1))?;
     let mut depth: i32 = 0;
     let mut opened = false;
     for (offset, (_, raw)) in lines.iter().enumerate().skip(start) {
@@ -888,8 +917,16 @@ impl ContractScanner {
             line_states.push(state);
         }
 
+        // A reserved gap, or the `uint256[..] private` shape of one, declared in CODE:
+        // computed once here from the stripped lines rather than by re-stripping the
+        // whole file inside the per-match filter.
+        let has_storage_gap_in_code = stripped_lines.iter().any(|l| l.contains("__gap"))
+            || (stripped_lines.iter().any(|l| l.contains("uint256["))
+                && stripped_lines.iter().any(|l| l.contains("private")));
+
         ScanContext {
             has_safemath: self.has_safemath(content),
+            has_storage_gap_in_code,
             has_safe_erc20: self.has_safe_erc20(content),
             // A guard reachable only through an imported base contract counts.
             has_reentrancy_guard: self.has_reentrancy_guard(content)
@@ -901,6 +938,7 @@ impl ContractScanner {
             known_modifiers: self.resolve_known_modifiers(content, inherited.as_deref()),
             inherited,
             line_states,
+            index: once_cell::unsync::OnceCell::new(),
         }
     }
 }
@@ -2000,7 +2038,7 @@ impl ContractScanner {
                 // silenced every unguarded one next to it.
                 if scan_context.has_reentrancy_guard
                     && crate::false_positive_filter::has_local_reentrancy_guard(
-                        &local_index(full_content).local_evidence(line_idx + 1),
+                        &local_index(scan_context, full_content).local_evidence(line_idx + 1),
                     )
                 {
                     return false;
@@ -2242,7 +2280,7 @@ impl ContractScanner {
                 // branch): the whole-file test alone is no longer enough.
                 if self.has_reentrancy_guard(full_content)
                     && crate::false_positive_filter::has_local_reentrancy_guard(
-                        &local_index(full_content).local_evidence(line_idx + 1),
+                        &local_index(scan_context, full_content).local_evidence(line_idx + 1),
                     )
                 {
                     return false;
@@ -2304,7 +2342,7 @@ impl ContractScanner {
                 // (the canonical UUPS bug) as long as the file was otherwise well guarded.
                 if full_content.contains("_authorizeUpgrade")
                     && crate::false_positive_filter::authorize_upgrade_is_guarded(
-                        &local_index(full_content),
+                        local_index(scan_context, full_content),
                         line_idx + 1,
                         &scan_context.known_modifiers,
                     )
@@ -2315,22 +2353,23 @@ impl ContractScanner {
                 // the proxy contract itself legitimately exposes no guarded function. Scoped
                 // to the contract that IS (or extends) the proxy, not to a file mentioning it.
                 if full_content.contains("TransparentUpgradeableProxy")
-                    && local_index(full_content)
+                    && local_index(scan_context, full_content)
                         .contract_scope(line_idx + 1)
                         .contains("TransparentUpgradeableProxy")
                 {
                     return false;
                 }
-                // Don't report if function has access control
-                if line.contains("function") {
-                    let modifiers = self.extract_modifiers(full_content);
-                    if self.has_access_control_modifier(
+                // Don't report if function has access control. `known_modifiers` already
+                // holds every in-file modifier name (plus the resolved inherited ones);
+                // re-extracting them here stripped the whole file once per match.
+                if line.contains("function")
+                    && self.has_access_control_modifier(
                         line,
-                        &modifiers,
+                        &scan_context.known_modifiers,
                         scan_context.inherited.as_deref(),
-                    ) {
-                        return false;
-                    }
+                    )
+                {
+                    return false;
                 }
                 true
             }
@@ -2361,7 +2400,8 @@ impl ContractScanner {
                     && rule_title.is_some_and(|t| t.contains("Malleab"))
                     && !line.contains("ecrecover")
                 {
-                    let evidence = local_index(full_content).local_evidence(line_idx + 1);
+                    let evidence =
+                        local_index(scan_context, full_content).local_evidence(line_idx + 1);
                     let reachable = evidence.reachable_code();
                     if reachable.contains("ECDSA.recover")
                         || reachable.contains("ECDSA.tryRecover")
@@ -2485,8 +2525,7 @@ impl ContractScanner {
             VulnerabilityCategory::MissingStorageGap => {
                 // Only report if contract doesn't already have __gap -- in code. Matching
                 // the raw source let a comment mentioning `__gap` silence the finding.
-                let code = crate::parser::strip_comments(full_content);
-                if code.contains("__gap") || code.contains("uint256[") && code.contains("private") {
+                if scan_context.has_storage_gap_in_code {
                     return false;
                 }
                 // Don't report for non-upgradeable contracts
@@ -2597,7 +2636,8 @@ impl ContractScanner {
                 // guard on the contract's state-changing functions -- a contract-level
                 // fact, but not a file-level one.
                 if self.has_reentrancy_guard(full_content) {
-                    let scope = local_index(full_content).contract_scope(line_idx + 1);
+                    let scope =
+                        local_index(scan_context, full_content).contract_scope(line_idx + 1);
                     if self.has_reentrancy_guard(&scope) {
                         return false;
                     }
