@@ -6,7 +6,7 @@
 <p align="center">
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.85%2B-orange.svg" alt="Rust"></a>
-  <img src="https://img.shields.io/badge/version-0.13.0-blue.svg" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.14.0-blue.svg" alt="Version">
   <img src="https://img.shields.io/badge/offline-100%25-green.svg" alt="Offline">
   <img src="https://img.shields.io/badge/CVSS_3.1-scoring-blueviolet.svg" alt="CVSS 3.1">
 </p>
@@ -148,6 +148,87 @@ scripts/benchmark.sh --update-baseline  # deliberate, reviewed baseline change
 It scans a clean corpus (every finding is a suspected false positive) and a vulnerable
 corpus (a missing finding is a false negative), and fails on regression. See
 `docs/BENCHMARKING.md`.
+
+---
+
+## What's New in v0.14.0
+
+A verified audit of the whole codebase (three read-only tracks: engine, rule catalogue,
+CLI) found 94 defects; this release fixes them. The headline is that the scanner no longer
+hides findings from you.
+
+### The engine no longer suppresses real findings
+
+Every "is this already mitigated?" judgement used to be made by searching the **raw** file,
+comments included, and usually across the **whole** file. That produced silent false
+negatives that were invisible in the output:
+
+| What used to happen | Now |
+| --- | --- |
+| A comment saying "this contract is Tested by CI", or `contract Vault is Testable`, or a commented-out `hardhat/console.sol` import, produced **zero findings** for the file | Test detection is word-boundaried and reads stripped code; a test file loses only Low/Info and 40 points of confidence |
+| A NatSpec mention of `ERC1967`, `_disableInitializers()`, `SafeCast`, `Pausable` or a Governor timelock silenced Critical findings | Mitigations are read from stripped code, scoped to the finding's own contract |
+| Reachability **deleted** findings it could not reach: callees used only from a modifier, multi-line headers, `fallback(bytes calldata)`, abstract bases, bodies over 100 lines, a `}` in a comment, and every library-internal finding | Unreachable costs 25 confidence points and nothing more; modifiers, all fallback/receive forms and abstract/library members are entry points |
+| Any modifier in the file counted as access control, so `validAddr(o)` on `setOwner` hid the Critical, and a no-op `modifier onlyOwner() { _; }` was credited by name | A modifier counts only if its body actually checks the caller |
+| Lookahead windows of 15-30 lines ran into the next function, so a `deposit()` below `withdrawFees()` hid the latter's Critical | Windows stop at the end of the enclosing function |
+| Deduplication merged unrelated bugs, and a contract-level finding could swallow one 15 lines away | Merging requires the same function and an explicit equivalence table |
+
+### Rules that were wrong about Solidity
+
+Sixteen rules were deleted because the thing they assert is not true: a fabricated
+"0.6.x Array Bounds Check Bypass" that flagged **every** array index at Critical, seven
+sibling invented compiler bugs, right-shift "overflow", Chainlink `latestRoundData()` as
+flash-manipulable, advice to track nonces inside a `view` EIP-1271 function, metamorphic
+contracts after EIP-6780, and eight rules whose pattern could never match. Twenty more were
+reshaped (access control no longer flags every `transferFrom`; `require(block.timestamp <=
+deadline)` is no longer "time dependency"; flash-loan callbacks identify the initiator by
+parameter position per standard). Ten clusters that reported the same thing two or three
+times on one line were collapsed.
+
+### Flags that did nothing
+
+`--diff-output` never printed a label; `--show-fixes` was never read; `[[overrides]]` in
+`.41swara.toml` matched rule *titles* that never contain an id, so severity overrides never
+applied; `--fast` silently disabled the false-positive filter and reported **more** than a
+default scan; `--audit`, `--report` and `--project-analysis` always exited 0 and bypassed
+every filter. All fixed.
+
+### Security
+
+The Etherscan API key could reach stderr inside a transport error's URL. The AI verdict
+cache lived in the working directory with attacker-computable keys, so a committed
+`.41swara_ai_cache.json` could mark every finding a false positive and mute the report
+without a single request; it now lives under `~/.cache/41swara`, is ignored unless owned by
+you and not world-writable, and its values are range-checked. `x-api-key` no longer follows
+redirects, a key is never sent over cleartext HTTP to a remote host, a remote
+`--ai-base-url` now counts as off-site, `--fetch-out` refuses to follow symlinks, and
+redaction covers bearer tokens, JWTs, credentialed URLs, PEM blocks and your home path.
+
+### Performance and robustness
+
+A file with many external calls made the CFG emit a finding per (call, write) pair: 26 KB
+took 28 s and 80 KB never finished. It is one finding per call now (1,500 pairs: 4.9 s).
+A non-ASCII character near an import crashed the file's scan silently. Taint findings
+differed between runs. A Critical pragma finding scored CVSS 0.0 and sorted last.
+
+### On the numbers
+
+On OpenZeppelin Contracts 5.4.0, Critical+High on production code drops from 20 to 18.
+Findings inside `mocks/` rise, because mock files are no longer zeroed out — they carry
+35-75 confidence against 85-100 for production code, so `--confidence-threshold 80`
+separates them. Info rises because the per-file compiler-advisory list (the only place
+`SOL-*` ids appear) and the PUSH0 note no longer swallow each other.
+
+### Breaking changes
+
+- `--abi -f json` emits the standard scan envelope instead of a bare array, and exits
+  1/2/3 on findings instead of always 0.
+- Exit code 10 (scan error) now wins over finding codes; `--fetch` failures moved from 2
+  to 10; a bad `--baseline`, `--export-baseline`, exclude glob or SWC id is now 10.
+- `--cache` defaults to `~/.cache/41swara/<key>` instead of a directory inside the scanned
+  tree; `--generate-poc` writes to `./41swara-poc/` instead of `<target>/test/poc/`.
+- Baseline files are v2 (they now carry the file path); v1 files still load.
+- SARIF rule ids for unmapped categories changed from `41S-<Category>` to
+  `category/<slug>`, which no longer collide with the real `41S-0xx` namespace.
 
 ---
 
@@ -393,7 +474,7 @@ Service integrations such as Tenderly, Defender, Forta, and Phalcon are reported
 
 ```json
 {
-  "version": "0.13.0",
+  "version": "0.14.0",
   "files_discovered": 319,
   "files_scanned": 319,
   "files_with_findings": 137,

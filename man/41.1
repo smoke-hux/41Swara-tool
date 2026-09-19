@@ -1,7 +1,7 @@
 .\" Man page for 41Swara Smart Contract Scanner
 .\" Contact: https://github.com/41swara/smart-contract-scanner
 .\"
-.TH 41 1 "September 2026" "41Swara v0.13.0" "Security Researcher Edition"
+.TH 41 1 "September 2026" "41Swara v0.14.0" "Security Researcher Edition"
 .SH NAME
 41, 41swara \- High-performance smart contract vulnerability scanner
 .SH SYNOPSIS
@@ -94,16 +94,13 @@ Git branch/commit to compare against (default: HEAD) [default: HEAD]
 Watch mode - continuously monitor and rescan on file changes
 .TP
 .BR \-o ", " \-\-output " " \fIFILE\fR
-Write the report to FILE in the requested \-\-format (json/sarif: instead of stdout, and no other file is written; text: a Markdown report, default reports/41swara_report_<name>_<time>.md)
+Write the report to FILE in the requested \-\-format (json/sarif: instead of stdout; text: a Markdown report, default reports/41swara_report_<name>_<time>.md)
 .TP
 .BR \-\-slither\-json " " \fIPATH\fR
 Combine results with Slither JSON output
 .TP
 .BR \-\-generate\-poc
 Generate Foundry PoC tests for findings
-.TP
-.BR \-\-poc\-out " " \fIDIR\fR
-Directory for \-\-generate-poc output (default: ./41swara-poc; never inside the scanned tree, which would feed the tests back into the next scan)
 .TP
 .BR \-\-foundry\-correlate
 Run and correlate with Foundry test results
@@ -136,7 +133,7 @@ Enable Phase 6 advanced detectors (ERC4626, Permit2, LayerZero, etc.)
 Enable incremental scanning with caching
 .TP
 .BR \-\-cache\-dir " " \fIDIR\fR
-Path to cache directory (default: a per-target directory under the user cache dir, e.g. ~/.cache/41swara — never inside the scanned tree)
+Path to cache directory (default: .41swara_cache)
 .TP
 .BR \-\-confidence\-threshold " " \fIPERCENT\fR
 Only show findings above confidence percentage (0-100)
@@ -160,7 +157,7 @@ Export current results as baseline JSON file
 Disable colored output
 .TP
 .BR \-\-max\-file\-size " " \fIMB\fR
-Skip files larger than specified size in MB (default: 10, minimum 1) [default: 10]
+Skip files larger than specified size in MB (default: 10) [default: 10]
 .TP
 .BR \-\-version\-full
 Show full version info including build details
@@ -184,7 +181,7 @@ Disable dependency/import analysis
 Disable threat model generation
 .TP
 .BR \-\-show\-fixes
-Show inline fix suggestions for findings that carry one (few rules do)
+Show detailed fix suggestions for vulnerabilities
 .TP
 .BR \-\-no\-eip\-analysis
 Disable EIP-specific vulnerability analysis
@@ -199,7 +196,7 @@ Path to custom rule configuration file (.41swara.toml)
 Show STRIDE threat model findings (hidden by default)
 .TP
 .BR \-\-diff\-output
-Show diff against baseline: label every finding [NEW]/[KNOWN] and list [RESOLVED] baseline entries instead of suppressing known findings
+Show diff against baseline: [NEW], [KNOWN], [RESOLVED] labels
 .TP
 .BR \-\-ai
 Enable the AI review layer: verifies findings and cuts false positives
@@ -214,7 +211,7 @@ Override the AI model (defaults: claude-opus-5, or qwen2.5-coder:7b for ollama)
 Also run the AI business-logic pass (slower, costs more)
 .TP
 .BR \-\-ai\-max\-cost " " \fIUSD\fR
-Hard spend cap in USD for the AI layer (0 = uncapped; negative is rejected) [default: 1.0]
+Hard spend cap in USD for the AI layer (0 = uncapped) [default: 1.0]
 .TP
 .BR \-\-ai\-fp\-policy " " \fIPOLICY\fR
 What to do with findings the model calls false positives [default: downgrade] [possible values: drop, downgrade, annotate]
