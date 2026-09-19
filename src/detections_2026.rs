@@ -820,7 +820,17 @@ fn detect_lz_compose(src: &Source<'_>, out: &mut Vec<Vulnerability>) {
             out.push(lz_from_finding(src, func, "the (unnamed) first parameter"));
             continue;
         };
-        if !has_word(&src.body_with_callees(func), &from_name) {
+        // Merely MENTIONING the parameter is not validation: `emit Composed(_from, guid)`
+        // and `abi.encode(_from, ...)` both satisfied `has_word` while leaving the origin
+        // unchecked. Require it to take part in a comparison, a revert-guard, or a
+        // validation helper / trusted-peer lookup.
+        let body = src.body_with_callees(func);
+        let esc = regex::escape(&from_name);
+        let validated = crate::advanced_analysis::cached_regex(&format!(
+            r"\b{esc}\b\s*(?:==|!=)|(?:==|!=)\s*{esc}\b|(?i:require|assert|revert|if)\s*\([^;]*\b{esc}\b|(?i:_?(?:check|assert|valid|verify|ensure|only)\w*)\s*\([^;]*\b{esc}\b|(?i:trusted|peer|allowed|authoriz)\w*\s*\[\s*{esc}\s*\]"
+        ))
+        .is_some_and(|re| re.is_match(&body));
+        if !validated {
             out.push(lz_from_finding(src, func, &format!("`{from_name}`")));
         }
     }
@@ -1015,7 +1025,11 @@ static ERC7201_FORMULA: Lazy<Regex> = Lazy::new(|| {
         .expect("ERC7201_FORMULA")
 });
 static MINUS_ONE: Lazy<Regex> = Lazy::new(|| Regex::new(r"-\s*1\b").expect("MINUS_ONE"));
-static MASK_FF: Lazy<Regex> = Lazy::new(|| Regex::new(r"&\s*~").expect("MASK_FF"));
+/// The `& ~bytes32(uint256(0xff))` mask, in either spelling. `&\s*~` alone missed the
+/// equivalent hand-written literal `& 0xff..ff00` (62 `f` nibbles then `00`), so a correct
+/// formula was reported as "mask missing".
+static MASK_FF: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"&\s*~|&\s*(?:bytes32\s*\(\s*)?0x[fF]{62}00").expect("MASK_FF"));
 
 static SLOT_NAME: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)storage|slot|location|namespace|position").expect("SLOT_NAME"));
@@ -1070,14 +1084,19 @@ fn detect_erc7201_mismatch(src: &Source<'_>, out: &mut Vec<Vulnerability>) {
             if present.contains(slot.as_str()) {
                 continue;
             }
-            // Nearest following constant that is not the correct slot of some other
-            // annotation. No such constant => the slot is computed or lives in
-            // another file; nothing to compare.
-            let candidate = constants.iter().find(|(line, name, value)| {
+            // Nearest following slot constant. No such constant => the slot is computed or
+            // lives in another file; nothing to compare.
+            //
+            // The filter `!expected.contains(value)` used to exempt a constant that equals
+            // some OTHER annotation's correct slot -- which is exactly the copy-paste bug
+            // this detector exists to find (module B keeps module A's constant, and the two
+            // structs silently share storage). Note that a constant matching THIS
+            // annotation's own slot is already handled above by the `present` check, so
+            // dropping the filter cannot flag a correct pairing.
+            let candidate = constants.iter().find(|(line, name, _value)| {
                 (SLOT_NAME.is_match(name) || slot_pointers.contains(name.as_str()))
                     && *line > *ann_line
                     && *line <= ann_line + ERC7201_PAIRING_WINDOW
-                    && !expected.contains(value.as_str())
                     && !claimed.contains(line)
             });
             let Some((line, name, value)) = candidate else {
@@ -1086,7 +1105,11 @@ fn detect_erc7201_mismatch(src: &Source<'_>, out: &mut Vec<Vulnerability>) {
             claimed.insert(*line);
 
             let inner = keccak256(id.as_bytes());
-            let diagnosis = if *value == hex(&inner) {
+            let diagnosis = if expected.contains(value.as_str()) {
+                " The constant is the correct ERC-7201 slot of a DIFFERENT namespace \
+                 annotated in this file - a copy-paste that makes the two structs share \
+                 storage."
+            } else if *value == hex(&inner) {
                 " The constant is the plain `keccak256(id)` - the `- 1`, the second hash and \
                  the `& ~0xff` mask are all missing."
             } else if *value == hex(&keccak256(&minus_one(inner))) {
@@ -1313,6 +1336,26 @@ static ZERO_LIKE: Lazy<Regex> = Lazy::new(|| {
 });
 static LOCKISH: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)lock|entered|reentran|guard|status|mutex").expect("LOCKISH"));
+/// A declaration of a LOCAL variable with an initialiser, e.g. `uint256 lock = 0;` or
+/// `address prev = ctx;`. Used to tell a local that shadows a transient state variable's
+/// name from a real write to that state variable.
+static LOCAL_DECL: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?:^|[;{}])\s*(?:(?:u?int\d*|bool|address|bytes\d*|string)|[A-Za-z_$][\w$.]*)(?:\s+payable)?\s+(?:memory\s+|calldata\s+|storage\s+|payable\s+)?([A-Za-z_$][\w$]*)\s*=[^=]",
+    )
+    .expect("LOCAL_DECL")
+});
+
+/// Is the assignment at `at` in fact a local variable DECLARATION of `name`?
+///
+/// Scans back to the start of the statement and checks whether `name` is preceded by a type.
+fn is_local_declaration(code: &str, at: usize, name: &str) -> bool {
+    let start = code[..at].rfind([';', '{', '}']).map_or(0, |i| i);
+    let stmt = &code[start..code[at..].find(';').map_or(code.len(), |i| at + i + 1)];
+    LOCAL_DECL
+        .captures(stmt)
+        .is_some_and(|caps| caps.get(1).is_some_and(|m| m.as_str() == name))
+}
 
 /// Transient storage lives for the whole TRANSACTION, not the call. A transient
 /// variable that is set and never reset is still set when the contract is called
@@ -1353,6 +1396,12 @@ fn detect_transient_not_cleared(src: &Source<'_>, out: &mut Vec<Vulnerability>) 
     for caps in ASSIGNMENT.captures_iter(&src.code) {
         let name = caps.get(1).expect("name").as_str();
         let rhs = caps.get(2).expect("rhs").as_str().trim();
+        // A LOCAL of the same name is a different variable. `uint256 lock = 0;` in some
+        // unrelated function used to mark the transient `lock` as cleared and silence the
+        // finding; a local initialised to a non-zero value used to mark it as set.
+        if is_local_declaration(&src.code, caps.get(0).expect("group 0").start(), name) {
+            continue;
+        }
         if ZERO_LIKE.is_match(rhs) || saved_copies.contains(&(name, rhs)) {
             cleared.insert(name);
         } else {

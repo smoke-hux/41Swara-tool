@@ -31,12 +31,43 @@ use std::collections::{HashMap, HashSet};
 /// the surrounding function runs once per scanned file in a 1,000-file sweep.
 ///
 /// Use only with `'static` string literals. For dynamic patterns (e.g. `format!`-built),
-/// fall back to `Regex::new(...)` directly.
+/// use [`cached_regex`].
 macro_rules! re {
     ($pat:expr) => {{
         static RE: Lazy<Regex> = Lazy::new(|| Regex::new($pat).unwrap());
         &*RE
     }};
+}
+
+/// Memoising compiler for regexes whose pattern is built at RUNTIME -- per function
+/// parameter, per state-variable name, per annotation.
+///
+/// `Regex::new` is two to three orders of magnitude more expensive than running the
+/// resulting match, and these patterns repeat relentlessly across a sweep: the same
+/// `\bowner\b != address(0)` guard is rebuilt for every file with an `owner` parameter, and
+/// the same `\bfoo\b = true` for every occurrence of `foo`. `Regex` is internally reference
+/// counted, so handing out a clone costs an atomic increment.
+///
+/// The cache is bounded: once it grows past `MAX` distinct patterns (a pathological input
+/// with thousands of distinct identifiers) it is cleared rather than grown without limit.
+pub(crate) fn cached_regex(pattern: &str) -> Option<Regex> {
+    const MAX: usize = 4096;
+    static CACHE: Lazy<std::sync::Mutex<HashMap<String, Regex>>> =
+        Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+
+    // A poisoned lock must not take the scan down: fall back to compiling directly.
+    let Ok(mut cache) = CACHE.lock() else {
+        return Regex::new(pattern).ok();
+    };
+    if let Some(found) = cache.get(pattern) {
+        return Some(found.clone());
+    }
+    let compiled = Regex::new(pattern).ok()?;
+    if cache.len() >= MAX {
+        cache.clear();
+    }
+    cache.insert(pattern.to_string(), compiled.clone());
+    Some(compiled)
 }
 
 /// The primary advanced analyzer that runs multi-category vulnerability detection
@@ -146,10 +177,10 @@ impl AdvancedAnalyzer {
             vulnerabilities.push(vuln);
         }
 
-        // Check for sandwich attack vulnerabilities
-        if let Some(vuln) = self.detect_sandwich_attack_vector(content) {
-            vulnerabilities.push(vuln);
-        }
+        // REMOVED (duplicate): detect_sandwich_attack_vector reported the same sandwich
+        // exposure as detect_slippage_issues (same FrontRunning category, same line), using a
+        // whole-file `!contains("amountOutMin")` test that any unrelated swap in the file
+        // could satisfy. detect_slippage_issues is now the single producer.
 
         vulnerabilities
     }
@@ -850,9 +881,11 @@ impl AdvancedAnalyzer {
 
                 // Any zero-check on this parameter anywhere in the function counts,
                 // including OpenZeppelin-style custom errors.
-                // Built per-parameter, so it cannot use the cached `re!` macro.
+                // Built per-parameter, so it goes through the runtime-pattern cache rather
+                // than the `re!` macro (which needs a literal) or a fresh `Regex::new` on
+                // every parameter of every function of every file.
                 let escaped = regex::escape(source);
-                let Ok(guard) = Regex::new(&format!(
+                let Some(guard) = cached_regex(&format!(
                     r"(?:require|assert|if)\s*\([^)]*\b{0}\b[^)]*address\s*\(\s*0\s*\)|\b{0}\b\s*!=\s*address\s*\(\s*0\s*\)|address\s*\(\s*0\s*\)\s*!=\s*\b{0}\b",
                     escaped
                 )) else {
@@ -1031,29 +1064,6 @@ impl AdvancedAnalyzer {
 
     // Detect MEV/sandwich attack vulnerabilities by identifying swap functions
     // that lack slippage protection parameters (amountOutMin, slippage, etc.).
-    fn detect_sandwich_attack_vector(&self, content: &str) -> Option<Vulnerability> {
-        let swap_pattern = re!(r"function\s+swap|swapExact|swapTokens");
-        let slippage_pattern = re!(r"amountOutMin|slippage");
-
-        if swap_pattern.is_match(content) && !slippage_pattern.is_match(content) {
-            for (idx, line) in content.lines().enumerate() {
-                if swap_pattern.is_match(line) {
-                    return Some(Vulnerability::new(
-                        VulnerabilitySeverity::High,
-                        VulnerabilityCategory::FrontRunning,
-                        "MEV/Sandwich Attack Vulnerability".to_string(),
-                        "Swap function without slippage protection is vulnerable to sandwich attacks".to_string(),
-                        idx + 1,
-                        line.to_string(),
-                        "Implement slippage protection and consider using commit-reveal pattern".to_string(),
-                    ));
-                }
-            }
-        }
-
-        None
-    }
-
     // ========================================================================
     // COMPLEXITY ANALYSIS
     // Computes a simplified cyclomatic complexity for each function and flags
@@ -1587,24 +1597,52 @@ impl AdvancedAnalyzer {
     // (minAmount, amountOutMin, slippage, minReturn).
     fn detect_slippage_issues(&self, content: &str) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
-        let swap_pattern = re!(r"function\s+swap");
+        // `function\s+swap` matched Gnosis Safe's `swapOwner(address,address,address)` -- an
+        // owner rotation, not a trade -- and every other `swapXxx` helper, producing a High
+        // (plus a Critical and a Medium from the sibling MEV detectors) on code with no price
+        // in it. A trade moves an AMOUNT, so require a numeric/array parameter alongside the
+        // swap-family name; `swapOwner`'s three `address` parameters no longer qualify.
+        let swap_pattern = re!(
+            r"function\s+\w*[sS]wap\w*\s*\([^)]*\b(?:uint\d*|int\d*|address\[\]|uint\d*\[\])\s"
+        );
 
         for (idx, line) in content.lines().enumerate() {
             if swap_pattern.is_match(line) {
+                // A `view`/`pure` quote helper changes no state and cannot be sandwiched.
+                if line.contains(" view") || line.contains(" pure") {
+                    continue;
+                }
                 // Check if function has slippage protection parameters
-                if !line.contains("minAmount")
-                    && !line.contains("amountOutMin")
-                    && !line.contains("slippage")
-                    && !line.contains("minReturn")
-                {
+                let lower = line.to_lowercase();
+                let has_slippage = lower.contains("minamount")
+                    || lower.contains("amountoutmin")
+                    || lower.contains("slippage")
+                    || lower.contains("minreturn")
+                    || lower.contains("minout")
+                    || lower.contains("amountoutminimum");
+                // A deadline alone does not stop a sandwich, but a swap that bounds neither
+                // the output nor the validity window is unambiguously sandwichable, which is
+                // what distinguishes this High from the Medium min-out-only finding reported
+                // by detect_missing_slippage().
+                let has_deadline = lower.contains("deadline") || lower.contains("expiry");
+                if !has_slippage && !has_deadline {
                     vulnerabilities.push(Vulnerability::new(
                         VulnerabilitySeverity::High,
                         VulnerabilityCategory::FrontRunning,
-                        "Missing Slippage Protection".to_string(),
-                        "Swap function lacks slippage protection parameters".to_string(),
+                        // The title deliberately avoids the word "deadline":
+                        // `filter_slippage_or_mev` drops a finding whose title mentions it
+                        // whenever the surrounding text does too -- including a NatSpec
+                        // comment that says the deadline is missing.
+                        "Sandwich-Attackable Swap (Unbounded Output)".to_string(),
+                        "This swap bounds neither the output amount nor the validity window, so a \
+                         searcher can move the pool price before and after the trade and keep the \
+                         difference"
+                            .to_string(),
                         idx + 1,
                         line.to_string(),
-                        "Add amountOutMin or similar slippage protection parameter".to_string(),
+                        "Add a `minAmountOut` parameter and revert when the output is below it; add \
+                         a `deadline` and require `block.timestamp <= deadline`"
+                            .to_string(),
                     ));
                 }
             }
@@ -2167,10 +2205,24 @@ impl AdvancedAnalyzer {
             for (idx, line) in content.lines().enumerate() {
                 if set_oracle_pattern.is_match(line) {
                     let next_lines: Vec<&str> = content.lines().skip(idx).take(5).collect();
+                    // `onlyRole(ORACLE_ADMIN_ROLE)` / an explicit `msg.sender ==` check are
+                    // access control too; recognising only onlyOwner/timelock/governance made
+                    // every AccessControl-based oracle setter a Critical.
                     let has_protection = next_lines.iter().any(|l| {
                         l.contains("onlyOwner")
+                            || l.contains("onlyAdmin")
+                            || l.contains("onlyRole")
+                            || l.contains("onlyGovernor")
+                            || l.contains("hasRole")
+                            || l.contains("_checkRole")
+                            || l.contains("_checkOwner")
                             || l.contains("timelock")
+                            || l.contains("Timelock")
                             || l.contains("governance")
+                            || l.contains("Governance")
+                            || l.contains("require(msg.sender")
+                            || l.contains("msg.sender ==")
+                            || l.contains("msg.sender !=")
                     });
 
                     if !has_protection {
@@ -2432,29 +2484,12 @@ impl AdvancedAnalyzer {
     fn detect_mev_exploitation_patterns(&self, content: &str) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
 
-        // Swap functions without slippage AND deadline protection
-        let swap_pattern = re!(r"function\s+swap\w*\([^)]*\)");
-
-        for (idx, line) in content.lines().enumerate() {
-            if swap_pattern.is_match(line) {
-                let has_slippage = line.contains("minAmount")
-                    || line.contains("amountOutMin")
-                    || line.contains("slippage");
-                let has_deadline = line.contains("deadline");
-
-                if !has_slippage || !has_deadline {
-                    vulnerabilities.push(Vulnerability::high_confidence(
-                        VulnerabilitySeverity::Critical,
-                        VulnerabilityCategory::MEVExploitable,
-                        "MEV Sandwich Attack Vulnerability".to_string(),
-                        "Swap without slippage+deadline protection - vulnerable to $675M MEV attack surface".to_string(),
-                        idx + 1,
-                        line.to_string(),
-                        "Add both minAmountOut AND deadline parameters, verify deadline <= block.timestamp".to_string(),
-                    ));
-                }
-            }
-        }
+        // REMOVED (duplicate): the swap branch here reported MEVExploitable/Critical on the
+        // very line detect_slippage_issues reports FrontRunning/High for, so every
+        // unprotected swap produced two findings with the same meaning (and `swapOwner`
+        // produced both plus a Medium). detect_slippage_issues owns the sandwich claim;
+        // the min-out-only and deadline-only gaps are reported by
+        // MissingSlippageProtection / MissingSwapDeadline.
 
         // Public liquidation functions (MEV hotspot)
         let liquidate_pattern = re!(r"function\s+liquidate\w*\([^)]*\)\s+(external|public)");
@@ -2491,25 +2526,33 @@ impl AdvancedAnalyzer {
     fn detect_precision_attack_patterns(&self, content: &str) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
 
-        // Mixing different decimal precisions (Aevo pattern)
-        let decimal_1e18 = re!(r"1e18|10\s*\*\*\s*18");
-        let decimal_1e8 = re!(r"1e8|10\s*\*\*\s*8");
-
-        let has_1e18 = decimal_1e18.is_match(content);
-        let has_1e8 = decimal_1e8.is_match(content);
-
-        if has_1e18 && has_1e8 {
-            vulnerabilities.push(Vulnerability::high_confidence(
-                VulnerabilitySeverity::Critical,
-                VulnerabilityCategory::DecimalPrecisionMismatch,
-                "CRITICAL: Mixed Decimal Precision (Aevo Pattern)".to_string(),
-                "Contract mixes 1e18 and 1e8 decimals - exact Aevo $2.7M exploit pattern"
-                    .to_string(),
-                1,
-                "Multiple decimal standards detected".to_string(),
-                "Normalize ALL values to single precision (preferably 1e18) before any operations"
-                    .to_string(),
-            ));
+        // Mixing different decimal precisions (Aevo pattern).
+        //
+        // Co-presence of `1e18` and `1e8` ANYWHERE in the file was reported as a Critical, at
+        // line 1, with no code to point at: a correct Chainlink conversion
+        // (`answer * 1e18 / 1e8`) and two unrelated contracts in one file both triggered it.
+        // A scale conversion is multiplicative; the bug is combining two scales ADDITIVELY.
+        // Report that, on the line that does it.
+        let mixed_scale_add = re!(
+            r"(?:1e18\b|10\s*\*\*\s*18\b)[^;]*[+\-][^;]*(?:1e8\b|10\s*\*\*\s*8\b)|(?:1e8\b|10\s*\*\*\s*8\b)[^;]*[+\-][^;]*(?:1e18\b|10\s*\*\*\s*18\b)"
+        );
+        for (idx, line) in content.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            if mixed_scale_add.is_match(line) {
+                vulnerabilities.push(Vulnerability::high_confidence(
+                    VulnerabilitySeverity::High,
+                    VulnerabilityCategory::DecimalPrecisionMismatch,
+                    "Mixed Decimal Precision (Aevo Pattern)".to_string(),
+                    "An 18-decimal and an 8-decimal quantity are added/subtracted in the same expression, so one side is off by 10^10 - the Aevo $2.7M exploit pattern"
+                        .to_string(),
+                    idx + 1,
+                    line.trim().to_string(),
+                    "Scale both operands to one precision (multiply the 8-decimal value by 1e10) before combining them"
+                        .to_string(),
+                ));
+            }
         }
 
         // Division before multiplication in pricing (precision loss)
@@ -2610,40 +2653,126 @@ impl AdvancedAnalyzer {
     fn detect_flash_loan_patterns(&self, content: &str) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
 
-        // Check for flash loan callback without proper validation
+        // Flash-loan callbacks, and the POSITION of the initiator parameter in each
+        // standard's signature. The previous version required the literal parameter name
+        // `initiator`, so Uniswap's `uniswapV2Call(address sender, ...)` guarded with
+        // `require(sender == address(this))` was still reported Critical; it also missed
+        // `uniswapV3FlashCallback` entirely and demanded an initiator check from standards
+        // that do not pass one (Uniswap V3, Balancer), where the caller check is the whole
+        // defence.
+        //
+        //   ERC-3156  onFlashLoan(address initiator, address token, uint256 amount, ...)
+        //   Aave v3   executeOperation(address[] assets, uint256[] amounts,
+        //                              uint256[] premiums, address initiator, bytes params)
+        //   UniV2     uniswapV2Call(address sender, uint amount0, uint amount1, bytes data)
+        //   UniV3     uniswapV3FlashCallback(uint256 fee0, uint256 fee1, bytes data)  -- none
+        //   Balancer  receiveFlashLoan(IERC20[], uint256[], uint256[], bytes)          -- none
+        const FLASH_CALLBACKS: &[(&str, Option<usize>)] = &[
+            ("onFlashLoan", Some(0)),
+            ("executeOperation", Some(3)),
+            ("uniswapV2Call", Some(0)),
+            ("pancakeCall", Some(0)),
+            ("uniswapV3FlashCallback", None),
+            ("receiveFlashLoan", None),
+        ];
         let callback_pattern = re!(
-            r"function\s+(executeOperation|onFlashLoan|uniswapV\d+Call|pancakeCall)\s*\([^)]*\)"
+            r"function\s+(executeOperation|onFlashLoan|uniswapV2Call|uniswapV3FlashCallback|pancakeCall|receiveFlashLoan)\s*\("
         );
+        let lines: Vec<&str> = content.lines().collect();
 
-        for (idx, line) in content.lines().enumerate() {
-            if callback_pattern.is_match(line) {
-                let func_body: Vec<&str> = content.lines().skip(idx).take(30).collect();
+        for (idx, line) in lines.iter().enumerate() {
+            let Some(caps) = callback_pattern.captures(line) else {
+                continue;
+            };
+            let name = caps.get(1).map_or("", |m| m.as_str());
 
-                // Check for initiator validation
-                let has_initiator_check = func_body.iter().any(|l| {
-                    l.contains("initiator")
-                        && (l.contains("require") || l.contains("==") || l.contains("if"))
+            // The signature may wrap over several lines; collect up to the closing paren.
+            let sig_end = (idx + 8).min(lines.len());
+            let signature = lines[idx..sig_end].join(" ");
+            let Some(open) = signature.find('(') else {
+                continue;
+            };
+            let Some(close_rel) = signature[open..].find(')') else {
+                continue;
+            };
+            let params_src = &signature[open + 1..open + close_rel];
+            // An interface prototype has no body in which a check could be missing. Decide on
+            // the text between the closing paren and whichever comes FIRST: a `;` (prototype)
+            // or a `{` (body). Testing only for "contains a `{` somewhere in the window" let
+            // the `{` of an unrelated later declaration rescue a prototype.
+            let after_params = &signature[open + close_rel..];
+            let semi = after_params.find(';');
+            let brace = after_params.find('{');
+            let has_body = match (brace, semi) {
+                (Some(b), Some(s)) => b < s,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if !has_body {
+                continue;
+            }
+
+            let initiator_index = FLASH_CALLBACKS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .and_then(|(_, i)| *i);
+            let params: Vec<&str> = params_src.split(',').map(str::trim).collect();
+            let initiator_name = initiator_index
+                .and_then(|i| params.get(i))
+                .and_then(|p| p.split_whitespace().last());
+
+            let body_end = (idx + 30).min(lines.len());
+            let func_body = &lines[idx..body_end];
+
+            // The caller check is what every one of these standards relies on.
+            let has_sender_check = func_body
+                .iter()
+                .any(|l| l.contains("msg.sender") && (l.contains("==") || l.contains("!=")))
+                || func_body.iter().any(|l| {
+                    l.contains("verifyCallback")
+                        || l.contains("onlyPool")
+                        || l.contains("onlyVault")
+                        || l.contains("_checkCaller")
                 });
 
-                // Check for msg.sender validation (lending pool)
-                let has_sender_check = func_body.iter().any(|l| {
-                    l.contains("msg.sender")
-                        && (l.contains("POOL")
-                            || l.contains("lendingPool")
-                            || l.contains("require"))
-                });
-
-                if !has_initiator_check || !has_sender_check {
-                    vulnerabilities.push(Vulnerability::high_confidence(
-                        VulnerabilitySeverity::Critical,
-                        VulnerabilityCategory::FlashLoanAttack,
-                        "Flash Loan Callback Missing Validation".to_string(),
-                        "Flash loan callback lacks proper initiator/sender validation - enables arbitrary calls".to_string(),
-                        idx + 1,
-                        line.to_string(),
-                        "Add: require(msg.sender == POOL); require(initiator == address(this));".to_string(),
-                    ));
+            // The initiator check uses the ACTUAL parameter name at the standard's position.
+            // `msg.sender` is stripped first: Uniswap names the initiator `sender`, and a plain
+            // `contains("sender")` was satisfied by the CALLER check `require(msg.sender == pair)`
+            // -- two different checks, so accepting one for the other hid the missing one.
+            let has_initiator_check = match initiator_name {
+                None => true, // this standard passes no initiator: nothing to check
+                Some(param) => {
+                    let Some(param_cmp) = cached_regex(&format!(
+                        r"\b{0}\b\s*(?:==|!=)|(?:==|!=)\s*{0}\b|(?:require|assert)\s*\([^;]*\b{0}\b",
+                        regex::escape(param)
+                    )) else {
+                        continue;
+                    };
+                    func_body
+                        .iter()
+                        .skip(1)
+                        .any(|l| param_cmp.is_match(&l.replace("msg.sender", "@caller@")))
                 }
+            };
+
+            if !has_sender_check || !has_initiator_check {
+                let what = if !has_sender_check {
+                    "does not verify that msg.sender is the lending pool/pair that granted the loan"
+                } else {
+                    "does not verify the loan initiator, so anyone can trigger the callback \
+                     through the pool and make this contract act on a loan it never asked for"
+                };
+                vulnerabilities.push(Vulnerability::high_confidence(
+                    VulnerabilitySeverity::Critical,
+                    VulnerabilityCategory::FlashLoanAttack,
+                    "Flash Loan Callback Missing Initiator Check".to_string(),
+                    format!("The {name}() flash-loan callback {what}."),
+                    idx + 1,
+                    line.to_string(),
+                    "Add `require(msg.sender == <pool/pair/vault>)`, and -- for the standards that \
+                     pass one -- `require(<initiator parameter> == address(this))`."
+                        .to_string(),
+                ));
             }
         }
 
@@ -3764,18 +3893,14 @@ impl AdvancedAnalyzer {
                     ));
                 }
 
-                // Check for metamorphic pattern (selfdestruct + create2 reuse)
-                if content.contains("selfdestruct") || content.contains("SELFDESTRUCT") {
-                    vulnerabilities.push(Vulnerability::high_confidence(
-                        VulnerabilitySeverity::Critical,
-                        VulnerabilityCategory::LogicError,
-                        "CRITICAL: Metamorphic Contract Pattern".to_string(),
-                        "CREATE2 with selfdestruct enables metamorphic contracts - code can change at same address".to_string(),
-                        idx + 1,
-                        line.to_string(),
-                        "Verify contract code hash before interacting, avoid selfdestruct in CREATE2 contracts".to_string(),
-                    ));
-                }
+                // REMOVED: "CRITICAL: Metamorphic Contract Pattern" (CREATE2 + selfdestruct).
+                // Since EIP-6780 (Cancun, live on mainnet) `selfdestruct` no longer deletes
+                // the account's code unless it runs in the same transaction that created the
+                // contract, so the CREATE2 slot cannot be redeployed with different code.
+                // The metamorphic trick is dead on every post-Cancun chain, and the rule was
+                // reporting Critical under pragmas (`^0.8.25`) that cannot even target a
+                // pre-Cancun EVM. Pre-Cancun selfdestruct concerns are reported by
+                // "Deprecated selfdestruct Usage (EIP-6780)".
             }
         }
 
@@ -3837,20 +3962,20 @@ impl AdvancedAnalyzer {
                     .take(25)
                     .collect();
 
-                // Check for leaf construction with multiple values
-                let leaf_construction = func_body
+                // The binding has to be judged ON THE LEAF, not anywhere in a 25-line window,
+                // and the claimant is not always spelled `msg.sender`/`_account`: the
+                // canonical Uniswap MerkleDistributor hashes
+                // `keccak256(abi.encodePacked(index, account, amount))`, which IS bound to an
+                // address and used to be reported Critical.
+                let leaf_line = func_body
                     .iter()
-                    .any(|l| l.contains("keccak256") && l.contains("abi.encode"));
+                    .find(|l| l.contains("keccak256") && l.contains("abi.encode"));
+                let addr_binding_re = re!(
+                    r"(?i)\bmsg\.sender\b|\b_?(?:account|claimer|claimant|user|recipient|receiver|beneficiary|owner|holder|to|addr|address)\b"
+                );
+                let includes_sender = leaf_line.is_some_and(|l| addr_binding_re.is_match(l));
 
-                // Check if leaf includes sender/claimer
-                let includes_sender = func_body.iter().any(|l| {
-                    l.contains("msg.sender")
-                        || l.contains("_claimer")
-                        || l.contains("_account")
-                        || l.contains("_user")
-                });
-
-                if leaf_construction && !includes_sender {
+                if leaf_line.is_some() && !includes_sender {
                     vulnerabilities.push(Vulnerability::high_confidence(
                         VulnerabilitySeverity::Critical,
                         VulnerabilityCategory::AccessControl,
@@ -3918,16 +4043,35 @@ impl AdvancedAnalyzer {
                     }
                     let func_body: Vec<&str> = content.lines().skip(idx).take(20).collect();
 
+                    // Accept the BITMAP idiom as well. The canonical Uniswap
+                    // MerkleDistributor tracks claims with `isClaimed(index)` /
+                    // `_setClaimed(index)` over a `claimedBitMap`, never with a
+                    // `claimed[..] = true` mapping, so both halves of this check used to fail
+                    // on correct code and every such distributor was reported Critical.
                     let has_claimed_check = func_body.iter().any(|l| {
                         l.contains("claimed[")
                             || l.contains("hasClaimed[")
                             || l.contains("used[")
                             || l.contains("redeemed[")
+                            || l.contains("consumed[")
+                            || l.contains("nullifier")
+                            || l.contains("isClaimed(")
+                            || l.contains("isRedeemed(")
+                            || l.contains("claimedBitMap")
                     });
 
                     let has_claimed_update = func_body.iter().any(|l| {
-                        (l.contains("claimed[") || l.contains("hasClaimed["))
-                            && l.contains("= true")
+                        ((l.contains("claimed[")
+                            || l.contains("hasClaimed[")
+                            || l.contains("used[")
+                            || l.contains("redeemed[")
+                            || l.contains("consumed[")
+                            || l.contains("nullifier"))
+                            && (l.contains("= true") || l.contains("|=")))
+                            || l.contains("_setClaimed(")
+                            || l.contains("_setRedeemed(")
+                            || l.contains("_markClaimed(")
+                            || l.contains("claimedBitMap[")
                     });
 
                     if !has_claimed_check || !has_claimed_update {
@@ -3982,16 +4126,33 @@ impl AdvancedAnalyzer {
             || content.contains("Sequencer")
             || content.contains("L2_SEQUENCER");
 
-        if uses_chainlink && !is_l2_aware {
+        // A sequencer uptime feed only exists on an L2 rollup. Reporting "L2 Sequencer Uptime
+        // Not Checked" on every Chainlink consumer -- including L1-only contracts and the
+        // `AggregatorV3Interface` declaration itself -- was an unconditional Critical on a
+        // risk that may not apply to the deployment at all. Require evidence that this code
+        // targets an L2.
+        let l2_context_re = re!(
+            r"(?i)\barbitrum\b|\boptimism\b|\bArbSys\b|\bOVM_|\bL1Block\b|\bzk[sS]ync\b|\bscroll\b|\bblast\b|\bmetis\b|\bbase[ _-]?(?:mainnet|goerli|sepolia|chain)\b|\bL2\b|\b(?:42161|421614|8453|84532|534352)\b|sequencerUptimeFeed"
+        );
+        let targets_l2 = l2_context_re.is_match(content);
+
+        if uses_chainlink && !is_l2_aware && targets_l2 {
             // Look for price feed usage without sequencer check
             let price_pattern = re!(r"latestRoundData\s*\(\s*\)");
 
             for (idx, line) in content.lines().enumerate() {
+                // An interface prototype (`function latestRoundData() external view returns
+                // (...);`) is a declaration, not a call site: there is no body in which a
+                // sequencer check could be missing.
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("function ") {
+                    continue;
+                }
                 if price_pattern.is_match(line) {
                     vulnerabilities.push(Vulnerability::high_confidence(
-                        VulnerabilitySeverity::Critical,
+                        VulnerabilitySeverity::High,
                         VulnerabilityCategory::L2SequencerDowntime,
-                        "CRITICAL: L2 Sequencer Uptime Not Checked".to_string(),
+                        "L2 Sequencer Uptime Not Checked".to_string(),
                         "Chainlink price feed used without L2 sequencer uptime check. During sequencer downtime, stale prices can be exploited for liquidations.".to_string(),
                         idx + 1,
                         line.to_string(),
@@ -4707,9 +4868,10 @@ impl AdvancedAnalyzer {
             "repay",
             "liquidate",
         ];
-        let is_defi = defi_operations
-            .iter()
-            .any(|op| content.to_lowercase().contains(op));
+        // `content.to_lowercase()` inside the closure allocated a fresh lowercase COPY OF THE
+        // WHOLE FILE for every one of the eight probes (and did so on every scanned file).
+        let content_lower = content.to_lowercase();
+        let is_defi = defi_operations.iter().any(|op| content_lower.contains(op));
 
         if !is_defi {
             return vulnerabilities;
@@ -5316,7 +5478,10 @@ impl AdvancedAnalyzer {
                 vulns.push(Vulnerability::high_confidence(
                     VulnerabilitySeverity::High,
                     VulnerabilityCategory::TxOriginAuth,
-                    "tx.origin Used for Authorization".to_string(),
+                    // Title kept aligned with the (now deleted) regex rules so downstream
+                    // filters and tests keep recognising the finding: `tx.origin` used for
+                    // authorization is reported here ONCE, by this detector.
+                    "tx.origin Authentication (Phishing Risk)".to_string(),
                     "Authorization is based on tx.origin, which is the original external \
                      account of the whole transaction. A malicious contract the victim is \
                      tricked into calling can forward the call to this contract while \
@@ -5996,7 +6161,12 @@ impl AdvancedAnalyzer {
                 }
 
                 let escaped_var = regex::escape(liability_var);
-                let write_re = Regex::new(&format!(r"\b{escaped_var}\b\s*(?:\+=|-=|=)")).unwrap();
+                // Per-variable pattern: memoised (see `cached_regex`) instead of recompiled
+                // for every candidate liability variable of every slashing function.
+                let Some(write_re) = cached_regex(&format!(r"\b{escaped_var}\b\s*(?:\+=|-=|=)"))
+                else {
+                    continue;
+                };
                 let has_liability_writer = functions.iter().any(|func| {
                     if func.name == "totalAssets" || func.name == slash_fn.name {
                         return false;
@@ -6052,19 +6222,25 @@ impl AdvancedAnalyzer {
             return vulns;
         }
 
+        // Only LEFT shifts: `x >> n` discards low bits and cannot overflow, so half of what
+        // this rule used to match ("Bit-shifts bypass Solidity 0.8+ overflow checks", per its
+        // own description) was not an overflow at all. The Cetus bug was `<<`.
         let clmm_shift_re = re!(
-            r"(?i)((sqrt|price|liquidity|tick|ratio|amount)\w*.*(<<|>>)\s*\d+|(<<|>>)\s*\d+.*(sqrt|price|liquidity|tick|ratio|amount)\w*)"
+            r"(?i)((sqrt|price|liquidity|tick|ratio|amount)\w*.*<<\s*\w+|<<\s*\w+.*(sqrt|price|liquidity|tick|ratio|amount)\w*)"
         );
+        // Single pass instead of re-joining the whole prefix for every matched line (which
+        // made the detector quadratic in file size).
+        let mut unchecked_seen = false;
+        let has_safe_math = content.contains("SafeMath");
         for (idx, line) in content.lines().enumerate() {
+            if line.contains("unchecked {") || line.contains("unchecked{") {
+                unchecked_seen = true;
+            }
             if line.trim().starts_with("//") {
                 continue;
             }
             if clmm_shift_re.is_match(line) {
-                let is_in_unchecked = {
-                    let before: String =
-                        content.lines().take(idx + 1).collect::<Vec<_>>().join("\n");
-                    before.matches("unchecked {").count() + before.matches("unchecked{").count() > 0
-                };
+                let is_in_unchecked = unchecked_seen;
                 let line_lower = line.to_lowercase();
                 let is_math_context = line_lower.contains("sqrt")
                     || line_lower.contains("price")
@@ -6072,19 +6248,22 @@ impl AdvancedAnalyzer {
                     || line_lower.contains("tick")
                     || line_lower.contains("amount")
                     || line_lower.contains("ratio");
-                if is_math_context && (is_in_unchecked || !content.contains("SafeMath")) {
+                if is_math_context && (is_in_unchecked || !has_safe_math) {
                     vulns.push(Vulnerability::high_confidence(
                         VulnerabilitySeverity::Critical,
                         VulnerabilityCategory::CLMMMathOverflow,
                         "Unchecked Arithmetic in CLMM Tick/Price Math".to_string(),
-                        "Bit-shift operation on price/liquidity/tick math without overflow validation. \
-                         Bit-shifts bypass Solidity 0.8+ overflow checks. An attacker can pass extreme \
-                         values causing silent overflow. Real-world: Cetus $223M exploit.".to_string(),
+                        "Left shift on price/liquidity/tick math without an upper-bound check. A \
+                         left shift truncates the high bits silently -- Solidity 0.8+ checked \
+                         arithmetic does not cover shifts -- so an attacker can pass an extreme \
+                         value and wrap the result. Real-world: Cetus $223M exploit."
+                            .to_string(),
                         idx + 1,
                         line.trim().to_string(),
                         "Add explicit bounds checking before bit-shift operations: \
                          require(value <= type(uint128).max) before shifting. Use OpenZeppelin's \
-                         Math.mulDiv for safe fixed-point math.".to_string(),
+                         Math.mulDiv for safe fixed-point math."
+                            .to_string(),
                     ));
                 }
             }
@@ -6110,21 +6289,58 @@ impl AdvancedAnalyzer {
                 brace_depth += line.matches('{').count() as i32;
                 brace_depth -= line.matches('}').count() as i32;
                 if brace_depth <= 0 && idx > func_start {
-                    let func_body: String = lines[func_start..=idx].join("\n");
-                    let has_mul_down =
-                        func_body.contains("mulDown") || func_body.contains("mulDivDown");
-                    let has_div_up = func_body.contains("divUp") || func_body.contains("mulDivUp");
-                    let has_mul_up = func_body.contains("mulUp") || func_body.contains("mulDivUp");
-                    let has_div_down =
-                        func_body.contains("divDown") || func_body.contains("mulDivDown");
-                    if (has_mul_down && has_div_up) || (has_mul_up && has_div_down) {
+                    // "Some rounding-down and some rounding-up helper appears somewhere in
+                    // this function" is not a finding: a vault that pays the user
+                    // `mulDivDown` and charges a fee `mulDivUp` is rounding in the
+                    // protocol's favour on BOTH, which is exactly right. The bug is rounding
+                    // the SAME quantity in two directions, so require either
+                    //   (a) one statement that mixes both directions, or
+                    //   (b) two statements assigning the same variable with opposite ones.
+                    let lhs_re = re!(r"(?:^|[\s({,])([A-Za-z_]\w*)\s*(?:=[^=]|\+=|-=)");
+                    let mut down_targets: Vec<&str> = Vec::new();
+                    let mut up_targets: Vec<&str> = Vec::new();
+                    let mut same_statement_mix = false;
+                    for body_line in &lines[func_start..=idx] {
+                        let rounds_down = body_line.contains("mulDown")
+                            || body_line.contains("divDown")
+                            || body_line.contains("mulDivDown")
+                            || body_line.contains("roundDown");
+                        let rounds_up = body_line.contains("mulUp")
+                            || body_line.contains("divUp")
+                            || body_line.contains("mulDivUp")
+                            || body_line.contains("roundUp");
+                        if !rounds_down && !rounds_up {
+                            continue;
+                        }
+                        if rounds_down && rounds_up {
+                            same_statement_mix = true;
+                            break;
+                        }
+                        // Track which quantity each direction is applied to.
+                        let target = lhs_re
+                            .captures(body_line)
+                            .and_then(|c| c.get(1))
+                            .map(|m| m.as_str())
+                            .unwrap_or("<return>");
+                        if rounds_down {
+                            down_targets.push(target);
+                        } else {
+                            up_targets.push(target);
+                        }
+                    }
+                    let same_quantity_both_ways = down_targets
+                        .iter()
+                        .any(|d| up_targets.iter().any(|u| u == d));
+                    if same_statement_mix || same_quantity_both_ways {
                         vulns.push(Vulnerability::high_confidence(
                             VulnerabilitySeverity::Critical,
                             VulnerabilityCategory::InconsistentRounding,
                             "Inconsistent Rounding Direction in Same Function".to_string(),
-                            "Function mixes rounding directions (mulDown with divUp, or mulUp with divDown). \
-                             This creates an exploitable rounding error that compounds on each operation. \
-                             Real-world: Balancer $128M exploit.".to_string(),
+                            "The SAME quantity is rounded in both directions (a down-rounding and \
+                             an up-rounding helper applied to one variable, or mixed inside one \
+                             expression). The two results disagree by one wei, and the \
+                             discrepancy can be harvested in a loop. Real-world: Balancer $128M \
+                             exploit.".to_string(),
                             func_start + 1,
                             lines[func_start].trim().to_string(),
                             "Use consistent rounding direction: round DOWN for amounts leaving the protocol \
@@ -6279,7 +6495,26 @@ impl AdvancedAnalyzer {
 
     fn detect_iscontract_post_pectra(&self, content: &str) -> Vec<Vulnerability> {
         let mut vulns = Vec::new();
-        let iscontract_re = re!(r"(extcodesize|isContract|\.code\.length)\s*");
+        // What matters is the DIRECTION of the check, not merely that a code size is read.
+        //
+        //   `if (target.code.length == 0) revert AddressEmptyCode(target);`  (OZ `Address`)
+        //       asks "does this callee EXIST?". Correct, and untouched by EIP-7702.
+        //   `require(x.code.length == 0, "EOAs only")` / `require(!isContract(x))`
+        //       asks "is this NOT a contract?". That is the assumption 7702 delegation breaks.
+        //
+        // Matching any `.code.length` reported the first form too (11 findings across
+        // OpenZeppelin, all of them the benign existence check).
+        let iscontract_re = re!(r"extcodesize\s*\(|isContract\s*\(|\.\s*code\.length");
+        // "No code allowed" -- the gate EIP-7702 invalidates.
+        let deny_contracts_require = re!(
+            r"(?:require|assert)\s*\([^;]*(?:\.\s*code\.length|extcodesize\s*\([^)]*\))\s*(?:==|<=)\s*0"
+        );
+        let deny_contracts_helper = re!(r"!\s*isContract\s*\(|isContract\s*\([^)]*\)\s*==\s*false");
+        // `if (x.code.length > 0) revert` -- also a deny gate, but the revert may be on the
+        // next line, so it is checked against the local context below.
+        let deny_contracts_if = re!(
+            r"if\s*\([^;]*(?:\.\s*code\.length|extcodesize\s*\([^)]*\))\s*(?:>|!=)\s*0|(?:require|assert)\s*\(\s*!\s*[\w.]*\s*(?:\.\s*code\.length|extcodesize)"
+        );
         let auth_like_patterns = [
             "function onlyeoa",
             "function onlyhuman",
@@ -6307,17 +6542,18 @@ impl AdvancedAnalyzer {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let context_lower = context.to_lowercase();
-                let is_access_control = context.contains("require")
-                    || context.contains("if")
-                    || context.contains("revert")
-                    || context.contains("assert")
-                    || auth_like_patterns
-                        .iter()
-                        .any(|pattern| context_lower.contains(pattern));
                 if line.contains("function isContract") {
                     continue;
                 }
-                if is_access_control {
+                // Only a "this must NOT be a contract" gate is affected by EIP-7702.
+                let denies_contracts = deny_contracts_require.is_match(line)
+                    || deny_contracts_helper.is_match(line)
+                    || (deny_contracts_if.is_match(line)
+                        && (context.contains("revert") || context.contains("require(false")))
+                    || auth_like_patterns
+                        .iter()
+                        .any(|pattern| context_lower.contains(pattern));
+                if denies_contracts {
                     vulns.push(Vulnerability::new(
                         VulnerabilitySeverity::Medium,
                         VulnerabilityCategory::IsContractPostPectra,
@@ -6355,7 +6591,20 @@ impl AdvancedAnalyzer {
                         || body.contains("msg.value -")
                         || body.contains("ethUsed")
                         || body.contains("_refund");
-                    if !has_value_tracking && !body.contains("payable") {
+                    // The `payable` test was INVERTED: it fired only when the multicall is
+                    // NOT payable, i.e. when `msg.value` is always zero and the bug it
+                    // describes ("every iteration sees the full value") cannot exist. A
+                    // non-payable multicall is the SAFE case. Require `payable` on the
+                    // declaration (it may wrap onto one of the next few lines) instead.
+                    let sig_end = (idx + 4).min(content.lines().count());
+                    let signature: String = content
+                        .lines()
+                        .skip(idx)
+                        .take(sig_end - idx)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let is_payable = signature.contains("payable");
+                    if !has_value_tracking && is_payable {
                         vulns.push(Vulnerability::new(
                             VulnerabilitySeverity::High,
                             VulnerabilityCategory::UnsafeMulticallDelegatecall,

@@ -237,7 +237,7 @@ fn generate_attack_path(vuln: &Vulnerability, content: &str) -> Option<String> {
              2. Attacker DDoSes / isolates that DVN's RPC nodes so honest verification stalls\n\
              3. Attacker feeds the isolated verifier a forged cross-chain message\n\
              4. The single DVN attests the forged message as valid\n\
-             5. {contract_name} releases/mints funds to the attacker (Kelp DAO, $293M, 2026-04)"
+             5. {contract_name} releases/mints funds to the attacker (Kelp DAO, $293M, 2025-11)"
         )),
         VulnerabilityCategory::EIP7702DelegateStorageCollision => Some(format!(
             "1. User's EOA delegates (EIP-7702) to {contract_name}, which uses raw slot-0 storage\n\
