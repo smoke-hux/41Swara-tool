@@ -42,8 +42,12 @@ type ParsedLine<'a> = (usize, &'a str);
 struct MatchSite<'a, 'src> {
     /// The text the rule actually matched against (comment-stripped for single-line rules).
     line: &'a str,
-    /// The whole file, unmodified.
-    full_content: &'a str,
+    /// The whole file with comments and string contents blanked out, line numbers
+    /// preserved (`parser::strip_comments`). EVERY "is this mitigated?" judgement in the
+    /// layer-1 filter reads this, never the raw source: prose in a comment claiming
+    /// `ERC1967` / `_disableInitializers()` / `SafeCast` / "this contract is Tested" used
+    /// to silence real Critical findings, which made a clean report one comment away.
+    code_content: &'a str,
     /// Every parsed line of the file, as `(line_number, text)`.
     lines: &'a [ParsedLine<'src>],
     /// Zero-based index of `line` within `lines`.
@@ -282,6 +286,10 @@ struct ScanContext {
     uses_solidity_0_8_plus: bool,
     uses_safe_signature_library: bool,
     known_modifiers: Vec<String>,
+    /// Modifier names KNOWN NOT to restrict the caller: declared in this file (or in the
+    /// resolved chain) with no caller check in the body. A name alone is never authorization
+    /// when its definition is in reach and says otherwise -- `modifier onlyOwner() { _; }`.
+    non_access_modifiers: Vec<String>,
     /// Cross-file inheritance facts for this file. `None` when the scan came from
     /// `scan_content` (no path to resolve against), in which case the single-file
     /// heuristics apply unchanged.
@@ -313,13 +321,6 @@ static MASTER_RULES: Lazy<Vec<VulnerabilityRule>> = Lazy::new(|| {
     rules
 });
 
-/// Matches a contract that inherits a recognised test base contract. Word-boundaried
-/// so `is Testable` / `is TestHelper` do not count as a test harness.
-static TEST_BASE_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"\bcontract\s+\w+\s+is\s+[^{;]*\b(?:Test|DSTest|StdCheats|StdAssertions|Script)\b")
-        .unwrap()
-});
-
 static RE_INTERFACE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^\s*interface\s+\w+").expect("invalid interface regex"));
 static RE_CONTRACT: Lazy<Regex> = Lazy::new(|| {
@@ -334,8 +335,6 @@ static RE_SOLIDITY_08: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"pragma\s+solidity\s*[\^>=<]*\s*0\.([89]|[1-9]\d+)\.")
         .expect("invalid version regex")
 });
-static RE_MODIFIER: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"modifier\s+(\w+)").expect("invalid modifier regex"));
 static RE_STATE_MOD: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(\w+\s*=\s*[^=]|\w+\[[^\]]*\]\s*=|\+\+|--|\.\s*push\s*\(|delete\s+)")
         .expect("invalid state mod regex")
@@ -391,11 +390,11 @@ static RE_TYPED_LOCAL_DECL: Lazy<Regex> = Lazy::new(|| {
 /// source to find it.
 fn local_index<'a>(
     scan_context: &'a ScanContext,
-    full_content: &str,
+    code_content: &str,
 ) -> &'a crate::false_positive_filter::SourceIndex {
     scan_context
         .index
-        .get_or_init(|| crate::false_positive_filter::SourceIndex::for_source(full_content))
+        .get_or_init(|| crate::false_positive_filter::SourceIndex::for_source(code_content))
 }
 
 /// Does this RAW source line declare a function, constructor, modifier, receive or
@@ -554,17 +553,6 @@ impl ContractScanner {
         crate::parser::strip_comments(content)
     }
 
-    /// Check if the given line index is a single-line comment (// or * or /*).
-    fn is_in_comment(&self, lines: &[ParsedLine<'_>], line_idx: usize) -> bool {
-        if line_idx >= lines.len() {
-            return false;
-        }
-        let line = lines[line_idx].1;
-        line.trim().starts_with("//")
-            || line.trim().starts_with("*")
-            || line.trim().starts_with("/*")
-    }
-
     /// Check if the contract uses a reentrancy guard (OZ ReentrancyGuard or custom lock).
     fn has_reentrancy_guard(&self, content: &str) -> bool {
         content.contains("ReentrancyGuard")
@@ -607,20 +595,13 @@ impl ContractScanner {
     /// mock or helper *declared alongside* production code no longer disables scanning —
     /// findings inside such a contract are suppressed per-contract by the false-positive
     /// filter instead, which is where that decision belongs.
-    fn is_test_contract(&self, content: &str) -> bool {
-        // Imports that exist only in test/script harnesses.
-        if content.contains("forge-std/Test.sol")
-            || content.contains("forge-std/Script.sol")
-            || content.contains("hardhat/console.sol")
-            || content.contains("ds-test/test.sol")
-            || content.contains("truffle/Assert.sol")
-        {
-            return true;
-        }
-
-        // A contract inheriting a recognised test base. Word-boundaried so that
-        // `is Testable` and `is TestHelper` do not match.
-        TEST_BASE_RE.is_match(content)
+    ///
+    /// `code_only` must be comment-stripped source: the judgement is delegated to the ONE
+    /// shared implementation (`false_positive_filter::is_test_contract`) so that layer 1
+    /// and layer 3 can never disagree about what a test file is. Callers that pass the raw
+    /// source would let `// This contract is Tested by CI` disable ~18 analysis passes.
+    fn is_test_contract(&self, code_only: &str) -> bool {
+        crate::false_positive_filter::is_test_contract(code_only)
     }
 
     /// Check if OpenZeppelin libraries are imported (well-audited, trusted patterns).
@@ -635,17 +616,6 @@ impl ContractScanner {
     /// Check if the contract targets Solidity 0.8+ (built-in overflow/underflow protection).
     fn uses_solidity_0_8_plus(&self, content: &str) -> bool {
         RE_SOLIDITY_08.is_match(content)
-    }
-
-    /// Extract all custom modifier names defined in the contract.
-    fn extract_modifiers(&self, content: &str) -> Vec<String> {
-        // Declarations in CODE only. Run over the raw source, the prose `// Guarded:
-        // modifier on the header` declares a modifier called `on` -- and see
-        // `has_access_control_modifier` for what a two-letter modifier name then did.
-        RE_MODIFIER
-            .captures_iter(&crate::parser::strip_comments(content))
-            .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_string()))
-            .collect()
     }
 
     /// Get the full function signature spanning multiple lines (from `function` keyword to `{`).
@@ -678,7 +648,9 @@ impl ContractScanner {
         // The string heuristics below remain as the fallback for files whose bases could
         // not be resolved (dependency not vendored, no project root, etc.).
         if let Some(r) = inherited {
-            modifiers.extend_from_slice(r.modifier_names());
+            // Only the CALLER-RESTRICTING ones: this list is consumed as access-control
+            // evidence, and `modifier_names()` is every modifier in the file.
+            modifiers.extend_from_slice(r.access_modifier_names());
         }
         // OpenZeppelin Ownable → onlyOwner
         if content.contains("Ownable") || content.contains("is Ownable") {
@@ -706,9 +678,30 @@ impl ContractScanner {
             modifiers.push("initializer".to_string());
             modifiers.push("reinitializer".to_string());
         }
-        // Also include contract-defined modifiers
-        modifiers.extend(self.extract_modifiers(content));
+        // Contract-defined modifiers -- but only the ones whose body actually restricts the
+        // caller. `modifier validAddr(address a) { require(a != address(0)); _; }` is not
+        // access control, and crediting every declared modifier hid the Critical on
+        // `function setOwner(address o) external validAddr(o)`.
+        modifiers.extend(crate::false_positive_filter::caller_restricting_modifiers(
+            content,
+        ));
         modifiers
+    }
+
+    /// The modifier names whose definition is in reach and performs no caller check.
+    fn resolve_non_access_modifiers(
+        stripped: &str,
+        inherited: Option<&ResolvedFile>,
+    ) -> Vec<String> {
+        let restricting = crate::false_positive_filter::caller_restricting_modifiers(stripped);
+        let mut out: Vec<String> = crate::false_positive_filter::declared_modifier_names(stripped)
+            .into_iter()
+            .filter(|m| !restricting.contains(m))
+            .collect();
+        if let Some(r) = inherited {
+            out.extend(r.non_access_modifier_names());
+        }
+        out
     }
 
     /// Check if a function declaration line contains access control modifiers
@@ -717,6 +710,7 @@ impl ContractScanner {
         &self,
         function_line: &str,
         modifiers: &[String],
+        non_access: &[String],
         inherited: Option<&ResolvedFile>,
     ) -> bool {
         // Only the MODIFIER POSITION of the signature (after the parameter list, minus
@@ -729,17 +723,27 @@ impl ContractScanner {
         } else {
             function_line
         };
+        let tokens: Vec<&str> = function_line
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .filter(|t| !t.is_empty())
+            .collect();
+
         // Authoritative: a modifier on this signature that the resolved inheritance chain
         // classifies as caller-restricting. This is what makes `contract Vault is Ownable`
         // with `onlyOwner` stop being reported as missing access control when `Ownable`
         // lives in another file. Binary search over a sorted slice; no allocation.
         if let Some(r) = inherited {
-            for token in function_line.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
-                if !token.is_empty() && r.has_access_control_modifier(token) {
+            for token in &tokens {
+                if r.has_access_control_modifier(token) {
                     return true;
                 }
             }
         }
+        // ... and when the chain DOES define the modifier but does not classify it as a
+        // caller check, that verdict is final: a vendored `modifier onlyOwner() { _; }`
+        // authorizes nobody, however familiar its name. The name list below is a fallback
+        // for names whose definition was not resolved at all.
+        let resolved_but_not_access = |name: &str| -> bool { non_access.iter().any(|m| m == name) };
         // Check for common access control and protection modifiers
         let access_control_keywords = vec![
             "onlyOwner",
@@ -765,7 +769,7 @@ impl ContractScanner {
         ];
 
         for keyword in &access_control_keywords {
-            if function_line.contains(keyword) {
+            if tokens.contains(keyword) && !resolved_but_not_access(keyword) {
                 return true;
             }
         }
@@ -773,23 +777,23 @@ impl ContractScanner {
         // Check custom modifiers -- as whole identifiers. This was a substring test, so a
         // modifier named `on` (or `at`, `is`, `to`...) "appeared" in every signature:
         // "functi-on", "extern-al". Together with comment-derived names that made one
-        // stray sentence mark every function in a file as access-controlled.
-        let tokens: Vec<&str> = function_line
-            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-            .filter(|t| !t.is_empty())
-            .collect();
-        modifiers.iter().any(|m| tokens.contains(&m.as_str()))
+        // stray sentence mark every function in a file as access-controlled. `modifiers`
+        // holds only the caller-restricting ones (`resolve_known_modifiers`).
+        modifiers
+            .iter()
+            .any(|m| tokens.contains(&m.as_str()) && !resolved_but_not_access(m))
     }
 
     /// Check if the function body contains inline access control checks
     /// (require(msg.sender==...), if(_msgSender()!=...), _checkOwner(), etc.).
+    /// `lines` is the file already split once per scan (`ParsedLine`): splitting the whole
+    /// source again here cost one pass over the file per rule match.
     fn has_access_control_check(
         &self,
-        content: &str,
+        lines: &[ParsedLine<'_>],
         function_start: usize,
         function_end: usize,
     ) -> bool {
-        let lines: Vec<&str> = content.lines().collect();
         if function_start >= lines.len() {
             return false;
         }
@@ -818,7 +822,7 @@ impl ContractScanner {
             "tx.origin !=",
         ];
 
-        for line in lines
+        for (_, line) in lines
             .iter()
             .take(function_end.min(lines.len()))
             .skip(function_start)
@@ -897,7 +901,7 @@ impl ContractScanner {
     /// split across lines) as a comment.
     fn build_scan_context(
         &self,
-        content: &str,
+        stripped: &str,
         lines: &[ParsedLine<'_>],
         stripped_lines: &[&str],
         inherited: Option<std::sync::Arc<ResolvedFile>>,
@@ -926,18 +930,34 @@ impl ContractScanner {
             || (stripped_lines.iter().any(|l| l.contains("uint256["))
                 && stripped_lines.iter().any(|l| l.contains("private")));
 
+        // A modifier whose definition is in reach and checks no caller is subtracted from the
+        // "known modifiers" list, INCLUDING the names the base-contract heuristics below add
+        // (`Ownable` in the text => `onlyOwner`). Otherwise a vendored no-op `onlyOwner`
+        // was credited by that heuristic even after its body had been examined.
+        let non_access_modifiers =
+            Self::resolve_non_access_modifiers(stripped, inherited.as_deref());
+        let known_modifiers: Vec<String> = self
+            .resolve_known_modifiers(stripped, inherited.as_deref())
+            .into_iter()
+            .filter(|m| !non_access_modifiers.contains(m))
+            .collect();
+
+        // Every whole-file fact below is read from the COMMENT-STRIPPED view. On the raw
+        // source, a sentence in a NatSpec block ("uses SafeMath", "see SafeERC20",
+        // "nonReentrant is applied elsewhere") was enough to switch off whole rule families.
         ScanContext {
-            has_safemath: self.has_safemath(content),
+            has_safemath: self.has_safemath(stripped),
             has_storage_gap_in_code,
-            has_safe_erc20: self.has_safe_erc20(content),
+            has_safe_erc20: self.has_safe_erc20(stripped),
             // A guard reachable only through an imported base contract counts.
-            has_reentrancy_guard: self.has_reentrancy_guard(content)
+            has_reentrancy_guard: self.has_reentrancy_guard(stripped)
                 || inherited.as_ref().is_some_and(|r| r.has_reentrancy_guard()),
-            uses_openzeppelin: self.uses_openzeppelin(content),
-            uses_solidity_0_8_plus: self.uses_solidity_0_8_plus(content),
-            uses_safe_signature_library: content.contains("ECDSA.recover")
-                || content.contains("SignatureChecker"),
-            known_modifiers: self.resolve_known_modifiers(content, inherited.as_deref()),
+            uses_openzeppelin: self.uses_openzeppelin(stripped),
+            uses_solidity_0_8_plus: self.uses_solidity_0_8_plus(stripped),
+            uses_safe_signature_library: stripped.contains("ECDSA.recover")
+                || stripped.contains("SignatureChecker"),
+            known_modifiers,
+            non_access_modifiers,
             inherited,
             line_states,
             index: once_cell::unsync::OnceCell::new(),
@@ -1051,7 +1071,11 @@ impl ContractScanner {
             || s.trust_solmate.is_some()
             || s.trust_solady.is_some()
         {
-            let mut filter_config = FilterConfig::default();
+            // Layer onto the filter the scanner was BUILT with, never onto
+            // `FilterConfig::default()`: the default has `strict_mode: false`, so a config
+            // file that set any unrelated `[settings]` key silently turned off strict
+            // filtering (and any other non-default field) for the whole run.
+            let mut filter_config = self.false_positive_filter.config().clone();
             if let Some(v) = s.min_confidence {
                 filter_config.min_confidence = v;
             }
@@ -1066,6 +1090,14 @@ impl ContractScanner {
             }
             self.false_positive_filter = FalsePositiveFilter::new(filter_config);
         }
+    }
+
+    /// Is the false-positive filter running in strict mode?
+    ///
+    /// Exposed so a test can prove that layering `[settings]` from a config file does not
+    /// silently reset it (it used to, via `FilterConfig::default()`).
+    pub fn filter_is_strict(&self) -> bool {
+        self.false_positive_filter.config().strict_mode
     }
 
     /// Enable all advanced analysis features
@@ -1286,7 +1318,7 @@ impl ContractScanner {
 
         let scan_context = timed!(
             "build_scan_context",
-            self.build_scan_context(content, &lines, &stripped_lines, inherited)
+            self.build_scan_context(stripped, &lines, &stripped_lines, inherited)
         );
 
         // Extract compiler info early — used for version-aware analysis and returned in ScanResult
@@ -1306,8 +1338,9 @@ impl ContractScanner {
         // Skip pure library contracts for many vulnerability types
         let is_library = self.is_library(content);
 
-        // Note if this is a test contract (lower severity for some issues)
-        let is_test = self.is_test_contract(content);
+        // Note if this is a test contract (lower severity for some issues). Judged on the
+        // comment-stripped view: see `is_test_contract`.
+        let is_test = self.is_test_contract(stripped);
         if is_test && self.verbose {
             println!("  ℹ️  Test/mock contract detected - some checks relaxed");
         }
@@ -1485,9 +1518,14 @@ impl ContractScanner {
         // Run DeFi-specific protocol analysis (AMM, Lending, Oracle, MEV)
         if self.config.enable_defi_analysis && !is_test && !is_library {
             let defi_findings = timed!("defi_analyzer", self.defi_analyzer.analyze(stripped));
-            // Deduplicate: skip DeFi findings within 3 lines of same-category existing findings
+            // Deduplicate DeFi findings against the findings that EXIST ALREADY, snapshotted
+            // before the loop. Comparing against the growing list made the pass self-
+            // referential: the first DeFi finding of a category suppressed every other DeFi
+            // finding of that category within 3 lines -- two distinct bugs on adjacent lines
+            // of one function, and one was silently dropped.
+            let pre_defi = vulnerabilities.len();
             for df in defi_findings {
-                let is_dup = vulnerabilities.iter().any(|existing| {
+                let is_dup = vulnerabilities[..pre_defi].iter().any(|existing| {
                     existing.category == df.category
                         && (existing.line_number as i64 - df.line_number as i64).abs() <= 3
                 });
@@ -1500,9 +1538,11 @@ impl ContractScanner {
         // Run AST-based structural analysis (CFG reentrancy + taint tracking)
         if !is_test && !is_library {
             let ast_findings = timed!("ast_bridge", self.ast_bridge.analyze(content));
-            // Deduplicate AST findings against regex-based findings
+            // Deduplicate AST findings against the regex-based findings only (snapshot taken
+            // before the loop), not against each other -- see the DeFi loop above.
+            let pre_ast = vulnerabilities.len();
             for af in ast_findings {
-                let is_dup = vulnerabilities.iter().any(|existing| {
+                let is_dup = vulnerabilities[..pre_ast].iter().any(|existing| {
                     existing.category == af.category
                         && (existing.line_number as i64 - af.line_number as i64).abs() <= 3
                 });
@@ -1682,11 +1722,22 @@ impl ContractScanner {
             );
         }
 
-        // Apply enhanced false positive filtering
+        // Apply enhanced false positive filtering. The chain's verdict on non-authorizing
+        // modifier names travels with it: layer 3 must not credit `onlyOwner` when the base
+        // that defines it makes no caller check.
+        let non_access_modifiers: Vec<String> = scan_context
+            .inherited
+            .as_deref()
+            .map(|r| r.non_access_modifier_names())
+            .unwrap_or_default();
         if self.config.enable_strict_filter {
             if self.verbose {
                 let original_count = vulnerabilities.len();
-                vulnerabilities = self.false_positive_filter.filter(vulnerabilities, content);
+                vulnerabilities = self.false_positive_filter.filter_with_chain(
+                    vulnerabilities,
+                    content,
+                    &non_access_modifiers,
+                );
                 let filtered_count = vulnerabilities.len();
                 println!(
                     "  🧹 {}",
@@ -1696,7 +1747,11 @@ impl ContractScanner {
             } else {
                 vulnerabilities = timed!(
                     "fp_filter",
-                    self.false_positive_filter.filter(vulnerabilities, content)
+                    self.false_positive_filter.filter_with_chain(
+                        vulnerabilities,
+                        content,
+                        &non_access_modifiers
+                    )
                 );
             }
         }
@@ -1785,7 +1840,7 @@ impl ContractScanner {
                     Some(&rule.title),
                     MatchSite {
                         line: match_target,
-                        full_content: content,
+                        code_content: line_scan.stripped_content,
                         lines,
                         line_idx: idx,
                         scan_context,
@@ -1830,7 +1885,7 @@ impl ContractScanner {
 
         let MatchSite {
             line,
-            full_content,
+            code_content,
             lines,
             line_idx,
             scan_context,
@@ -1847,18 +1902,28 @@ impl ContractScanner {
 
         match category {
             VulnerabilityCategory::ArithmeticIssues => {
+                let title = rule_title.unwrap_or("");
+                // Two kinds of ArithmeticIssues rule are NOT claims that the compiler
+                // forgot to check an addition, and the blanket 0.8+/SafeMath/`unchecked`
+                // suppressions below made both of them dead code -- they only ever fire on
+                // exactly the input the suppression rejects:
+                //   * a rule ABOUT an `unchecked { }` block: that is where 0.8 emits no
+                //     check, so "the file is 0.8+" is the precondition, not the excuse;
+                //   * fee-on-transfer accounting: nothing about it involves overflow.
+                let about_unchecked_block = title.contains("Unchecked Arithmetic");
+                let about_fee_on_transfer = title.contains("Fee-on-Transfer");
+                let overflow_claim = !about_unchecked_block && !about_fee_on_transfer;
+
                 // FP-5: Suppress "Division by Zero" in Solidity 0.8+ (auto-reverts)
-                if let Some(title) = rule_title {
-                    if title.contains("Division by Zero") && scan_context.uses_solidity_0_8_plus {
-                        return false;
-                    }
+                if title.contains("Division by Zero") && scan_context.uses_solidity_0_8_plus {
+                    return false;
                 }
                 // Don't report if SafeMath is being used
-                if scan_context.has_safemath {
+                if scan_context.has_safemath && overflow_claim {
                     return false;
                 }
                 // Don't report in Solidity 0.8+ (has built-in overflow protection)
-                if scan_context.uses_solidity_0_8_plus {
+                if scan_context.uses_solidity_0_8_plus && overflow_claim {
                     return false;
                 }
                 // Don't report simple counter increments
@@ -1868,7 +1933,7 @@ impl ContractScanner {
                     return false;
                 }
                 // Don't report if it's inside unchecked block and we know it's intentional
-                if line.contains("unchecked") {
+                if line.contains("unchecked") && overflow_claim {
                     return false;
                 }
                 true
@@ -1915,7 +1980,9 @@ impl ContractScanner {
                 // FP-3: Suppress "Missing Zero Address Validation" if validation exists nearby
                 if let Some(title) = rule_title {
                     if title.contains("Zero Address") {
-                        let end = (line_idx + 16).min(lines.len());
+                        let end = (line_idx + 16)
+                            .min(lines.len())
+                            .min(enclosing_function_end(lines, line_idx));
                         let has_zero_check = lines[line_idx..end].iter().any(|(_, l)| {
                             l.contains("!= address(0)")
                                 || l.contains("== address(0)")
@@ -1937,6 +2004,7 @@ impl ContractScanner {
                     if self.has_access_control_modifier(
                         &full_sig,
                         &scan_context.known_modifiers,
+                        &scan_context.non_access_modifiers,
                         scan_context.inherited.as_deref(),
                     ) {
                         return false;
@@ -1948,7 +2016,7 @@ impl ContractScanner {
                     let func_end = (line_idx + 20)
                         .min(lines.len())
                         .min(enclosing_function_end(lines, line_idx));
-                    if self.has_access_control_check(full_content, line_idx, func_end) {
+                    if self.has_access_control_check(lines, line_idx, func_end) {
                         return false;
                     }
                     // The name-based rule (`function (transfer|burn|mint|set...)` with no
@@ -1978,7 +2046,7 @@ impl ContractScanner {
                         if crate::false_positive_filter::caller_scoped_authorization(
                             &text,
                             name,
-                            full_content,
+                            code_content,
                             line_idx + 1,
                         ) {
                             return false;
@@ -2007,7 +2075,9 @@ impl ContractScanner {
                 // Don't flag user-facing withdrawals that check msg.sender balance
                 // (e.g., withdraw() with balances[msg.sender] is not an admin function)
                 if line.contains("withdraw") || line.contains("transfer") {
-                    let func_end = (line_idx + 15).min(lines.len());
+                    let func_end = (line_idx + 15)
+                        .min(lines.len())
+                        .min(enclosing_function_end(lines, line_idx));
                     let func_body: String = lines[line_idx..func_end]
                         .iter()
                         .map(|(_, l)| *l)
@@ -2030,7 +2100,7 @@ impl ContractScanner {
                 // silenced every unguarded one next to it.
                 if scan_context.has_reentrancy_guard
                     && crate::false_positive_filter::has_local_reentrancy_guard(
-                        &local_index(scan_context, full_content).local_evidence(line_idx + 1),
+                        &local_index(scan_context, code_content).local_evidence(line_idx + 1),
                     )
                 {
                     return false;
@@ -2053,6 +2123,7 @@ impl ContractScanner {
                 if self.has_access_control_modifier(
                     &full_sig,
                     &scan_context.known_modifiers,
+                    &scan_context.non_access_modifiers,
                     scan_context.inherited.as_deref(),
                 ) {
                     return false;
@@ -2071,7 +2142,7 @@ impl ContractScanner {
                 // These are informational - check if intentional
                 // Don't report if variable is clearly being modified elsewhere
                 if line.contains("address")
-                    && full_content.contains(&format!(
+                    && code_content.contains(&format!(
                         "{} =",
                         line.split_whitespace().last().unwrap_or("")
                     ))
@@ -2132,8 +2203,11 @@ impl ContractScanner {
             VulnerabilityCategory::DelegateCalls => {
                 // Only report if the target is user-controlled
                 // Don't report if it's part of a proxy pattern with fixed implementation
-                if full_content.contains("_IMPLEMENTATION_SLOT") || full_content.contains("ERC1967")
-                {
+                // Scoped to the finding's own CONTRACT: a proxy declared beside a
+                // vulnerable contract, or the identifier mentioned in a comment, is not a
+                // reason to trust this `delegatecall`.
+                let scope = local_index(scan_context, code_content).contract_scope(line_idx + 1);
+                if scope.contains("_IMPLEMENTATION_SLOT") || scope.contains("ERC1967") {
                     return false;
                 }
                 true
@@ -2149,12 +2223,12 @@ impl ContractScanner {
 
             VulnerabilityCategory::PragmaIssues => {
                 // Don't report floating pragma in test files
-                if self.is_test_contract(full_content) {
+                if self.is_test_contract(code_content) {
                     return false;
                 }
                 // Interface-only files intentionally use open pragmas (>=x.y.z) so they
                 // can be imported by consumers on any compatible compiler version.
-                if self.is_interface_contract(full_content) {
+                if self.is_interface_contract(code_content) {
                     return false;
                 }
                 true
@@ -2164,11 +2238,14 @@ impl ContractScanner {
                 // Governance executors (Governor/Timelock) make arbitrary calls BY
                 // DESIGN — the protection is the proposal/vote/timelock flow, not a
                 // target whitelist. Flagging every governor as Critical is noise.
-                if (full_content.contains("proposal") || full_content.contains("Proposal"))
-                    && (full_content.contains("Governor")
-                        || full_content.contains("quorum")
-                        || full_content.contains("timelock")
-                        || full_content.contains("Timelock"))
+                // Per CONTRACT, in code: the word "proposal" in a NatSpec sentence, or a
+                // Governor declared next to this contract, is not this contract's timelock.
+                let scope = local_index(scan_context, code_content).contract_scope(line_idx + 1);
+                if (scope.contains("proposal") || scope.contains("Proposal"))
+                    && (scope.contains("Governor")
+                        || scope.contains("quorum")
+                        || scope.contains("timelock")
+                        || scope.contains("Timelock"))
                 {
                     return false;
                 }
@@ -2186,7 +2263,8 @@ impl ContractScanner {
 
             VulnerabilityCategory::UnsafeDowncast => {
                 // Don't report if SafeCast is used
-                if full_content.contains("SafeCast") || full_content.contains("safeCast") {
+                let scope = local_index(scan_context, code_content).contract_scope(line_idx + 1);
+                if scope.contains("SafeCast") || scope.contains("safeCast") {
                     return false;
                 }
                 // Don't report in pure/view functions (less risky)
@@ -2225,7 +2303,7 @@ impl ContractScanner {
 
             VulnerabilityCategory::AssemblyUsage => {
                 // FP-2: Suppress assembly in libraries
-                if self.is_library(full_content) {
+                if self.is_library(code_content) {
                     return false;
                 }
                 // FP-2: Suppress known-safe proxy/ERC-1967 assembly patterns
@@ -2238,7 +2316,9 @@ impl ContractScanner {
                     "chainid",
                 ];
                 // Check the next 10 lines for safe assembly body
-                let end = (line_idx + 10).min(lines.len());
+                let end = (line_idx + 10)
+                    .min(lines.len())
+                    .min(enclosing_function_end(lines, line_idx));
                 let assembly_body: String = lines[line_idx..end]
                     .iter()
                     .map(|(_, l)| *l)
@@ -2270,9 +2350,9 @@ impl ContractScanner {
             | VulnerabilityCategory::DepositForReentrancy => {
                 // Don't report if a reentrancy guard covers THIS match (see the Reentrancy
                 // branch): the whole-file test alone is no longer enough.
-                if self.has_reentrancy_guard(full_content)
+                if self.has_reentrancy_guard(code_content)
                     && crate::false_positive_filter::has_local_reentrancy_guard(
-                        &local_index(scan_context, full_content).local_evidence(line_idx + 1),
+                        &local_index(scan_context, code_content).local_evidence(line_idx + 1),
                     )
                 {
                     return false;
@@ -2332,9 +2412,9 @@ impl ContractScanner {
                 // mere words "UUPSUpgradeable"/"TransparentUpgradeableProxy" anywhere --
                 // which excused an empty `_authorizeUpgrade(address) internal override {}`
                 // (the canonical UUPS bug) as long as the file was otherwise well guarded.
-                if full_content.contains("_authorizeUpgrade")
+                if code_content.contains("_authorizeUpgrade")
                     && crate::false_positive_filter::authorize_upgrade_is_guarded(
-                        local_index(scan_context, full_content),
+                        local_index(scan_context, code_content),
                         line_idx + 1,
                         &scan_context.known_modifiers,
                     )
@@ -2344,8 +2424,8 @@ impl ContractScanner {
                 // The Transparent pattern keeps upgrade authority in the proxy's admin, so
                 // the proxy contract itself legitimately exposes no guarded function. Scoped
                 // to the contract that IS (or extends) the proxy, not to a file mentioning it.
-                if full_content.contains("TransparentUpgradeableProxy")
-                    && local_index(scan_context, full_content)
+                if code_content.contains("TransparentUpgradeableProxy")
+                    && local_index(scan_context, code_content)
                         .contract_scope(line_idx + 1)
                         .contains("TransparentUpgradeableProxy")
                 {
@@ -2358,6 +2438,7 @@ impl ContractScanner {
                     && self.has_access_control_modifier(
                         line,
                         &scan_context.known_modifiers,
+                        &scan_context.non_access_modifiers,
                         scan_context.inherited.as_deref(),
                     )
                 {
@@ -2367,8 +2448,10 @@ impl ContractScanner {
             }
 
             VulnerabilityCategory::MissingEmergencyStop => {
-                // Don't report if contract uses Pausable
-                if full_content.contains("Pausable") || full_content.contains("whenNotPaused") {
+                // Pausable must be THIS contract's, in code: the word in a comment, or a
+                // paused neighbour in the same file, is not an emergency stop here.
+                let scope = local_index(scan_context, code_content).contract_scope(line_idx + 1);
+                if scope.contains("Pausable") || scope.contains("whenNotPaused") {
                     return false;
                 }
                 // Don't report if function has whenNotPaused modifier
@@ -2393,7 +2476,7 @@ impl ContractScanner {
                     && !line.contains("ecrecover")
                 {
                     let evidence =
-                        local_index(scan_context, full_content).local_evidence(line_idx + 1);
+                        local_index(scan_context, code_content).local_evidence(line_idx + 1);
                     let reachable = evidence.reachable_code();
                     if reachable.contains("ECDSA.recover")
                         || reachable.contains("ECDSA.tryRecover")
@@ -2459,7 +2542,9 @@ impl ContractScanner {
                 // FP-4: Suppress "Array Parameter" if length validation exists nearby
                 if let Some(title) = rule_title {
                     if title.contains("Array Parameter") {
-                        let end = (line_idx + 16).min(lines.len());
+                        let end = (line_idx + 16)
+                            .min(lines.len())
+                            .min(enclosing_function_end(lines, line_idx));
                         let has_length_check = lines[line_idx..end].iter().any(|(_, l)| {
                             l.contains(".length")
                                 && (l.contains("require")
@@ -2479,7 +2564,7 @@ impl ContractScanner {
             VulnerabilityCategory::MetaTransactionVulnerability
             | VulnerabilityCategory::TrustedForwarderBypass => {
                 // Don't report if using OpenZeppelin's Context/ERC2771Context properly
-                if scan_context.uses_openzeppelin && full_content.contains("ERC2771Context") {
+                if scan_context.uses_openzeppelin && code_content.contains("ERC2771Context") {
                     return false;
                 }
                 true
@@ -2521,7 +2606,7 @@ impl ContractScanner {
                     return false;
                 }
                 // Don't report for non-upgradeable contracts
-                if !full_content.contains("Upgradeable") && !full_content.contains("Initializable")
+                if !code_content.contains("Upgradeable") && !code_content.contains("Initializable")
                 {
                     return false;
                 }
@@ -2530,8 +2615,12 @@ impl ContractScanner {
 
             VulnerabilityCategory::UninitializedImplementation
             | VulnerabilityCategory::DoubleInitialization => {
-                // Don't report if _disableInitializers() is in constructor
-                if full_content.contains("_disableInitializers()") {
+                // `_disableInitializers()` must be called by THIS contract (in code), not
+                // merely named somewhere in the file or in a comment.
+                if local_index(scan_context, code_content)
+                    .contract_scope(line_idx + 1)
+                    .contains("_disableInitializers()")
+                {
                     return false;
                 }
                 // Don't report if initializer modifier is present on the function
@@ -2546,7 +2635,7 @@ impl ContractScanner {
 
             VulnerabilityCategory::SelfdestructDeprecation => {
                 // Don't report in test/mock contracts
-                if self.is_test_contract(full_content) {
+                if self.is_test_contract(code_content) {
                     return false;
                 }
                 true
@@ -2554,7 +2643,9 @@ impl ContractScanner {
 
             VulnerabilityCategory::MissingSwapDeadline => {
                 // Don't report if function body contains deadline check
-                let end = (line_idx + 20).min(lines.len());
+                let end = (line_idx + 20)
+                    .min(lines.len())
+                    .min(enclosing_function_end(lines, line_idx));
                 let has_deadline = lines[line_idx..end].iter().any(|(_, l)| {
                     l.contains("deadline")
                         || l.contains("Deadline")
@@ -2568,7 +2659,7 @@ impl ContractScanner {
 
             VulnerabilityCategory::UnsafeTransferGas => {
                 // Don't report in test/mock contracts
-                if self.is_test_contract(full_content) {
+                if self.is_test_contract(code_content) {
                     return false;
                 }
                 // Don't report ERC20 .transfer(to, amount) - only ETH .transfer(amount)
@@ -2589,7 +2680,9 @@ impl ContractScanner {
 
             VulnerabilityCategory::MissingEvents => {
                 // Check if the function body contains an emit statement
-                let end = (line_idx + 30).min(lines.len());
+                let end = (line_idx + 30)
+                    .min(lines.len())
+                    .min(enclosing_function_end(lines, line_idx));
                 let has_emit = lines[line_idx..end]
                     .iter()
                     .any(|(_, l)| l.trim().starts_with("emit ") || l.contains("emit "));
@@ -2610,16 +2703,16 @@ impl ContractScanner {
             // --- v0.7.0 context-aware filtering for new categories ---
             VulnerabilityCategory::TransientStorageGasReentrancy => {
                 // Only report if contract actually uses transient storage
-                full_content.contains("tstore")
-                    || full_content.contains("tload")
-                    || full_content.contains("TSTORE")
-                    || full_content.contains("TLOAD")
-                    || full_content.contains("transient")
+                code_content.contains("tstore")
+                    || code_content.contains("tload")
+                    || code_content.contains("TSTORE")
+                    || code_content.contains("TLOAD")
+                    || code_content.contains("transient")
             }
 
             VulnerabilityCategory::EIP7702TxOriginBypass => {
                 // Only report if contract uses tx.origin == msg.sender
-                full_content.contains("tx.origin") && full_content.contains("msg.sender")
+                code_content.contains("tx.origin") && code_content.contains("msg.sender")
             }
 
             VulnerabilityCategory::ReadOnlyReentrancy => {
@@ -2627,9 +2720,9 @@ impl ContractScanner {
                 // function cannot carry `nonReentrant`; its readers are protected by the
                 // guard on the contract's state-changing functions -- a contract-level
                 // fact, but not a file-level one.
-                if self.has_reentrancy_guard(full_content) {
+                if self.has_reentrancy_guard(code_content) {
                     let scope =
-                        local_index(scan_context, full_content).contract_scope(line_idx + 1);
+                        local_index(scan_context, code_content).contract_scope(line_idx + 1);
                     if self.has_reentrancy_guard(&scope) {
                         return false;
                     }
@@ -2670,10 +2763,12 @@ impl ContractScanner {
                 // Solidity auto-returns named return vars, so `returns (uint256 shares)` doesn't
                 // need explicit `return` statements — the variable is returned automatically.
                 // Check if the returns clause has named parameters (type + name, not just type).
-                if RE_NAMED_RETURN.is_match(line) || RE_NAMED_RETURN.is_match(full_content) {
+                if RE_NAMED_RETURN.is_match(line) || RE_NAMED_RETURN.is_match(code_content) {
                     // Check within 5 lines of match start for named returns
                     let start = line_idx.saturating_sub(5);
-                    let end = (line_idx + 5).min(lines.len());
+                    let end = (line_idx + 5)
+                        .min(lines.len())
+                        .min(enclosing_function_end(lines, line_idx));
                     let context: String = lines[start..end]
                         .iter()
                         .map(|(_, l)| *l)
@@ -2698,7 +2793,9 @@ impl ContractScanner {
                 // usually the first statements of the body). Skip comment lines so an
                 // explanatory comment (e.g. "// only callable by entryPoint") cannot
                 // masquerade as a real access-control guard.
-                let end = (line_idx + 8).min(lines.len());
+                let end = (line_idx + 8)
+                    .min(lines.len())
+                    .min(enclosing_function_end(lines, line_idx));
                 let window: String = (line_idx..end)
                     .filter(|&i| {
                         !scan_context
@@ -2823,7 +2920,7 @@ impl ContractScanner {
                     Some(&rule.title),
                     MatchSite {
                         line: &code_snippet,
-                        full_content: content,
+                        code_content: content, // already the comment-stripped view
                         lines,
                         line_idx: idx,
                         scan_context,
@@ -2882,9 +2979,17 @@ impl<'a> LineScanInputs<'a> {
         stripped_lines: &[&str],
         scan_context: &ScanContext,
     ) -> Self {
+        // "Is this line a comment?" is answered by the STRIPPED view (`line_states`), not by
+        // a raw-prefix test. The prefix test also treated any continuation line beginning
+        // with `*` as a comment, so the second line of
+        //     uint256 r = seed
+        //         * uint256(keccak256(abi.encodePacked(block.timestamp)));
+        // was invisible to every single-line rule.
+        let _ = scanner;
         let skip_line = (0..lines.len())
             .map(|idx| {
-                scanner.is_in_comment(lines, idx) || scan_context.line_states[idx].is_signature_only
+                scan_context.line_states[idx].is_comment
+                    || scan_context.line_states[idx].is_signature_only
             })
             .collect();
         Self {

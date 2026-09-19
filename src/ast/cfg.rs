@@ -10,12 +10,13 @@
 //! branch or a loop. The graph it produces is therefore a straight chain of nodes in
 //! source order (with `revert` nodes hanging off it as dead-end successors), and
 //! `find_reentrancy_patterns` is in practice a linear scan over the function rather
-//! than a path-sensitive analysis. `path_exists` is retained because it is what makes
-//! the scan directional — it rejects writes that sit *before* the call — but on a
-//! chain it agrees with a simple source-order comparison.
+//! than a path-sensitive analysis. It stays directional — a write before the call is
+//! never reported — by walking successors from the call node and taking the FIRST
+//! later write, one finding per external call.
 
 use super::parser::{FunctionDefinition, Statement};
 use petgraph::graph::{DiGraph, NodeIndex};
+use petgraph::visit::NodeIndexable;
 use petgraph::Direction;
 use std::collections::HashSet;
 
@@ -85,7 +86,12 @@ impl CFGBuilder {
 
         // Process function body
         if let Some(body) = &function.body {
-            current = self.process_statements(&mut graph, &body.statements, current);
+            current = self.process_statements(
+                &mut graph,
+                &body.statements,
+                current,
+                &body.declared_locals,
+            );
         }
 
         // Create exit node if needed
@@ -106,11 +112,12 @@ impl CFGBuilder {
         graph: &mut DiGraph<CFGNode, CFGEdge>,
         statements: &[Statement],
         mut current: NodeIndex,
+        locals: &HashSet<String>,
     ) -> NodeIndex {
         let mut current_block_stmts = Vec::new();
 
         for stmt in statements {
-            let stmt_info = self.analyze_statement(stmt);
+            let stmt_info = self.analyze_statement(stmt, locals);
 
             match stmt {
                 Statement::Return { .. } => {
@@ -251,17 +258,36 @@ impl CFGBuilder {
         current
     }
 
-    fn analyze_statement(&self, stmt: &Statement) -> StatementInfo {
+    fn analyze_statement(&self, stmt: &Statement, locals: &HashSet<String>) -> StatementInfo {
         match stmt {
-            Statement::Assignment { target, line, .. } => StatementInfo {
+            Statement::Assignment {
+                target,
+                declares_local,
+                line,
+                ..
+            } => StatementInfo {
                 line: *line,
-                writes: vec![target.clone()],
+                // A local declaration is not a state write. Counting it as one turned the
+                // `uint256 amount = ...` line that follows every low-level call into a
+                // "CFG-Confirmed: State Change After External Call".
+                writes: if *declares_local || locals.contains(target) {
+                    vec![]
+                } else {
+                    vec![target.clone()]
+                },
                 calls: vec![],
             },
-            Statement::ExternalCall { line, .. } => StatementInfo {
+            Statement::ExternalCall { function, line, .. } => StatementInfo {
                 line: *line,
+                // `.transfer(..)` and `.send(..)` forward a 2,300-gas stipend: the callee
+                // cannot make a call of its own, so it cannot re-enter. Only `call` and
+                // `delegatecall` (which forward all remaining gas) hand control away.
+                // Counting the stipend forms made every `payable(x).transfer(v); v = 0;`
+                // -- the pattern the CEI advice itself recommends -- a confirmed violation.
+                calls: vec![CallInfo {
+                    is_external: matches!(function.as_str(), "call" | "delegatecall"),
+                }],
                 writes: vec![],
-                calls: vec![CallInfo { is_external: true }],
             },
             Statement::Return { line }
             | Statement::Require { line, .. }
@@ -286,63 +312,59 @@ impl ControlFlowGraph {
     /// docs), "reachable" degenerates to "occurs after in source order", so this is
     /// effectively a linear scan of the function.
     pub fn find_reentrancy_patterns(&self) -> Vec<(usize, usize)> {
-        let mut patterns = Vec::new();
-        let mut seen = HashSet::new();
-        let nodes: Vec<NodeIndex> = self.graph.node_indices().collect();
+        // ONE finding per external call: the first state write reachable after it.
+        //
+        // This used to emit the full cross product of (call, later write) pairs, so a
+        // function with 30 calls and 30 writes produced ~900 findings, each of which then
+        // went through an O(V^2) de-duplication pass. A 26 KB file took 28 s and 214 MB;
+        // an 80 KB one never finished. The extra pairs carried no information either: the
+        // fix for all of them is the same reordering of the same call.
+        let mut patterns: Vec<(usize, usize)> = Vec::new();
+        let mut seen_call_lines = HashSet::new();
 
-        for call_node in &nodes {
-            for call_stmt in &self.graph[*call_node].statements {
-                if call_stmt.calls.iter().any(|call| call.is_external) {
-                    for write_node in &nodes {
-                        if !self.path_exists(*call_node, *write_node) {
-                            continue;
-                        }
-
-                        for write_stmt in &self.graph[*write_node].statements {
-                            if !write_stmt.writes.is_empty() && write_stmt.line > call_stmt.line {
-                                let pattern = (call_stmt.line, write_stmt.line);
-                                if seen.insert(pattern) {
-                                    patterns.push(pattern);
-                                }
-                            }
-                        }
-                    }
+        let mut call_sites: Vec<(NodeIndex, usize)> = Vec::new();
+        for node in self.graph.node_indices() {
+            for stmt in &self.graph[node].statements {
+                if stmt.calls.iter().any(|call| call.is_external) {
+                    call_sites.push((node, stmt.line));
                 }
+            }
+        }
+        call_sites.sort_by_key(|&(_, line)| line);
+
+        for (node, call_line) in call_sites {
+            if !seen_call_lines.insert(call_line) {
+                continue;
+            }
+            if let Some(write_line) = self.first_write_after(node, call_line) {
+                patterns.push((call_line, write_line));
             }
         }
 
         patterns
     }
 
-    /// Check if there's a path from one node to another
-    pub fn path_exists(&self, from: NodeIndex, to: NodeIndex) -> bool {
-        let mut visited = HashSet::new();
-        self.dfs_reachable(from, to, &mut visited)
-    }
-
-    fn dfs_reachable(
-        &self,
-        current: NodeIndex,
-        target: NodeIndex,
-        visited: &mut HashSet<NodeIndex>,
-    ) -> bool {
-        if current == target {
-            return true;
-        }
-
-        if visited.contains(&current) {
-            return false;
-        }
-
-        visited.insert(current);
-
-        for neighbor in self.graph.neighbors_directed(current, Direction::Outgoing) {
-            if self.dfs_reachable(neighbor, target, visited) {
-                return true;
+    /// Lowest write line strictly after `call_line` among the nodes reachable from `from`.
+    /// One iterative DFS per call site, with a flat visited vector rather than a
+    /// per-(call, write) `path_exists` query.
+    fn first_write_after(&self, from: NodeIndex, call_line: usize) -> Option<usize> {
+        let mut visited = vec![false; self.graph.node_bound()];
+        let mut stack = vec![from];
+        let mut best: Option<usize> = None;
+        while let Some(node) = stack.pop() {
+            let at = node.index();
+            if at >= visited.len() || visited[at] {
+                continue;
             }
+            visited[at] = true;
+            for stmt in &self.graph[node].statements {
+                if !stmt.writes.is_empty() && stmt.line > call_line {
+                    best = Some(best.map_or(stmt.line, |b: usize| b.min(stmt.line)));
+                }
+            }
+            stack.extend(self.graph.neighbors_directed(node, Direction::Outgoing));
         }
-
-        false
+        best
     }
 }
 

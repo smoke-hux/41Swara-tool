@@ -448,8 +448,26 @@ pub fn enrich_with_cvss(vulnerabilities: &mut [Vulnerability]) {
             vuln.cvss_vector = None;
             continue;
         }
-        let vector =
-            category_to_cvss(&vuln.category).unwrap_or_else(|| severity_to_cvss(&vuln.severity));
+        // The category vector is a floor, never a ceiling.
+        //
+        // A category-wide vector describes the SHAPE of the weakness; the finding's severity
+        // describes this instance. When the two disagree, the instance wins if it is worse:
+        //   * `PragmaIssues` mapped to `zero()`, so "Obsolete Compiler Version (0.4.x)" --
+        //     a Critical -- was scored CVSS 0.0, labelled P3, and sorted below every
+        //     informational finding.
+        //   * a Critical `SignatureReplay` scored 6.5 while a High `UnsafeExternalCalls`
+        //     scored 7.4, so the ranking contradicted the severities it was shown next to.
+        // Taking the maximum of the two keeps the category's richer vector wherever it is at
+        // least as severe as the finding, and never scores a Medium-or-worse finding at 0.
+        let by_severity = severity_to_cvss(&vuln.severity);
+        let vector = match category_to_cvss(&vuln.category) {
+            Some(by_category)
+                if by_category.calculate_base_score() >= by_severity.calculate_base_score() =>
+            {
+                by_category
+            }
+            _ => by_severity,
+        };
         vuln.cvss_score = Some(vector.calculate_base_score());
         vuln.cvss_vector = Some(vector.to_vector_string());
     }

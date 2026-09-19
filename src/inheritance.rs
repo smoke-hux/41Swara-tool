@@ -101,9 +101,12 @@ const MAX_IMPORT_STMT_BYTES: usize = 1_024;
 static RE_IMPORT_KW: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\bimport\b").expect("invalid import regex"));
 
-/// A contract/interface/library declaration at the start of a line.
+/// A contract/interface/library declaration at the start of a line, optionally preceded by
+/// the closing brace of the previous one: flattened and minified sources write
+/// `} contract B is A {` on a single line, and anchoring on whitespace alone lost every
+/// contract after the first in such a file (no bases, no members, no storage layout).
 static RE_CONTRACT_DECL: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?m)^[ \t]*(abstract[ \t\r\n]+contract|contract|interface|library)[ \t\r\n]+([A-Za-z_$][A-Za-z0-9_$]*)")
+    Regex::new(r"(?m)^[ \t]*(?:\}[ \t]*)?(abstract[ \t\r\n]+contract|contract|interface|library)[ \t\r\n]+([A-Za-z_$][A-Za-z0-9_$]*)")
         .expect("invalid contract declaration regex")
 });
 
@@ -459,7 +462,7 @@ impl ResolvedFile {
     }
 
     /// Is `name` a modifier visible anywhere in this file (own or inherited)?
-    #[allow(dead_code)] // reached only by this module's tests; see the note above
+    #[allow(dead_code)] // reached by this module's tests
     pub(crate) fn has_modifier(&self, name: &str) -> bool {
         self.all_modifiers
             .binary_search_by(|m| m.as_str().cmp(name))
@@ -478,10 +481,24 @@ impl ResolvedFile {
         self.has_reentrancy_guard
     }
 
-    /// Every modifier name visible in the file, sorted and deduplicated. Drop-in
-    /// replacement for the scanner's `resolve_known_modifiers` string-matching.
-    pub(crate) fn modifier_names(&self) -> &[String] {
-        &self.all_modifiers
+    /// Only the modifiers the chain classifies as CALLER-RESTRICTING, sorted and
+    /// deduplicated. `modifier_names()` includes every modifier in the file, and using that
+    /// list as access-control evidence credited argument validators
+    /// (`modifier validAddr(address a) { require(a != address(0)); _; }`) with
+    /// authorization they do not perform.
+    pub(crate) fn access_modifier_names(&self) -> &[String] {
+        &self.all_access_modifiers
+    }
+
+    /// The modifiers this file's chain DEFINES but does not classify as caller checks.
+    /// A definite negative verdict: `modifier onlyOwner() { _; }` inherited from a vendored
+    /// base authorizes nobody, so no filter layer may credit it by name.
+    pub(crate) fn non_access_modifier_names(&self) -> Vec<String> {
+        self.all_modifiers
+            .iter()
+            .filter(|m| !self.has_access_control_modifier(m))
+            .cloned()
+            .collect()
     }
 
     /// True when nothing inherited was discovered — the caller can then keep its
@@ -1152,6 +1169,15 @@ fn type_size(ty: &str, env: &TypeEnv<'_>, depth: u8) -> SizeClass {
     if t.starts_with("mapping") {
         return SizeClass::Slots(1);
     }
+    // Function types: external is (address, selector) = 24 bytes, internal is a jump
+    // destination the compiler packs into 8.
+    if t.starts_with("function") {
+        return if t.contains("external") {
+            SizeClass::Value(24)
+        } else {
+            SizeClass::Value(8)
+        };
+    }
     match t {
         "bytes" | "string" => return SizeClass::Slots(1),
         "bool" => return SizeClass::Value(1),
@@ -1392,7 +1418,15 @@ fn parse_imports(masked: &Masked) -> Vec<ImportDecl> {
 
     for m in RE_IMPORT_KW.find_iter(text) {
         let after = m.end();
-        let window_end = (after + MAX_IMPORT_STMT_BYTES).min(text.len());
+        // The window end is a BYTE offset derived from a fixed byte budget, so it can land
+        // in the middle of a multi-byte character (an NBSP, an `e`-acute, or the U+FFFD that
+        // lossy decoding leaves behind) and `text[after..window_end]` then panics -- which
+        // the scanner reported as `kind: panic` and the file was silently never scanned.
+        // Walk back to the nearest character boundary instead.
+        let mut window_end = (after + MAX_IMPORT_STMT_BYTES).min(text.len());
+        while window_end > after && !text.is_char_boundary(window_end) {
+            window_end -= 1;
+        }
         let stmt_end = text[after..window_end]
             .find(';')
             .map(|i| after + i)
@@ -1675,7 +1709,19 @@ fn parse_body(body: &str, base_offset: usize, lines: &LineTable, decl: &mut Cont
                 }
             }
             "function" => {
-                if let Some(f) = parse_function(header, &decl.name, line, item.body.is_none()) {
+                // `function (uint256) external returns (bool) public callback;` declares a
+                // state VARIABLE of function type -- no identifier follows the keyword. It
+                // occupies a slot, so omitting it shifted every following variable's slot
+                // and made the storage-collision report wrong for the whole contract.
+                if ident_after_keyword(header, "function").is_none() {
+                    if item.body.is_none() {
+                        if let Some(v) = parse_function_type_var(header, &decl.name, line) {
+                            decl.state_vars.push(v);
+                        }
+                    }
+                } else if let Some(f) =
+                    parse_function(header, &decl.name, line, item.body.is_none())
+                {
                     decl.functions.push(f);
                 }
             }
@@ -1898,6 +1944,37 @@ const VAR_QUALIFIERS: &[&str] = &[
     "override",
 ];
 
+/// A state variable of function type: `function (uint) external returns (bool) public cb;`
+/// The name is the last identifier before the `;` or the initializer.
+fn parse_function_type_var(header: &str, owner: &str, line: usize) -> Option<StateVarDef> {
+    let decl_part = match split_at_assignment(header) {
+        Some(idx) => &header[..idx],
+        None => header,
+    };
+    let name: String = decl_part
+        .trim_end_matches(';')
+        .trim_end()
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if name.is_empty() || VAR_QUALIFIERS.contains(&name.as_str()) || name == "function" {
+        return None;
+    }
+    let mut var = parse_state_var(&format!("uint256 {}", name), owner, line)?;
+    // An external function type is (address, selector) = 24 bytes; an internal one is a
+    // code offset. `type_size` sizes both from this spelling.
+    var.ty = if decl_part.contains("external") {
+        "function external".to_string()
+    } else {
+        "function internal".to_string()
+    };
+    Some(var)
+}
+
 fn parse_state_var(header: &str, owner: &str, line: usize) -> Option<StateVarDef> {
     // Drop the initializer at paren depth 0, being careful not to split on `=>`/`==`.
     let decl_part = match split_at_assignment(header) {
@@ -2081,8 +2158,17 @@ fn classify_modifier(name: &str, body: &str) -> GuardKind {
     if has_auth && has_guard {
         return GuardKind::AccessControl;
     }
-    // Name-based fallback for `onlyX` modifiers whose body delegates to a helper.
-    if lower_name.starts_with("only") || lower_name.contains("auth") || lower_name == "restricted" {
+    // Name-based fallback for `onlyX` modifiers whose body DELEGATES to a helper: the
+    // name alone is not evidence. A vendored no-op --
+    //     modifier onlyOwner() { _; }
+    // -- is the whole bug in several real incidents, and crediting it by name made the
+    // scanner agree with the attacker. The body must at least call something.
+    let delegates = body.contains('(') && body.replace(['_', ';'], "").contains('(');
+    if delegates
+        && (lower_name.starts_with("only")
+            || lower_name.contains("auth")
+            || lower_name == "restricted")
+    {
         return GuardKind::AccessControl;
     }
     GuardKind::Other
@@ -2098,7 +2184,14 @@ fn read_source(path: &Path) -> Option<String> {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    // A UTF-8 BOM is not source: left in place it becomes part of the first token, so
+    // `\u{feff}pragma solidity ...` parsed as no pragma at all and the first contract
+    // declaration of a BOM-prefixed file was invisible.
+    Some(match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    })
 }
 
 fn canonical_or_lexical(p: &Path) -> PathBuf {
@@ -2381,7 +2474,9 @@ mod tests {
         // File-level query used on the scanner's hot path.
         assert!(resolved.has_access_control_modifier("onlyOwner"));
         assert!(resolved.has_reentrancy_guard());
-        assert!(resolved.modifier_names().contains(&"onlyOwner".to_string()));
+        assert!(resolved
+            .access_modifier_names()
+            .contains(&"onlyOwner".to_string()));
         assert!(vault.inherits_from("Ownable"));
     }
 
@@ -2689,7 +2784,7 @@ mod tests {
         for f in &files {
             let r = index.resolve(f);
             contracts += r.contracts.len();
-            modifiers += r.modifier_names().len();
+            modifiers += r.access_modifier_names().len();
         }
         let cold = t1.elapsed();
 
