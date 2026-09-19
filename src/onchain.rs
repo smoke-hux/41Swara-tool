@@ -85,6 +85,9 @@ pub enum OnchainError {
     NetworkUnreachable(String),
     /// Provider returned a response we could not parse.
     MalformedResponse(String),
+    /// The provider itself is unavailable (5xx). Distinct from a malformed answer so the
+    /// fetch can fall back to the next provider instead of giving up.
+    ProviderUnavailable { provider: &'static str, status: u16 },
     /// A source path in the response tried to escape the target directory, or was
     /// otherwise unsafe (absolute, `..`, NUL, empty).
     UnsafePath(String),
@@ -158,6 +161,9 @@ impl std::fmt::Display for OnchainError {
             }
             OnchainError::MalformedResponse(e) => {
                 write!(f, "malformed provider response: {}", scrub_secrets(e))
+            }
+            OnchainError::ProviderUnavailable { provider, status } => {
+                write!(f, "{provider} is unavailable (HTTP {status}); retry later")
             }
             OnchainError::UnsafePath(p) => {
                 write!(f, "refused unsafe source path from remote response: '{p}'")
@@ -465,14 +471,21 @@ impl SourceFetcher {
         let addr = validate_address(address)?;
 
         // Provider 1: Sourcify.
+        let mut sourcify_outage = None;
         match self.fetch_sourcify(chain, &addr) {
             Ok(files) => return self.finish(chain, addr, "sourcify", files, out_dir),
             Err(OnchainError::Unverified { .. }) => { /* fall through to Etherscan */ }
+            Err(e @ OnchainError::ProviderUnavailable { .. }) => sourcify_outage = Some(e),
             Err(e) => return Err(e),
         }
 
         // Provider 2: Etherscan V2 (optional, key-gated).
-        let files = self.fetch_etherscan(chain, &addr)?;
+        let files = match self.fetch_etherscan(chain, &addr) {
+            Ok(files) => files,
+            // Without a key there is no fallback, so report why the *first* provider
+            // failed rather than blaming a missing key for a Sourcify outage.
+            Err(e) => return Err(sourcify_outage.unwrap_or(e)),
+        };
         self.finish(chain, addr, "etherscan", files, out_dir)
     }
 
@@ -492,6 +505,34 @@ impl SourceFetcher {
             address,
             files_written,
             total_bytes,
+        })
+    }
+
+    /// Read a response body with an explicit size cap.
+    ///
+    /// `Response::into_string()` has its own 10 MiB limit and reports going over it as a
+    /// plain `io::Error`, which this module turned into `NetworkUnreachable` - "network
+    /// error" for a verified-source bundle that is simply large. The cap is the fetcher's
+    /// own byte budget and going over it is reported as such.
+    fn read_body(
+        &self,
+        resp: ureq::Response,
+        provider: &'static str,
+    ) -> Result<String, OnchainError> {
+        use std::io::Read as _;
+        let cap = self.max_total_bytes;
+        let mut buf = Vec::new();
+        let mut reader = resp.into_reader().take(cap as u64 + 1);
+        reader
+            .read_to_end(&mut buf)
+            .map_err(|e| OnchainError::NetworkUnreachable(scrub_secrets(&e.to_string())))?;
+        if buf.len() > cap {
+            return Err(OnchainError::TooLarge(format!(
+                "{provider} response exceeds the {cap}-byte cap"
+            )));
+        }
+        String::from_utf8(buf).map_err(|e| {
+            OnchainError::MalformedResponse(format!("{provider} body is not UTF-8: {e}"))
         })
     }
 
@@ -518,6 +559,15 @@ impl SourceFetcher {
                 })
             }
             Err(ureq::Error::Status(429, _)) => return Err(OnchainError::RateLimited("sourcify")),
+            Err(ureq::Error::Status(code, _)) if code >= 500 => {
+                // A Sourcify outage is not "this contract is unverified" and not a
+                // malformed answer: it used to abort the whole fetch even though the
+                // Etherscan fallback was available.
+                return Err(OnchainError::ProviderUnavailable {
+                    provider: "sourcify",
+                    status: code,
+                });
+            }
             Err(ureq::Error::Status(code, _)) => {
                 return Err(OnchainError::MalformedResponse(format!(
                     "sourcify HTTP {code}"
@@ -528,9 +578,7 @@ impl SourceFetcher {
             }
         };
 
-        let body = resp
-            .into_string()
-            .map_err(|e| OnchainError::NetworkUnreachable(e.to_string()))?;
+        let body = self.read_body(resp, "sourcify")?;
         self.parse_sourcify_body(&body, address)
     }
 
@@ -629,9 +677,7 @@ impl SourceFetcher {
             }
         };
 
-        let body = resp
-            .into_string()
-            .map_err(|e| OnchainError::NetworkUnreachable(scrub_secrets(&e.to_string())))?;
+        let body = self.read_body(resp, "etherscan")?;
         self.parse_etherscan_body(&body, address)
     }
 

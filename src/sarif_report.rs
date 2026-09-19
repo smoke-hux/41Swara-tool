@@ -1,7 +1,15 @@
-use crate::vulnerabilities::{Vulnerability, VulnerabilityConfidence, VulnerabilitySeverity};
+use crate::vulnerabilities::{
+    Vulnerability, VulnerabilityCategory, VulnerabilityConfidence, VulnerabilitySeverity,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// SARIF 2.1.0 schema URL. The OASIS **errata01/os** document is the published
+/// standard; the report used to point at `csprd01`, a public-review *draft* that some
+/// validators reject.
+const SARIF_SCHEMA: &str =
+    "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json";
 
 /// SARIF 2.1.0 report for CI/CD and code-scanning integrations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,9 +102,29 @@ pub struct SarifRuleProperties {
 pub struct SarifResult {
     #[serde(rename = "ruleId")]
     pub rule_id: String,
+    /// Index of `ruleId` in `tool.driver.rules`, which consumers are allowed to use
+    /// instead of resolving the id.
+    #[serde(rename = "ruleIndex")]
+    pub rule_index: usize,
     pub level: String,
     pub message: SarifMessage,
     pub locations: Vec<SarifLocation>,
+    /// Per-result severity. The rule-level `security-severity` describes the whole
+    /// category; a Medium instance of a rule whose category peaks at Critical must not
+    /// inherit 10.0, so every result carries its own score.
+    pub properties: SarifResultProperties,
+    /// Lets a consumer track the same finding across runs when line numbers move.
+    #[serde(rename = "partialFingerprints")]
+    pub partial_fingerprints: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SarifResultProperties {
+    #[serde(rename = "security-severity")]
+    pub security_severity: String,
+    pub precision: String,
+    #[serde(rename = "confidencePercent")]
+    pub confidence_percent: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,53 +200,107 @@ impl SarifReport {
             }])
         };
 
-        let mut sarif_results = Vec::new();
-        let mut rules = BTreeMap::new();
+        // Pass 1: build the results and, per rule id, the aggregate the rule object
+        // describes. The rule table used to copy name/level/security-severity from the
+        // *first* finding carrying that id, so `SWC-107` was named after one function
+        // ("... in vulnerableFunction") and pinned at that finding's level and score
+        // while its results included Medium ones.
+        struct PendingResult {
+            rule_id: String,
+            level: String,
+            message: String,
+            uri: String,
+            start_line: usize,
+            end_line: Option<usize>,
+            snippet: String,
+            security_severity: String,
+            precision: String,
+            confidence_percent: u8,
+            fingerprint: String,
+        }
+
+        let mut pending: Vec<PendingResult> = Vec::new();
+        let mut rule_aggregates: BTreeMap<String, RuleAggregate> = BTreeMap::new();
 
         for (file_path, vulnerabilities) in results {
             let file_uri = path_to_sarif_uri(&file_path);
 
             for vulnerability in vulnerabilities {
-                let rule_id = vulnerability
-                    .get_swc_id_str()
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| format!("41S-{:?}", vulnerability.category));
+                let rule_id = rule_id_for(&vulnerability);
                 let level = severity_to_sarif_level(&vulnerability.severity);
+                let start_line = vulnerability.line_number.max(1);
+                let security_severity = vulnerability
+                    .cvss_score
+                    .map(|score| format!("{score:.1}"))
+                    .unwrap_or_else(|| severity_to_score(&vulnerability.severity));
 
-                rules
+                rule_aggregates
                     .entry(rule_id.clone())
-                    .or_insert_with(|| create_sarif_rule(&rule_id, &vulnerability, &level));
+                    .or_insert_with(|| RuleAggregate::new(&vulnerability))
+                    .merge(&vulnerability);
 
-                sarif_results.push(SarifResult {
+                pending.push(PendingResult {
                     rule_id,
                     level,
-                    message: SarifMessage {
-                        text: vulnerability.description.clone(),
-                    },
-                    locations: vec![SarifLocation {
-                        physical_location: SarifPhysicalLocation {
-                            artifact_location: SarifArtifactLocation {
-                                uri: file_uri.clone(),
-                            },
-                            region: SarifRegion {
-                                // SARIF lines are 1-based; a contract-level finding
-                                // reported at line 0 would make the document invalid.
-                                start_line: vulnerability.line_number.max(1),
-                                end_line: vulnerability
-                                    .end_line_number
-                                    .filter(|end| *end >= vulnerability.line_number.max(1)),
-                                snippet: SarifSnippet {
-                                    text: vulnerability.code_snippet.clone(),
-                                },
-                            },
-                        },
-                    }],
+                    message: vulnerability.description.clone(),
+                    fingerprint: line_hash(&file_uri, &vulnerability),
+                    uri: file_uri.clone(),
+                    start_line,
+                    end_line: vulnerability
+                        .end_line_number
+                        .filter(|end| *end >= start_line),
+                    snippet: vulnerability.code_snippet.clone(),
+                    security_severity,
+                    precision: confidence_to_precision(&vulnerability.confidence),
+                    confidence_percent: vulnerability.confidence_percent,
                 });
             }
         }
 
+        // Pass 2: the rule table, and the index every result points at.
+        let rule_index: BTreeMap<&String, usize> = rule_aggregates
+            .keys()
+            .enumerate()
+            .map(|(idx, id)| (id, idx))
+            .collect();
+        let rules: Vec<SarifRule> = rule_aggregates
+            .iter()
+            .map(|(id, agg)| agg.to_rule(id))
+            .collect();
+
+        let sarif_results = pending
+            .into_iter()
+            .map(|p| SarifResult {
+                rule_index: rule_index.get(&p.rule_id).copied().unwrap_or(0),
+                rule_id: p.rule_id,
+                level: p.level,
+                message: SarifMessage { text: p.message },
+                locations: vec![SarifLocation {
+                    physical_location: SarifPhysicalLocation {
+                        artifact_location: SarifArtifactLocation { uri: p.uri },
+                        region: SarifRegion {
+                            // SARIF lines are 1-based; a contract-level finding
+                            // reported at line 0 would make the document invalid.
+                            start_line: p.start_line,
+                            end_line: p.end_line,
+                            snippet: SarifSnippet { text: p.snippet },
+                        },
+                    },
+                }],
+                properties: SarifResultProperties {
+                    security_severity: p.security_severity,
+                    precision: p.precision,
+                    confidence_percent: p.confidence_percent,
+                },
+                partial_fingerprints: BTreeMap::from([(
+                    "primaryLocationLineHash".to_string(),
+                    p.fingerprint,
+                )]),
+            })
+            .collect();
+
         Self {
-            schema: "https://docs.oasis-open.org/sarif/sarif/v2.1.0/csprd01/schemas/sarif-schema-2.1.0.json".to_string(),
+            schema: SARIF_SCHEMA.to_string(),
             version: "2.1.0".to_string(),
             runs: vec![SarifRun {
                 tool: SarifTool {
@@ -227,7 +309,7 @@ impl SarifReport {
                         version: scanner_version.to_string(),
                         information_uri: "https://github.com/41swara/smart-contract-scanner"
                             .to_string(),
-                        rules: rules.into_values().collect(),
+                        rules,
                     },
                 },
                 invocations,
@@ -287,47 +369,162 @@ fn percent_encode(segment: &str) -> String {
     out
 }
 
-fn create_sarif_rule(rule_id: &str, vulnerability: &Vulnerability, level: &str) -> SarifRule {
-    let category = format!("{:?}", vulnerability.category).to_lowercase();
+/// Stable SARIF rule id for a finding.
+///
+/// Findings with an SWC/41S id use it verbatim. Everything else used to get
+/// `format!("41S-{:?}", category)` — ids like `41S-GasOptimization`, which are not 41S
+/// ids at all and collide with the real `41S-0xx` namespace. Unmapped categories get a
+/// namespaced `category/<slug>` key instead, which is stable across runs and cannot be
+/// mistaken for a registry id.
+fn rule_id_for(vulnerability: &Vulnerability) -> String {
+    if let Some(id) = vulnerability.get_swc_id_str() {
+        if !id.is_empty() {
+            return id.to_string();
+        }
+    }
+    format!("category/{}", category_slug(&vulnerability.category))
+}
 
-    let mut tags = vec![
-        "security".to_string(),
-        "smart-contract".to_string(),
-        category,
-    ];
-    // GitHub Code Scanning surfaces CWE from the rule's `properties.tags`, reading both
-    // the bare identifier and the `external/cwe/cwe-nnn` taxonomy form.
-    if let Some(cwe) = vulnerability.get_cwe_id() {
-        tags.push(cwe.to_string());
-        tags.push(format!("external/cwe/{}", cwe.to_lowercase()));
+/// `OracleManipulation` -> `oracle-manipulation`.
+fn category_slug(category: &VulnerabilityCategory) -> String {
+    let debug = format!("{category:?}");
+    let mut out = String::with_capacity(debug.len() + 4);
+    for (idx, ch) in debug.char_indices() {
+        if ch.is_uppercase() && idx != 0 {
+            out.push('-');
+        }
+        out.extend(ch.to_lowercase());
+    }
+    out
+}
+
+/// A `primaryLocationLineHash`-style fingerprint: stable while the rest of the file
+/// moves, so a consumer can match a finding across runs.
+fn line_hash(uri: &str, vulnerability: &Vulnerability) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(uri.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(vulnerability.code_snippet.trim().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(rule_id_for(vulnerability).as_bytes());
+    let hash = hasher.finalize();
+    let bytes = hash.as_bytes();
+    let mut hex = String::with_capacity(32);
+    for byte in &bytes[..16] {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    // GitHub writes these as `<hash>:<ordinal>`; 1 means "first occurrence".
+    format!("{hex}:1")
+}
+
+/// What the rule object says about a category, aggregated over every finding that
+/// reported it rather than copied from whichever one came first.
+struct RuleAggregate {
+    category: VulnerabilityCategory,
+    cwe: Option<String>,
+    /// Most severe level seen, as the rule's `defaultConfiguration.level`.
+    severity: VulnerabilitySeverity,
+    /// Highest per-finding CVSS seen, as the rule's `security-severity`.
+    score: f64,
+    /// Best precision seen.
+    precision: VulnerabilityConfidence,
+    /// A representative description/recommendation for `help`.
+    description: String,
+    recommendation: String,
+}
+
+impl RuleAggregate {
+    fn new(vulnerability: &Vulnerability) -> Self {
+        Self {
+            category: vulnerability.category.clone(),
+            cwe: vulnerability.get_cwe_id().map(ToOwned::to_owned),
+            severity: VulnerabilitySeverity::Info,
+            score: 0.0,
+            precision: VulnerabilityConfidence::Low,
+            description: vulnerability.description.clone(),
+            recommendation: vulnerability.recommendation.clone(),
+        }
     }
 
-    SarifRule {
-        id: rule_id.to_string(),
-        name: vulnerability.title.clone(),
-        short_description: SarifMessage {
-            text: vulnerability.title.clone(),
-        },
-        full_description: SarifMessage {
-            text: vulnerability.description.clone(),
-        },
-        default_configuration: SarifConfiguration {
-            level: level.to_string(),
-        },
-        help: SarifMessage {
-            text: format!(
-                "{}\n\nRecommendation: {}",
-                vulnerability.description, vulnerability.recommendation
-            ),
-        },
-        properties: SarifRuleProperties {
-            tags,
-            precision: confidence_to_precision(&vulnerability.confidence),
-            security_severity: vulnerability
-                .cvss_score
-                .map(|score| format!("{score:.1}"))
-                .unwrap_or_else(|| severity_to_score(&vulnerability.severity)),
-        },
+    fn merge(&mut self, vulnerability: &Vulnerability) {
+        if severity_rank(&vulnerability.severity) > severity_rank(&self.severity) {
+            self.severity = vulnerability.severity.clone();
+            self.description = vulnerability.description.clone();
+            self.recommendation = vulnerability.recommendation.clone();
+        }
+        let score = vulnerability.cvss_score.unwrap_or_else(|| {
+            severity_to_score(&vulnerability.severity)
+                .parse()
+                .unwrap_or(0.0)
+        });
+        if score > self.score {
+            self.score = score;
+        }
+        if precision_rank(&vulnerability.confidence) > precision_rank(&self.precision) {
+            self.precision = vulnerability.confidence.clone();
+        }
+        if self.cwe.is_none() {
+            self.cwe = vulnerability.get_cwe_id().map(ToOwned::to_owned);
+        }
+    }
+
+    fn to_rule(&self, rule_id: &str) -> SarifRule {
+        let mut tags = vec![
+            "security".to_string(),
+            "smart-contract".to_string(),
+            category_slug(&self.category),
+        ];
+        // GitHub Code Scanning surfaces CWE from the rule's `properties.tags`, reading
+        // both the bare identifier and the `external/cwe/cwe-nnn` taxonomy form.
+        if let Some(cwe) = &self.cwe {
+            tags.push(cwe.clone());
+            tags.push(format!("external/cwe/{}", cwe.to_lowercase()));
+        }
+
+        SarifRule {
+            id: rule_id.to_string(),
+            // The rule is the category, so it is named after the category — not after
+            // the function the first matching finding happened to sit in.
+            name: self.category.as_str().to_string(),
+            short_description: SarifMessage {
+                text: self.category.as_str().to_string(),
+            },
+            full_description: SarifMessage {
+                text: self.description.clone(),
+            },
+            default_configuration: SarifConfiguration {
+                level: severity_to_sarif_level(&self.severity),
+            },
+            help: SarifMessage {
+                text: format!(
+                    "{}\n\nRecommendation: {}",
+                    self.description, self.recommendation
+                ),
+            },
+            properties: SarifRuleProperties {
+                tags,
+                precision: confidence_to_precision(&self.precision),
+                security_severity: format!("{:.1}", self.score),
+            },
+        }
+    }
+}
+
+fn severity_rank(severity: &VulnerabilitySeverity) -> u8 {
+    match severity {
+        VulnerabilitySeverity::Critical => 5,
+        VulnerabilitySeverity::High => 4,
+        VulnerabilitySeverity::Medium => 3,
+        VulnerabilitySeverity::Low => 2,
+        VulnerabilitySeverity::Info => 1,
+    }
+}
+
+fn precision_rank(confidence: &VulnerabilityConfidence) -> u8 {
+    match confidence {
+        VulnerabilityConfidence::High => 3,
+        VulnerabilityConfidence::Medium => 2,
+        VulnerabilityConfidence::Low => 1,
     }
 }
 
@@ -413,6 +610,51 @@ mod robustness_tests {
         assert_eq!(region.start_line, 1);
         assert_eq!(region.end_line, None);
         assert!(report.runs[0].invocations.is_none());
+    }
+
+    #[test]
+    fn unmapped_categories_get_a_namespaced_key_not_a_fake_41s_id() {
+        let mut low = Vulnerability::new(
+            VulnerabilitySeverity::Low,
+            crate::vulnerabilities::VulnerabilityCategory::GasOptimization,
+            "Cheaper loop in transfer".to_string(),
+            "d".to_string(),
+            3,
+            "for (;;) {}".to_string(),
+            "r".to_string(),
+        );
+        low.confidence_percent = 50;
+        low.confidence = VulnerabilityConfidence::Low;
+        let mut high = low.clone();
+        high.severity = VulnerabilitySeverity::High;
+        high.cvss_score = Some(7.4);
+        high.confidence = VulnerabilityConfidence::High;
+
+        let report = SarifReport::new(vec![(PathBuf::from("A.sol"), vec![low, high])], "0.0.0");
+        let rules = &report.runs[0].tool.driver.rules;
+        assert_eq!(rules.len(), 1);
+        // `41S-GasOptimization` collided with the real 41S-0xx namespace.
+        assert_eq!(rules[0].id, "category/gas-optimization");
+        // The rule is named after the category, not after the first finding's title.
+        assert_eq!(rules[0].name, "Gas Optimization");
+        // Aggregated over every finding: the most severe level and the highest score.
+        assert_eq!(rules[0].default_configuration.level, "error");
+        assert_eq!(rules[0].properties.security_severity, "7.4");
+        assert_eq!(rules[0].properties.precision, "high");
+
+        // Per-result severity survives: the Low result does not inherit 7.4.
+        let results = &report.runs[0].results;
+        assert_eq!(results[0].level, "note");
+        assert_eq!(results[0].properties.security_severity, "3.0");
+        assert_eq!(results[1].properties.security_severity, "7.4");
+        for result in results {
+            assert_eq!(result.rule_index, 0);
+            assert!(result
+                .partial_fingerprints
+                .get("primaryLocationLineHash")
+                .is_some_and(|hash| hash.ends_with(":1")));
+        }
+        assert!(report.schema.contains("errata01"));
     }
 
     #[test]

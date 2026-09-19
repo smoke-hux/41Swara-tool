@@ -1031,8 +1031,16 @@ impl ContractScanner {
         self.rules.extend(rules);
     }
 
-    /// Apply rule overrides from TOML config (disable rules, change severity).
-    pub fn apply_rule_overrides(&mut self, config: &crate::config::ScanConfig) {
+    /// Apply the `[settings]` block from TOML config to the false-positive filter.
+    ///
+    /// `[[overrides]]` used to be applied here too, by substring-matching the override's
+    /// `rule_id` against `rule.title`. No built-in rule title contains its SWC/41S id
+    /// (ids come from `category.get_swc_id()`), so severity overrides never applied and
+    /// `enabled = false` only worked by accidental title substring; analyzer and
+    /// version-specific findings never went through the rule list at all. Overrides are
+    /// therefore applied to the finished finding list, keyed by the reported id
+    /// (`cli::apply_filters`).
+    pub fn apply_scan_settings(&mut self, config: &crate::config::ScanConfig) {
         // Apply the `[settings]` block. Every one of these keys is documented in the
         // config schema but none of them reached the filter before: a user could set
         // `trust_openzeppelin = false` or `min_confidence = 80` in `.41swara.toml` and
@@ -1057,34 +1065,6 @@ impl ContractScanner {
                 filter_config.trust_solady = v;
             }
             self.false_positive_filter = FalsePositiveFilter::new(filter_config);
-        }
-
-        let disabled = config.disabled_rule_ids();
-
-        // Remove disabled rules
-        if !disabled.is_empty() {
-            self.rules.retain(|rule| {
-                // Check if rule title or SWC/41S ID matches a disabled ID
-                !disabled.iter().any(|id| rule.title.contains(id))
-            });
-        }
-
-        // Apply severity overrides
-        for rule in &mut self.rules {
-            for id in &["SWC-", "41S-"] {
-                if rule.title.contains(id) {
-                    // Extract the ID from the title
-                    if let Some(start) = rule.title.find(id) {
-                        let id_str: String = rule.title[start..]
-                            .chars()
-                            .take_while(|c| c.is_alphanumeric() || *c == '-')
-                            .collect();
-                        if let Some(new_severity) = config.severity_override(&id_str) {
-                            rule.severity = new_severity;
-                        }
-                    }
-                }
-            }
         }
     }
 

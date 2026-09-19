@@ -126,8 +126,12 @@ Both are strictly opt-in. Nothing is contacted unless you pass the flag.
 ```
 
 The AI layer is additive: if it fails for any reason, the offline findings are returned
-unchanged. It has a hard spend cap (`--ai-max-cost`, default $1.00), caches verdicts, and
-records every finding it removed. See `docs/AI_REVIEW.md`.
+unchanged. It has a hard spend cap (`--ai-max-cost`, default $1.00; a negative value is
+rejected rather than treated as uncapped), caches verdicts, and records every finding it
+removed — including under `-q`, where AI errors still go to stderr so an INCOMPLETE review
+is never mistaken for a clean one. The verdict cache is a `.41swara_ai_cache.json` file in
+the **current working directory**; disable it with `--no-ai-cache` when scanning an
+untrusted checkout. See `docs/AI_REVIEW.md`.
 
 ---
 
@@ -198,8 +202,12 @@ and a safe twin that stays silent.
   Markdown report stamped "v0.8.1"). Machine formats write nothing else: `-f json` / `-f sarif`
   no longer auto-save a Markdown report under `reports/` (only the text format does).
 - One file can no longer take down a scan: analyzer panics are contained per file, reported
-  on stderr and in the JSON `errors[]`, and reflected in the exit code (**0** clean,
-  **1** findings at/above `--fail-on`, **10** scan error).
+  on stderr and in the JSON `errors[]`, and reflected in the exit code (see
+  [Exit codes](#exit-codes)).
+- Every mode derives its exit code the same way. `--audit`, `--report` and
+  `--project-analysis` used to return 0 unconditionally and to bypass `--min-severity`,
+  `--include-swc`/`--exclude-swc`, the baseline and the threat-model suppression; they now
+  apply the same filters and honour `-o`, `-q` and `--fail-on`.
 - Non-UTF-8 bytes, BOMs and lone-CR line endings are decoded instead of dropping the file;
   binaries and UTF-16 are refused with a reason. `files_scanned` now counts every scanned
   file; `files_with_findings`, `files_errored` and `errors[]` are new (additive) JSON fields.
@@ -321,12 +329,14 @@ The `--audit` report now generates:
 41 . -f sarif -o results.sarif        # SARIF for GitHub Code Scanning
 41 . --audit --project "MyDApp"       # Professional audit report
 41 . --fail-on high -q                # Exit 1 if high/critical found (CI)
-41 . -j 8 --fast                      # 8 threads, regex-only (fastest)
+41 . -j 8 --fast                      # 8 threads, regex-only (fastest; FP filter stays on)
 41 . --show-threat-model              # Include STRIDE threat model findings
 41 . --no-fp-filter                   # Disable false positive filtering
 41 . --no-eip-analysis                # Disable EIP-specific checks
 41 . --config rules.toml              # Load custom rules from TOML
-41 . --baseline prev.json             # Diff against previous scan
+41 . --baseline prev.json             # Suppress findings already in the baseline
+41 . --baseline prev.json --diff-output   # Label [NEW]/[KNOWN] and list [RESOLVED]
+41 . --generate-poc --poc-out ../pocs # Foundry PoCs, written outside the scanned tree
 41 --dynamic-list-tools               # Show supported fuzz/symbolic/formal/monitoring tools
 41 . --dynamic-analysis --dynamic-dry-run
 41 . --dynamic-analysis --dynamic-tool echidna,forge-fuzz,halmos
@@ -390,7 +400,17 @@ Service integrations such as Tenderly, Defender, Forta, and Phalcon are reported
   "files_errored": 0,
   "errors": [],
   "scan_complete": true,
+  "total_vulnerabilities": 412,
+  "min_severity_filter": "Info",
   "results": [{
+    "file": "contracts/Vault.sol",
+    "compiler_info": {
+      "pragma": "pragma solidity ^0.8.20;",
+      "version": "0.8.20",
+      "is_floating": true,
+      "age": "Recent",
+      "known_compiler_advisories": 0
+    },
     "vulnerabilities": [{
       "severity": "Critical",
       "category": "Reentrancy",
@@ -400,7 +420,9 @@ Service integrations such as Tenderly, Defender, Forta, and Phalcon are reported
       "exploit_references": ["The DAO ($60M, 2016-06)", "Curve ($62M, 2023-07)"],
       "attack_path": "1. Attacker deploys malicious contract...",
       "line_number": 15,
-      "confidence": 95
+      "swc_id": {"id": "SWC-107", "title": "Reentrancy", "cwe_id": "CWE-841"},
+      "confidence": "High",
+      "confidence_percent": 95
     }]
   }],
   "dynamic_analysis": {
@@ -416,9 +438,39 @@ Service integrations such as Tenderly, Defender, Forta, and Phalcon are reported
 }
 ```
 
+`compiler_info` is reported per entry in `results[]` (single-file scans also keep it at the
+top level for compatibility). With `--diff-output` a `diff` object reports `new`, `known`
+and `resolved`.
+
+> **Breaking change in 0.14.0 — `--abi -f json`.** ABI scans now emit the same envelope as
+> a source scan (`version`, `files_scanned`, `scan_complete`, `errors[]`,
+> `total_vulnerabilities`, `results[{file, vulnerabilities}]`, plus an `abi` block with the
+> detected `contract_type`, function/event counts and security score) instead of a bare
+> array of findings, and they exit 1/2/3 on findings like every other mode instead of
+> always 0. A consumer that indexed the top-level array must read
+> `results[0].vulnerabilities` instead. The bare array could not distinguish "no findings"
+> from "the scan never ran".
+
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | No findings, and every discovered file was analysed |
+| 1 | Critical/High findings, or any finding at or above `--fail-on` |
+| 2 | Medium findings only |
+| 3 | Low/Info findings only |
+| 10 | The scan did not complete: a file was skipped/unreadable/crashed an analyzer, an output or baseline path was unwritable, a `--config`/`--baseline` file failed to load, an exclude glob or SWC id was invalid, or `--fetch` failed |
+
+10 wins over every finding code: a scan that skipped a file is never reported as clean or
+as merely low-severity, however many findings it produced.
+
 ### SARIF 2.1.0
 
-Includes CVSS scores in the `security-severity` property for GitHub Code Scanning severity mapping.
+CVSS scores are reported per result in `properties.security-severity` (the rule-level value
+describes the whole category), rule ids are the finding's SWC/41S id or a stable
+`category/<name>` key, each result carries `ruleIndex` and
+`partialFingerprints.primaryLocationLineHash`, and `$schema` points at the published
+(errata01) SARIF 2.1.0 schema.
 
 ### Audit Report (`--audit`)
 
@@ -448,6 +500,20 @@ rule_id = "41S-058"
 enabled = false           # Disable .transfer() gas warning
 ```
 
+`[[overrides]]` are applied to the finished finding list, keyed by the id the finding
+reports (`swc_id.id`) — so they also reach analyzer and version-specific findings, which
+never pass through the regex rule table. A custom `[[rules]]` entry is matched by its own
+`id`, and a finding's title is used only as a last-resort fallback. A severity override
+recomputes the CVSS score and the P1/P2/P3 priority. Ids that match nothing in a scan are
+reported on stderr, so a stale config is visible rather than silently inert.
+
+A custom rule's `id`, `swc_id` and `confidence` are carried into its findings, so
+`--include-swc PROJ-001` selects them and `[[overrides]] rule_id = "PROJ-001"` applies to
+them.
+
+`[settings] exclude` globs are matched against both the walked path and the path relative
+to the scan root, so `test/**` works as well as `**/test/**`.
+
 ---
 
 ## CI/CD
@@ -465,8 +531,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo install --git https://github.com/41swara/smart-contract-scanner
+      # --cache stores entries under the user cache dir (~/.cache/41swara), keyed by the
+      # scanned path; persist it across runs or drop the flag.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/41swara
+          key: 41swara-${{ hashFiles('contracts/**/*.sol') }}
       - run: 41 contracts/ --fail-on high -f sarif --cache -o results.sarif
-      - uses: github/codeql-action/upload-sarif@v3
+      # Upload the SARIF even when the gate failed (exit 1) or the scan was incomplete (10).
+      - if: always()
+        uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: results.sarif
 ```
@@ -478,7 +552,12 @@ security-scan:
   stage: test
   script:
     - cargo install --git https://github.com/41swara/smart-contract-scanner
-    - 41 contracts/ --fail-on critical -f json --cache
+    - 41 contracts/ --fail-on critical -f json -o results.json
+  cache:
+    # --cache writes to the user cache dir, never into the scanned tree.
+    paths: [.cache/41swara]
+  variables:
+    XDG_CACHE_HOME: "$CI_PROJECT_DIR/.cache"
 ```
 
 ---

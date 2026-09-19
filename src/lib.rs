@@ -38,8 +38,7 @@ pub mod vulnerabilities; // Vulnerability types, categories, and severity defini
 // Reporters — output formats.
 pub mod professional_reporter; // Professional audit-style report generation
 pub mod reporter; // Terminal-based vulnerability report output
-pub mod sarif; // SARIF 2.1.0 data model
-pub mod sarif_report; // SARIF 2.1.0 output (GitHub Code Scanning integration)
+pub mod sarif_report; // SARIF 2.1.0 data model and output (GitHub Code Scanning integration)
 
 // Scan entry points beyond a single file.
 pub mod abi_scanner; // ABI JSON file vulnerability scanner

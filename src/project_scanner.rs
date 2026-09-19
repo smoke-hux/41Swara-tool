@@ -1,16 +1,25 @@
 use crate::scanner::ContractScanner;
 use crate::vulnerabilities::{Vulnerability, VulnerabilitySeverity};
 use colored::*;
-use std::collections::HashMap;
+use glob::Pattern;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 pub struct ProjectScanner {
     scanner: ContractScanner,
     project_path: PathBuf,
-    contracts: HashMap<PathBuf, ContractInfo>,
-    dependencies: HashMap<String, Vec<String>>,
+    contracts: BTreeMap<PathBuf, ContractInfo>,
+    /// Ordered so the report's "Contract Dependencies" section does not change between
+    /// runs (a `HashMap` plus `.iter().take(5)` printed a different five each time).
+    dependencies: BTreeMap<String, Vec<String>>,
     total_vulnerabilities: Vec<ProjectVulnerability>,
+    /// `--exclude-pattern` / config excludes. The project scanner walked everything,
+    /// so `--project-analysis` scanned the vendored libraries an ordinary scan skips.
+    exclude: Vec<Pattern>,
+    /// Suppress progress chatter (`--quiet`).
+    quiet: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -33,11 +42,14 @@ pub struct ProjectVulnerability {
 
 #[derive(Debug, Clone)]
 pub struct ProjectAnalysisResult {
+    /// Files that could not be analysed, so the caller can fail the run instead of
+    /// reporting a partial project as clean.
+    pub skipped_files: Vec<PathBuf>,
     pub total_files: usize,
     pub total_contracts: usize,
     pub total_vulnerabilities: usize,
     pub critical_paths: Vec<CriticalPath>,
-    pub dependency_graph: HashMap<String, Vec<String>>,
+    pub dependency_graph: BTreeMap<String, Vec<String>>,
     pub vulnerability_hotspots: Vec<HotspotInfo>,
     pub risk_score: f64,
 }
@@ -61,54 +73,93 @@ impl ProjectScanner {
         Self {
             scanner: ContractScanner::new(verbose),
             project_path,
-            contracts: HashMap::new(),
-            dependencies: HashMap::new(),
+            contracts: BTreeMap::new(),
+            dependencies: BTreeMap::new(),
             total_vulnerabilities: Vec::new(),
+            exclude: Vec::new(),
+            quiet: false,
         }
     }
 
+    /// Honour the run's exclude globs and `--quiet`.
+    pub fn with_options(mut self, exclude: Vec<Pattern>, quiet: bool) -> Self {
+        self.exclude = exclude;
+        self.quiet = quiet;
+        self
+    }
+
+    /// Every finding the project analysis produced, grouped per file, so the caller can
+    /// filter it and derive an exit code (`--project-analysis` used to return 0 on a
+    /// project full of Criticals).
+    pub fn findings_by_file(&self) -> Vec<(PathBuf, Vec<Vulnerability>)> {
+        let mut grouped: BTreeMap<PathBuf, Vec<Vulnerability>> = BTreeMap::new();
+        for entry in &self.total_vulnerabilities {
+            grouped
+                .entry(entry.file_path.clone())
+                .or_default()
+                .push(entry.vulnerability.clone());
+        }
+        grouped.into_iter().collect()
+    }
+
     pub fn scan_project(&mut self) -> Result<ProjectAnalysisResult, std::io::Error> {
-        println!(
+        macro_rules! say {
+            ($($arg:tt)*) => {{
+                if !self.quiet {
+                    println!($($arg)*);
+                }
+            }};
+        }
+
+        say!(
             "{}",
             "🔍 Starting Project-Wide Security Analysis"
                 .bright_blue()
                 .bold()
         );
-        println!("{}", "━".repeat(60).bright_blue());
+        say!("{}", "━".repeat(60).bright_blue());
 
         // Discover all Solidity files
         let sol_files = self.discover_solidity_files()?;
 
         if sol_files.is_empty() {
-            println!("{}", "⚠️ No Solidity files found in project".yellow());
+            say!("{}", "⚠️ No Solidity files found in project".yellow());
             return Ok(ProjectAnalysisResult {
+                skipped_files: Vec::new(),
                 total_files: 0,
                 total_contracts: 0,
                 total_vulnerabilities: 0,
                 critical_paths: Vec::new(),
-                dependency_graph: HashMap::new(),
+                dependency_graph: BTreeMap::new(),
                 vulnerability_hotspots: Vec::new(),
                 risk_score: 0.0,
             });
         }
 
-        println!("{} Found {} Solidity files", "✅".green(), sol_files.len());
+        say!("{} Found {} Solidity files", "✅".green(), sol_files.len());
 
         // Phase 1: Scan all files and extract information
-        println!("\n{}", "📋 Phase 1: File Analysis".bright_cyan().bold());
+        say!("\n{}", "📋 Phase 1: File Analysis".bright_cyan().bold());
         // A file the scanner refuses (oversized, unreadable, bad encoding) must not abort the
         // whole project. Report it and carry on, matching how the parallel directory scan in
         // `cli.rs` treats per-file errors; otherwise one bad file hides every finding in the
         // repository behind a non-zero exit.
         let mut skipped = Vec::new();
         for file_path in &sol_files {
-            if let Err(e) = self.analyze_file(file_path) {
-                eprintln!("  Error analyzing {}: {}", file_path.display(), e);
-                skipped.push(file_path.clone());
+            match self.analyze_file(file_path) {
+                Ok(note) => {
+                    if !note.is_empty() {
+                        say!("{note}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("  Error analyzing {}: {}", file_path.display(), e);
+                    skipped.push(file_path.clone());
+                }
             }
         }
         if !skipped.is_empty() {
-            println!(
+            say!(
                 "{} Skipped {} of {} files that could not be analyzed",
                 "⚠️".yellow(),
                 skipped.len(),
@@ -117,29 +168,32 @@ impl ProjectScanner {
         }
 
         // Phase 2: Build dependency graph
-        println!(
+        say!(
             "\n{}",
             "📋 Phase 2: Dependency Analysis".bright_cyan().bold()
         );
-        self.build_dependency_graph();
+        let deps = self.build_dependency_graph();
+        say!("{deps}");
 
         // Phase 3: Cross-file vulnerability analysis
-        println!(
+        say!(
             "\n{}",
             "📋 Phase 3: Cross-File Vulnerability Analysis"
                 .bright_cyan()
                 .bold()
         );
-        self.analyze_cross_file_vulnerabilities();
+        let cross = self.analyze_cross_file_vulnerabilities();
+        say!("{cross}");
 
         // Phase 4: Identify critical paths and hotspots
-        println!("\n{}", "📋 Phase 4: Risk Assessment".bright_cyan().bold());
+        say!("\n{}", "📋 Phase 4: Risk Assessment".bright_cyan().bold());
         let critical_paths = self.identify_critical_paths();
         let hotspots = self.identify_vulnerability_hotspots();
         let risk_score = self.calculate_project_risk_score();
 
         // Generate analysis result
         Ok(ProjectAnalysisResult {
+            skipped_files: skipped,
             total_files: sol_files.len(),
             total_contracts: self.contracts.len(),
             total_vulnerabilities: self.total_vulnerabilities.len(),
@@ -150,20 +204,41 @@ impl ProjectScanner {
         })
     }
 
+    /// Discover the project's `.sol` files.
+    ///
+    /// `follow_links(true)` with no bookkeeping meant a symlinked directory (common in
+    /// monorepos and `lib/` layouts) was walked twice, so its contracts were analysed and
+    /// counted twice — or, when a link pointed at an ancestor, until the walk gave up.
+    /// Every file is now keyed by its canonical path and must stay inside the project.
     fn discover_solidity_files(&self) -> Result<Vec<PathBuf>, std::io::Error> {
         let mut files = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let root = self
+            .project_path
+            .canonicalize()
+            .unwrap_or_else(|_| self.project_path.clone());
 
         for entry in WalkDir::new(&self.project_path)
             .follow_links(true)
             .into_iter()
             .filter_map(|e| e.ok())
         {
-            if entry.file_type().is_file() {
-                if let Some(ext) = entry.path().extension() {
-                    if ext == "sol" {
-                        files.push(entry.path().to_path_buf());
-                    }
-                }
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "sol") {
+                continue;
+            }
+            if self.is_excluded(path) {
+                continue;
+            }
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            if !canonical.starts_with(&root) {
+                continue;
+            }
+            if seen.insert(canonical) {
+                files.push(path.to_path_buf());
             }
         }
 
@@ -171,18 +246,38 @@ impl ProjectScanner {
         Ok(files)
     }
 
-    fn analyze_file(&mut self, file_path: &Path) -> Result<(), std::io::Error> {
+    fn is_excluded(&self, path: &Path) -> bool {
+        if self.exclude.is_empty() {
+            return false;
+        }
+        let raw = path.to_string_lossy().replace('\\', "/");
+        let relative = path
+            .strip_prefix(&self.project_path)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        self.exclude
+            .iter()
+            .any(|pattern| pattern.matches(&raw) || pattern.matches(&relative))
+    }
+
+    fn analyze_file(&mut self, file_path: &Path) -> Result<String, std::io::Error> {
         let relative_path = file_path
             .strip_prefix(&self.project_path)
             .unwrap_or(file_path);
 
-        println!("  📝 Analyzing: {}", relative_path.display());
+        let note = format!("  📝 Analyzing: {}", relative_path.display());
 
         // Read file content
-        let content = std::fs::read_to_string(file_path)?;
+        let raw = std::fs::read_to_string(file_path)?;
+        // Declarations are looked for in the comment-masked source: "handles the contract
+        // lifecycle" in a doc comment used to name the contract "the", and a
+        // commented-out import counted as a dependency. String literals are kept, since
+        // import paths live in them.
+        let content = crate::parser::strip_comments(&raw);
 
         // Extract contract information
-        let contract_name = self.extract_contract_name(&content);
+        let contract_name = self.extract_contract_name(&content, file_path);
         let imports = self.extract_imports(&content);
         let functions = self.extract_functions(&content);
         let modifiers = self.extract_modifiers(&content);
@@ -214,23 +309,29 @@ impl ProjectScanner {
 
         self.contracts
             .insert(file_path.to_path_buf(), contract_info);
-        Ok(())
+        Ok(note)
     }
 
-    fn extract_contract_name(&self, content: &str) -> String {
-        for line in content.lines() {
-            if line.contains("contract ") && !line.trim().starts_with("//") {
-                if let Some(start) = line.find("contract ") {
-                    let after_contract = &line[start + 9..];
-                    if let Some(end) =
-                        after_contract.find(|c: char| !c.is_alphanumeric() && c != '_')
-                    {
-                        return after_contract[..end].to_string();
-                    }
-                }
+    /// Name of the first `contract`/`interface`/`library` declared in the (masked)
+    /// source. Falls back to the file stem rather than the literal "Unknown", which every
+    /// interface-only file shared — and which therefore collapsed them into one node of
+    /// the dependency graph.
+    fn extract_contract_name(&self, masked: &str, file_path: &Path) -> String {
+        static DECL: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+            regex::Regex::new(
+                r"(?m)^\s*(?:abstract\s+)?(?:contract|interface|library)\s+([A-Za-z_$][\w$]*)",
+            )
+            .expect("valid contract declaration regex")
+        });
+        if let Some(caps) = DECL.captures(masked) {
+            if let Some(name) = caps.get(1) {
+                return name.as_str().to_string();
             }
         }
-        "Unknown".to_string()
+        file_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Unknown".to_string())
     }
 
     fn extract_imports(&self, content: &str) -> Vec<String> {
@@ -321,9 +422,7 @@ impl ProjectScanner {
         variables
     }
 
-    fn build_dependency_graph(&mut self) {
-        println!("  🔗 Building contract dependency graph...");
-
+    fn build_dependency_graph(&mut self) -> String {
         for info in self.contracts.values() {
             let mut deps = Vec::new();
 
@@ -334,13 +433,22 @@ impl ProjectScanner {
                 }
             }
 
-            self.dependencies.insert(info.name.clone(), deps);
+            // Two files declaring the same contract name are merged rather than one
+            // silently replacing the other.
+            self.dependencies
+                .entry(info.name.clone())
+                .or_default()
+                .extend(deps);
+        }
+        for deps in self.dependencies.values_mut() {
+            deps.sort();
+            deps.dedup();
         }
 
-        println!(
+        format!(
             "  ✅ Dependency graph built with {} contracts",
             self.dependencies.len()
-        );
+        )
     }
 
     fn extract_imported_contract(&self, import_statement: &str) -> Option<String> {
@@ -372,9 +480,7 @@ impl ProjectScanner {
         None
     }
 
-    fn analyze_cross_file_vulnerabilities(&mut self) {
-        println!("  🔍 Analyzing cross-file vulnerability impacts...");
-
+    fn analyze_cross_file_vulnerabilities(&mut self) -> String {
         let mut impact_count = 0;
 
         // Check for vulnerabilities that could affect other contracts
@@ -383,26 +489,149 @@ impl ProjectScanner {
 
             // Check which other contracts import this one
             if let Some(contract_info) = self.contracts.get(&vuln.file_path) {
-                for (other_path, other_info) in &self.contracts {
-                    if other_path != &vuln.file_path {
-                        // Check if other contract imports this one
-                        for import in &other_info.imports {
-                            if import.contains(&contract_info.name) {
-                                impacted_files.push(other_path.clone());
-                                impact_count += 1;
-                            }
-                        }
-                    }
-                }
+                let importers = Self::importers_of(&self.contracts, &vuln.file_path, contract_info);
+                impact_count += importers.len();
+                impacted_files = importers;
             }
 
             vuln.cross_file_impact = impacted_files;
         }
 
-        println!(
-            "  ✅ Found {} cross-file vulnerability impacts",
-            impact_count
+        format!("  ✅ Found {impact_count} cross-file vulnerability impacts")
+    }
+
+    /// Files that import `target`.
+    ///
+    /// The substring test `import.contains(name)` matched far too much (`Token` is inside
+    /// `IToken.sol`, `TokenVault.sol`, `"./mocks/TokenMock.sol"`, ...), so the impact count
+    /// and every "critical path" built from it were inflated. Compare the resolved import
+    /// path against the target file instead, and fall back to a word-boundary match on the
+    /// named-import list.
+    fn importers_of(
+        contracts: &BTreeMap<PathBuf, ContractInfo>,
+        target_path: &Path,
+        target: &ContractInfo,
+    ) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let target_file = target_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string());
+        for (other_path, other_info) in contracts {
+            if other_path == target_path {
+                continue;
+            }
+            let imports_target = other_info.imports.iter().any(|import| {
+                // `import "..."` path form: compare the resolved file.
+                if let Some(path) = import_path(import) {
+                    let resolved = other_path
+                        .parent()
+                        .map(|dir| dir.join(&path))
+                        .unwrap_or_else(|| PathBuf::from(&path));
+                    let same_by_path = resolved
+                        .canonicalize()
+                        .ok()
+                        .zip(target_path.canonicalize().ok())
+                        .map(|(a, b)| a == b)
+                        .unwrap_or(false);
+                    let same_by_name = target_file
+                        .as_deref()
+                        .is_some_and(|name| path.ends_with(name));
+                    if same_by_path || same_by_name {
+                        return true;
+                    }
+                }
+                // `import {A, B} from "..."` symbol form: exact symbol match.
+                named_imports(import).iter().any(|sym| sym == &target.name)
+            });
+            if imports_target {
+                out.push(other_path.clone());
+            }
+        }
+        out
+    }
+
+    /// Render the analysis report instead of printing it, so `--output` can receive it.
+    pub fn render_analysis_report(&self, result: &ProjectAnalysisResult) -> String {
+        let mut out = String::new();
+        macro_rules! line {
+            ($($arg:tt)*) => { let _ = writeln!(out, $($arg)*); };
+        }
+
+        line!(
+            "\n{}",
+            "📊 PROJECT SECURITY ANALYSIS REPORT".bright_blue().bold()
         );
+        line!("{}", "━".repeat(60).bright_blue());
+
+        line!("\n{}", "📋 Project Overview".bright_cyan().bold());
+        line!("  Total Files Scanned: {}", result.total_files);
+        line!("  Total Contracts: {}", result.total_contracts);
+        line!("  Total Vulnerabilities: {}", result.total_vulnerabilities);
+        line!("  Project Risk Score: {:.1}/100", result.risk_score);
+        if !result.skipped_files.is_empty() {
+            line!(
+                "  Files not analysed: {} (results are incomplete)",
+                result.skipped_files.len()
+            );
+        }
+
+        line!("\n{}", "⚠️ Risk Assessment".bright_yellow().bold());
+        let risk_level = match result.risk_score {
+            score if score >= 75.0 => "CRITICAL".red().bold(),
+            score if score >= 50.0 => "HIGH".bright_red().bold(),
+            score if score >= 25.0 => "MEDIUM".yellow().bold(),
+            score if score > 0.0 => "LOW".green().bold(),
+            _ => "MINIMAL".bright_green().bold(),
+        };
+        line!("  Overall Risk Level: {}", risk_level);
+
+        if !result.vulnerability_hotspots.is_empty() {
+            line!("\n{}", "🔥 Vulnerability Hotspots".bright_red().bold());
+            for (idx, hotspot) in result.vulnerability_hotspots.iter().take(5).enumerate() {
+                let relative_path = hotspot
+                    .file
+                    .strip_prefix(&self.project_path)
+                    .unwrap_or(&hotspot.file);
+                line!(
+                    "  {}. {} ({} issues, severity score: {:.1})",
+                    idx + 1,
+                    relative_path.display(),
+                    hotspot.vulnerability_count,
+                    hotspot.severity_score
+                );
+            }
+        }
+
+        if !result.critical_paths.is_empty() {
+            line!(
+                "\n{}",
+                "🚨 Critical Vulnerability Paths".bright_red().bold()
+            );
+            for (idx, path) in result.critical_paths.iter().take(3).enumerate() {
+                line!("  Path {}:", idx + 1);
+                line!("    Severity: {:?}", path.severity);
+                line!("    Description: {}", path.description);
+                line!("    Affected files:");
+                for file in &path.path {
+                    let relative_path = file.strip_prefix(&self.project_path).unwrap_or(file);
+                    line!("      - {}", relative_path.display());
+                }
+            }
+        }
+
+        if !result.dependency_graph.is_empty() {
+            line!("\n{}", "🔗 Contract Dependencies".bright_cyan().bold());
+            // Ordered map: the same five entries, in the same order, every run.
+            for (contract, deps) in result.dependency_graph.iter().take(5) {
+                if !deps.is_empty() {
+                    line!("  {} depends on: {:?}", contract, deps);
+                }
+            }
+        }
+
+        line!("\n{}", "━".repeat(60).bright_blue());
+        line!("{}", "✅ Analysis Complete".bright_green().bold());
+        out
     }
 
     fn identify_critical_paths(&self) -> Vec<CriticalPath> {
@@ -500,80 +729,43 @@ impl ProjectScanner {
         (base_score * impact_multiplier).min(100.0)
     }
 
+    /// Print the analysis report (the rendered form is what `--output` receives).
     pub fn print_analysis_report(&self, result: &ProjectAnalysisResult) {
-        println!(
-            "\n{}",
-            "📊 PROJECT SECURITY ANALYSIS REPORT".bright_blue().bold()
-        );
-        println!("{}", "━".repeat(60).bright_blue());
-
-        // Overview
-        println!("\n{}", "📋 Project Overview".bright_cyan().bold());
-        println!("  Total Files Scanned: {}", result.total_files);
-        println!("  Total Contracts: {}", result.total_contracts);
-        println!("  Total Vulnerabilities: {}", result.total_vulnerabilities);
-        println!("  Project Risk Score: {:.1}/100", result.risk_score);
-
-        // Risk Assessment
-        println!("\n{}", "⚠️ Risk Assessment".bright_yellow().bold());
-        let risk_level = match result.risk_score {
-            score if score >= 75.0 => "CRITICAL".red().bold(),
-            score if score >= 50.0 => "HIGH".bright_red().bold(),
-            score if score >= 25.0 => "MEDIUM".yellow().bold(),
-            score if score > 0.0 => "LOW".green().bold(),
-            _ => "MINIMAL".bright_green().bold(),
-        };
-        println!("  Overall Risk Level: {}", risk_level);
-
-        // Vulnerability Hotspots
-        if !result.vulnerability_hotspots.is_empty() {
-            println!("\n{}", "🔥 Vulnerability Hotspots".bright_red().bold());
-            for (idx, hotspot) in result.vulnerability_hotspots.iter().take(5).enumerate() {
-                let relative_path = hotspot
-                    .file
-                    .strip_prefix(&self.project_path)
-                    .unwrap_or(&hotspot.file);
-                println!(
-                    "  {}. {} ({} issues, severity score: {:.1})",
-                    idx + 1,
-                    relative_path.display(),
-                    hotspot.vulnerability_count,
-                    hotspot.severity_score
-                );
-            }
-        }
-
-        // Critical Paths
-        if !result.critical_paths.is_empty() {
-            println!(
-                "\n{}",
-                "🚨 Critical Vulnerability Paths".bright_red().bold()
-            );
-            for (idx, path) in result.critical_paths.iter().take(3).enumerate() {
-                println!("  Path {}:", idx + 1);
-                println!("    Severity: {:?}", path.severity);
-                println!("    Description: {}", path.description);
-                println!("    Affected files:");
-                for file in &path.path {
-                    let relative_path = file.strip_prefix(&self.project_path).unwrap_or(file);
-                    println!("      - {}", relative_path.display());
-                }
-            }
-        }
-
-        // Dependency Graph Summary
-        if !result.dependency_graph.is_empty() {
-            println!("\n{}", "🔗 Contract Dependencies".bright_cyan().bold());
-            for (contract, deps) in result.dependency_graph.iter().take(5) {
-                if !deps.is_empty() {
-                    println!("  {} depends on: {:?}", contract, deps);
-                }
-            }
-        }
-
-        println!("\n{}", "━".repeat(60).bright_blue());
-        println!("{}", "✅ Analysis Complete".bright_green().bold());
+        println!("{}", self.render_analysis_report(result));
     }
+}
+
+/// The quoted path of an `import` statement, if it has one.
+fn import_path(import: &str) -> Option<String> {
+    let after = import
+        .split_once('"')
+        .map(|(_, rest)| ('"', rest))
+        .or_else(|| import.split_once('\'').map(|(_, rest)| ('\'', rest)))?;
+    let (quote, rest) = after;
+    rest.split(quote).next().map(|s| s.to_string())
+}
+
+/// The symbols of an `import {A, B as C} from "..."` statement.
+fn named_imports(import: &str) -> Vec<String> {
+    let Some(open) = import.find('{') else {
+        return Vec::new();
+    };
+    let rest = &import[open + 1..];
+    let Some(close) = rest.find('}') else {
+        return Vec::new();
+    };
+    rest[..close]
+        .split(',')
+        .map(|part| {
+            // `A as B` imports A under the name B; the dependency is on A.
+            part.split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 #[cfg(test)]

@@ -90,7 +90,22 @@ def summarise(raw_path: str, corpus_dir: str) -> dict[str, Any]:
             per_file.setdefault(name, 0)
             per_file_categories.setdefault(name, [])
 
+    # An incomplete scan invalidates the comparison: a file the scanner skipped or
+    # crashed on contributes zero findings, which reads as an improvement on the clean
+    # corpus and as a regression on the vuln corpus. Carried through so `main()` can
+    # refuse to compare (the harness used to ignore both fields entirely).
+    scan_errors = [
+        {
+            "file": entry.get("file", "?"),
+            "kind": entry.get("kind", "?"),
+            "error": entry.get("error", ""),
+        }
+        for entry in (report.get("errors") or [])
+    ]
+
     return {
+        "scan_complete": bool(report.get("scan_complete", True)) and not scan_errors,
+        "scan_errors": scan_errors,
         "files": len(per_file),
         "total": total,
         "categories": dict(sorted(categories.items())),
@@ -204,6 +219,24 @@ def main() -> int:
         vuln = summarise(args.vuln_raw, args.vuln_dir)
     except (OSError, ValueError) as exc:
         print(f"error: could not read scanner output: {exc}", file=sys.stderr)
+        return 2
+
+    # Refuse to compare an incomplete scan against the baseline.
+    incomplete = [
+        (label, summary)
+        for label, summary in (("clean", clean), ("vuln", vuln))
+        if not summary.get("scan_complete", True)
+    ]
+    if incomplete:
+        for label, summary in incomplete:
+            print(
+                f"error: the {label} corpus scan did not complete "
+                f"({len(summary.get('scan_errors', []))} file(s) not scanned); "
+                f"the comparison would be meaningless",
+                file=sys.stderr,
+            )
+            for entry in summary.get("scan_errors", [])[:10]:
+                print(f"  [{entry['kind']}] {entry['file']}: {entry['error']}", file=sys.stderr)
         return 2
 
     expectations = read_expectations(args.vuln_dir)

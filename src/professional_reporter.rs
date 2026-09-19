@@ -26,6 +26,10 @@ pub struct FindingSummary {
 pub struct ProfessionalReporter {
     pub audit_info: AuditInfo,
     pub findings: Vec<DetailedFinding>,
+    /// Finding numbering, per severity prefix, across the WHOLE audit. It used to be a
+    /// local of `add_vulnerabilities`, which is called once per file, so a directory audit
+    /// emitted `C-01`/`M-01` again for every file and the report had duplicate ids.
+    finding_counter: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -63,17 +67,18 @@ impl ProfessionalReporter {
         Self {
             audit_info,
             findings: Vec::new(),
+            finding_counter: HashMap::new(),
         }
     }
 
     pub fn add_vulnerabilities(&mut self, vulnerabilities: Vec<Vulnerability>, file_path: &str) {
-        let mut finding_counter = HashMap::new();
-
         for vuln in vulnerabilities {
             let severity_key = self.get_severity_prefix(&vuln.severity);
-            let counter = finding_counter.entry(severity_key.clone()).or_insert(0);
+            let counter = self
+                .finding_counter
+                .entry(severity_key.clone())
+                .or_insert(0);
             *counter += 1;
-
             let finding_id = format!("{}-{:02}", severity_key, counter);
             let detailed_finding = self.convert_to_detailed_finding(vuln, finding_id, file_path);
             self.findings.push(detailed_finding);
@@ -97,6 +102,7 @@ impl ProfessionalReporter {
         file_path: &str,
     ) -> DetailedFinding {
         let contract_function = self.extract_function_from_code(&vuln.code_snippet);
+        let contract_name = contract_name_for(&vuln, file_path);
         let github_links = if let Some(repo) = &self.audit_info.repository_url {
             vec![format!("{}#L{}", repo, vuln.line_number)]
         } else {
@@ -104,8 +110,8 @@ impl ProfessionalReporter {
         };
 
         let severity = vuln.severity.clone();
-        let title = self.generate_professional_title(&vuln, &contract_function);
-        let summary = self.generate_summary(&vuln);
+        let title = self.generate_professional_title(&vuln, &contract_function, &contract_name);
+        let summary = self.generate_summary(&vuln, &contract_name);
         let vulnerability_details = self.generate_vulnerability_details(&vuln, file_path);
         let impact = self.generate_impact(&vuln);
         let proof_of_concept = self.generate_proof_of_concept(&vuln);
@@ -161,31 +167,23 @@ impl ProfessionalReporter {
         "Unknown".to_string()
     }
 
-    fn generate_professional_title(&self, vuln: &Vulnerability, function: &str) -> String {
+    fn generate_professional_title(
+        &self,
+        vuln: &Vulnerability,
+        function: &str,
+        contract: &str,
+    ) -> String {
         if function != "Unknown" && !function.is_empty() {
-            format!(
-                "{} in {}::{}",
-                vuln.title,
-                self.extract_contract_name(),
-                function
-            )
+            format!("{} in {}::{}", vuln.title, contract, function)
         } else {
-            vuln.title.clone()
+            format!("{} in {}", vuln.title, contract)
         }
     }
 
-    fn extract_contract_name(&self) -> String {
-        if let Some(name) = self.audit_info.project_name.split_whitespace().last() {
-            name.to_string()
-        } else {
-            "Contract".to_string()
-        }
-    }
-
-    fn generate_summary(&self, vuln: &Vulnerability) -> String {
+    fn generate_summary(&self, vuln: &Vulnerability, contract: &str) -> String {
         format!(
             "The {} contract contains a {} vulnerability. {}",
-            self.extract_contract_name(),
+            contract,
             vuln.category.as_str().to_lowercase(),
             vuln.description
         )
@@ -951,4 +949,33 @@ The audit covered the complete smart contract codebase, including:
 
         content
     }
+}
+
+/// The contract a finding belongs to.
+///
+/// This used to be `audit_info.project_name.split_whitespace().last()` — the last token of
+/// `"<project> - Security Analysis"` — so every finding in every audit was attributed to a
+/// contract called "Analysis". The declaration around the finding is the real answer; the
+/// scanned file's stem is the fallback.
+fn contract_name_for(vuln: &Vulnerability, file_path: &str) -> String {
+    static DECL: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?:abstract\s+)?(?:contract|interface|library)\s+([A-Za-z_$][\w$]*)")
+            .expect("valid contract declaration regex")
+    });
+    for haystack in [
+        vuln.context_before.as_deref().unwrap_or(""),
+        vuln.code_snippet.as_str(),
+        vuln.context_after.as_deref().unwrap_or(""),
+    ] {
+        if let Some(caps) = DECL.captures(haystack) {
+            if let Some(name) = caps.get(1) {
+                return name.as_str().to_string();
+            }
+        }
+    }
+    std::path::Path::new(file_path)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| "Contract".to_string())
 }

@@ -51,6 +51,28 @@ pub struct SlitherElement {
 #[derive(Debug, Clone, Deserialize)]
 pub struct SourceMapping {
     pub lines: Option<Vec<usize>>,
+    /// Path Slither reports the finding in, relative to its working directory. Dropping
+    /// this made every Slither-only finding land in *every* scanned file.
+    #[serde(default)]
+    pub filename_relative: Option<String>,
+    /// Absolute path, used when `filename_relative` is absent.
+    #[serde(default)]
+    pub filename_absolute: Option<String>,
+}
+
+impl SlitherFinding {
+    /// The file this finding belongs to, as Slither reported it.
+    pub fn file(&self) -> Option<&str> {
+        self.elements
+            .iter()
+            .filter_map(|e| e.source_mapping.as_ref())
+            .find_map(|sm| {
+                sm.filename_relative
+                    .as_deref()
+                    .or(sm.filename_absolute.as_deref())
+            })
+            .filter(|name| !name.is_empty())
+    }
 }
 
 /// Result of correlating 41Swara findings with Slither
@@ -143,6 +165,25 @@ impl SlitherIntegration {
         self.slither_findings = output.results.map(|r| r.detectors).unwrap_or_default();
 
         Ok(self.slither_findings.len())
+    }
+
+    /// Every loaded Slither finding.
+    pub fn findings(&self) -> &[SlitherFinding] {
+        &self.slither_findings
+    }
+
+    /// A view of this integration restricted to one file's findings, so that a
+    /// directory scan correlates each file against the findings Slither actually
+    /// reported for it.
+    pub fn restricted_to(&self, keep: impl Fn(&SlitherFinding) -> bool) -> Self {
+        Self {
+            slither_findings: self
+                .slither_findings
+                .iter()
+                .filter(|f| keep(f))
+                .cloned()
+                .collect(),
+        }
     }
 
     /// Correlate 41Swara findings with Slither findings
@@ -522,6 +563,30 @@ mod tests {
         assert_eq!(both.unified_severity, VulnerabilitySeverity::High);
         // It is higher than the raw Swara confidence (0.7), proving corroboration.
         assert!(both.adjusted_confidence > 0.7);
+    }
+
+    #[test]
+    fn a_finding_knows_which_file_it_belongs_to() {
+        // `filename_relative` was not declared, so it was dropped and every Slither-only
+        // finding was merged into every scanned file.
+        let mut integ = SlitherIntegration::new();
+        let count = integ
+            .load_from_string(
+                r#"{"success": true, "error": null, "results": {"detectors": [
+                    {"check":"a","impact":"High","confidence":"High","description":"d1",
+                     "elements":[{"name":"f","source_mapping":{"lines":[1],
+                        "filename_relative":"src/B.sol",
+                        "filename_absolute":"/abs/src/B.sol"}}]},
+                    {"check":"b","impact":"Low","confidence":"Low","description":"d2",
+                     "elements":[{"name":"g","source_mapping":{"lines":[2]}}]}
+                ]}}"#,
+            )
+            .expect("parse");
+        assert_eq!(count, 2);
+        assert_eq!(integ.findings()[0].file(), Some("src/B.sol"));
+        assert_eq!(integ.findings()[1].file(), None);
+        let scoped = integ.restricted_to(|f| f.file() == Some("src/B.sol"));
+        assert_eq!(scoped.findings().len(), 1);
     }
 
     #[test]
