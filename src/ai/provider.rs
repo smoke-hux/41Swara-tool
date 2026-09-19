@@ -134,11 +134,15 @@ pub enum AiError {
     BudgetExceeded { spent_usd: f64, cap_usd: f64 },
     /// The configured request cap has been reached.
     RequestCapReached(usize),
+    /// The requested provider configuration is refused (e.g. a credential would have to
+    /// travel in cleartext to a remote host).
+    Config(String),
 }
 
 impl fmt::Display for AiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            AiError::Config(m) => write!(f, "invalid AI configuration: {m}"),
             AiError::MissingApiKey => write!(
                 f,
                 "{ANTHROPIC_KEY_ENV} is not set. Export it, or run with `--provider ollama` for a fully local review."
@@ -235,6 +239,16 @@ impl AnthropicProvider {
             .ok()
             .filter(|k| !k.trim().is_empty())
             .ok_or(AiError::MissingApiKey)?;
+        // An API key must never travel in cleartext to another host. A local proxy over
+        // plain HTTP is fine and remains allowed.
+        let effective_base = base.unwrap_or(ANTHROPIC_BASE);
+        if effective_base.starts_with("http://") && !base_is_loopback(effective_base) {
+            return Err(AiError::Config(format!(
+                "refusing to send ANTHROPIC_API_KEY over cleartext HTTP to a remote host \
+                 ({effective_base}); use https, or point --ai-base-url at localhost"
+            )));
+        }
+
         Ok(Self {
             api_key,
             model: model.unwrap_or(DEFAULT_ANTHROPIC_MODEL).to_string(),
@@ -246,6 +260,10 @@ impl AnthropicProvider {
             max_retries,
             agent: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(timeout_secs))
+                // No redirects: `ureq` strips `authorization`/`cookie` when following one
+                // but not a custom header, so `x-api-key` would be replayed to whatever
+                // host the redirect names. A 3xx is surfaced as an error instead.
+                .redirects(0)
                 .build(),
             use_fallbacks: std::sync::atomic::AtomicBool::new(server_side_fallbacks),
         })
@@ -268,7 +286,9 @@ impl AnthropicProvider {
             "messages": [{ "role": "user", "content": user }],
         });
         if fallbacks {
-            body["betas"] = json!([FALLBACK_BETA]);
+            // `betas` belongs in the `anthropic-beta` HEADER (see `send_once`); only the
+            // feature's own field goes in the body. Sending `betas` here made the first
+            // request of every run a 400 that was then retried without fallbacks.
             body["fallbacks"] = json!("default");
         }
         body
@@ -276,13 +296,16 @@ impl AnthropicProvider {
 
     fn send_once(&self, body: &Value) -> Result<Completion, AiError> {
         let url = format!("{}/v1/messages", self.base);
-        let resp = self
+        let mut request = self
             .agent
             .post(&url)
             .set("x-api-key", &self.api_key)
             .set("anthropic-version", ANTHROPIC_VERSION)
-            .set("content-type", "application/json")
-            .send_json(body);
+            .set("content-type", "application/json");
+        if body.get("fallbacks").is_some() {
+            request = request.set("anthropic-beta", FALLBACK_BETA);
+        }
+        let resp = request.send_json(body);
 
         match resp {
             Ok(r) => parse_anthropic(r),
@@ -444,6 +467,28 @@ fn parse_retry_after(body: &str) -> Option<u64> {
 // Ollama
 // ---------------------------------------------------------------------------------
 
+/// Does this base URL point at this machine?
+///
+/// Host-only check (no DNS): the loopback literals and `localhost`. Anything else — a LAN
+/// address, a tunnel host, a name that happens to resolve to 127.0.0.1 — counts as remote,
+/// which is the safe direction for a disclosure notice.
+pub(crate) fn base_is_loopback(base: &str) -> bool {
+    let without_scheme = base.split_once("://").map(|(_, rest)| rest).unwrap_or(base);
+    let host = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or_else(|| without_scheme.split(['/', '?', '#']).next().unwrap_or(""));
+    let host = host.strip_prefix('[').map_or_else(
+        || host.split(':').next().unwrap_or(host),
+        |v6| v6.split_once(']').map(|(h, _)| h).unwrap_or(v6),
+    );
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "0:0:0:0:0:0:0:1")
+        || host.starts_with("127.")
+}
+
 /// Local Ollama provider. Free, and keeps source on the machine.
 pub struct OllamaProvider {
     model: String,
@@ -538,7 +583,10 @@ impl Provider for OllamaProvider {
     }
 
     fn transmits_offsite(&self) -> bool {
-        false
+        // "Local" is a property of the endpoint, not of the provider kind: with
+        // `--ai-base-url http://ollama.example.com` the source leaves the machine, and the
+        // disclosure notice must say so.
+        !base_is_loopback(&self.base)
     }
 
     fn complete(&self, system: &str, user: &str, max_tokens: u32) -> Result<Completion, AiError> {
@@ -569,6 +617,38 @@ impl Provider for OllamaProvider {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn loopback_detection_covers_the_forms_a_user_types() {
+        for local in [
+            "http://localhost:11434",
+            "http://127.0.0.1:11434",
+            "http://127.0.0.5",
+            "http://[::1]:11434",
+            "https://localhost/v1",
+        ] {
+            assert!(base_is_loopback(local), "{local} should be local");
+        }
+        for remote in [
+            "http://ollama.example.com:11434",
+            "https://api.anthropic.com",
+            "http://192.168.1.10:11434",
+            "http://user@evil.example/ollama",
+        ] {
+            assert!(!base_is_loopback(remote), "{remote} should be remote");
+        }
+    }
+
+    #[test]
+    fn ollama_is_offsite_when_pointed_at_a_remote_host() {
+        let local = OllamaProvider::new(None, None, 5, 0);
+        assert!(!local.transmits_offsite());
+        let remote = OllamaProvider::new(None, Some("http://ollama.example.com:11434"), 5, 0);
+        assert!(
+            remote.transmits_offsite(),
+            "a remote Ollama endpoint still sends source off the machine"
+        );
+    }
     use super::*;
 
     #[test]

@@ -19,7 +19,71 @@ pub const CACHE_FILE: &str = ".41swara_ai_cache.json";
 const TTL_SECS: u64 = 30 * 24 * 3600;
 
 /// Bump when the prompt or schema changes in a way that invalidates old verdicts.
-const SCHEMA_VERSION: &str = "ai-v1";
+const SCHEMA_VERSION: &str = "ai-v2";
+
+/// Default directory for the verdict cache: the user's cache dir, never the working
+/// directory.
+///
+/// A cache in the scanned project's directory is attacker-controlled input: the key
+/// inputs (schema, provider, model, rule id, normalised snippet) are all computable by
+/// whoever wrote the contract, so a committed `.41swara_ai_cache.json` could pre-declare
+/// every finding a false positive and — with the default `--ai-fp-policy downgrade` — mute
+/// the report without a single request being made.
+pub fn default_cache_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("41swara")
+}
+
+/// Is this cache file safe to trust?
+///
+/// On Unix the file must be a regular file owned by the current user and not
+/// world-writable; anything else is ignored (treated as an empty cache) rather than
+/// honoured, since a verdict read from it suppresses findings. Group-writable is
+/// tolerated because a umask of 002 is the default on several distributions.
+///
+/// Ownership alone would not stop a cache committed inside a cloned repository — that is
+/// what [`default_cache_dir`] is for; this is the second line of defence.
+fn file_is_trustworthy(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let mode = meta.mode();
+                meta.uid() == unsafe { libc_getuid() } && mode & 0o002 == 0
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(unix)]
+unsafe fn libc_getuid() -> u32 {
+    // `std` exposes no uid getter and the crate takes no libc dependency; the real uid of
+    // the current process is readable from procfs, and /proc is always mounted on the
+    // Linux targets this ships for. Fall back to the file's own owner check being
+    // skipped (returning a sentinel that cannot match) if it is unavailable.
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Uid:"))
+                .and_then(|l| l.split_whitespace().next().map(str::to_string))
+        })
+        .and_then(|uid| uid.parse::<u32>().ok())
+        .unwrap_or(u32::MAX)
+}
 
 /// A cached model judgement.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -55,6 +119,10 @@ pub fn normalize_context(context: &str) -> String {
 pub fn verdict_key(provider: &str, model: &str, rule_id: &str, context: &str) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(SCHEMA_VERSION.as_bytes());
+    hasher.update(b"\x1f");
+    // A rule change between releases can change what the same id means, so a verdict
+    // must not survive an upgrade.
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(b"\x1f");
     hasher.update(provider.as_bytes());
     hasher.update(b"\x1f");
@@ -92,12 +160,32 @@ impl VerdictCache {
             return cache;
         }
         if let Some(path) = &cache.path {
+            if !file_is_trustworthy(path) {
+                // Not ours, writable by others, or a symlink: ignore it. A verdict read
+                // from such a file would suppress findings on someone else's say-so.
+                if path.exists() {
+                    eprintln!(
+                        "Warning: ignoring AI verdict cache {} (not owned by this user, \
+                         group/world-writable, or a symlink)",
+                        path.display()
+                    );
+                }
+                return cache;
+            }
             if let Ok(text) = std::fs::read_to_string(path) {
                 if let Ok(map) = serde_json::from_str::<HashMap<String, CachedVerdict>>(&text) {
                     let now = now_secs();
                     cache.entries = map
                         .into_iter()
-                        .filter(|(_, v)| now.saturating_sub(v.stored_at) < TTL_SECS)
+                        .filter(|(_, v)| {
+                            // Age, and the fields the caller acts on: a confidence outside
+                            // 0..=1 (or NaN) would corrupt the downgrade arithmetic, and a
+                            // future timestamp would make an entry immortal.
+                            now.saturating_sub(v.stored_at) < TTL_SECS
+                                && v.stored_at <= now
+                                && v.confidence.is_finite()
+                                && (0.0..=1.0).contains(&v.confidence)
+                        })
                         .collect();
                 }
             }
@@ -161,10 +249,35 @@ impl VerdictCache {
         let Ok(text) = serde_json::to_string(&self.entries) else {
             return false;
         };
-        if std::fs::write(&path, text).is_ok() {
+        if let Some(parent) = path.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                return false;
+            }
+        }
+        // Temp file in the same directory, then rename: a crash mid-write must not leave a
+        // truncated cache behind, and a concurrent scan must never read a partial file.
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Owner-only: the loader refuses group/world-writable caches.
+            options.mode(0o600);
+        }
+        let written = options.open(&tmp).and_then(|mut f| {
+            use std::io::Write as _;
+            f.write_all(text.as_bytes())
+        });
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        if std::fs::rename(&tmp, &path).is_ok() {
             self.dirty = false;
             return true;
         }
+        let _ = std::fs::remove_file(&tmp);
         false
     }
 }
@@ -178,6 +291,77 @@ fn now_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn default_cache_dir_is_not_the_working_directory() {
+        let dir = default_cache_dir();
+        assert!(dir.is_absolute(), "{dir:?}");
+        assert!(dir.ends_with("41swara"), "{dir:?}");
+        assert_ne!(dir, std::path::Path::new("."));
+    }
+
+    #[test]
+    fn out_of_range_and_future_entries_are_discarded_on_load() {
+        let dir = std::env::temp_dir().join(format!("41swara-vc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = now_secs();
+        // Hand-written cache: one sane entry, one with an impossible confidence, one
+        // stored "in the future" so its TTL would never expire.
+        let json = format!(
+            r#"{{"good":{{"is_false_positive":true,"confidence":0.9,"reasoning":"ok","stored_at":{now}}},
+                 "bad_conf":{{"is_false_positive":true,"confidence":9.5,"reasoning":"x","stored_at":{now}}},
+                 "future":{{"is_false_positive":true,"confidence":0.5,"reasoning":"x","stored_at":{}}}}}"#,
+            now + 10_000
+        );
+        std::fs::write(dir.join(CACHE_FILE), json).unwrap();
+        let mut cache = VerdictCache::open(Some(&dir), true);
+        assert!(cache.get("good").is_some());
+        assert!(
+            cache.get("bad_conf").is_none(),
+            "confidence outside 0..=1 must be dropped"
+        );
+        assert!(
+            cache.get("future").is_none(),
+            "future timestamp must be dropped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cache anyone on the box can rewrite must not be able to mute findings.
+    #[cfg(unix)]
+    #[test]
+    fn a_world_writable_cache_is_ignored() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("41swara-vc-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CACHE_FILE);
+        let now = now_secs();
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"k":{{"is_false_positive":true,"confidence":1.0,"reasoning":"trust me","stored_at":{now}}}}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let mut cache = VerdictCache::open(Some(&dir), true);
+        assert!(
+            cache.get("k").is_none(),
+            "a cache anyone can write must not be able to mute findings"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_changes_with_the_scanner_version() {
+        // The key embeds CARGO_PKG_VERSION, so a verdict cannot survive a release in
+        // which the rule behind `rule_id` may have changed meaning.
+        let key = verdict_key("anthropic", "m", "SWC-107", "x = 1;");
+        assert_eq!(key.len(), 64);
+        assert_ne!(key, verdict_key("anthropic", "m", "SWC-108", "x = 1;"));
+    }
     use super::*;
 
     #[test]

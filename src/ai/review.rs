@@ -349,6 +349,25 @@ impl AiSession {
     }
 
     /// Project the cost of reviewing one file without contacting anything.
+    /// Label for a file in an outgoing prompt.
+    ///
+    /// Never the absolute path: on a desktop checkout that carries the account name, and
+    /// the model only needs enough to reason about the file. The last two components are
+    /// kept so sibling files stay distinguishable.
+    fn prompt_label(path: &Path) -> String {
+        let mut parts: Vec<String> = path
+            .components()
+            .rev()
+            .take(2)
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        parts.reverse();
+        if parts.is_empty() {
+            return path.display().to_string();
+        }
+        parts.join("/")
+    }
+
     pub fn estimate_file(
         &self,
         path: &Path,
@@ -358,7 +377,7 @@ impl AiSession {
         let scrubbed = redact::redact(source);
         let lines: Vec<&str> = scrubbed.text.lines().collect();
         let briefs = self.build_briefs(&lines, vulns);
-        let label = path.display().to_string();
+        let label = Self::prompt_label(path);
         let mut estimate = self.estimate_batches(&label, &self.batch(briefs));
         if self.config.deep {
             estimate.add(self.estimate_deep(&label, &scrubbed.text, vulns));
@@ -394,7 +413,7 @@ impl AiSession {
             .map(|k| k.label().to_string())
             .collect();
         let lines: Vec<&str> = scrubbed.text.lines().collect();
-        let label = path.display().to_string();
+        let label = Self::prompt_label(path);
 
         let before = self.snapshot();
         let cache_before = self
