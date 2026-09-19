@@ -1350,7 +1350,7 @@ static LOCAL_DECL: Lazy<Regex> = Lazy::new(|| {
 ///
 /// Scans back to the start of the statement and checks whether `name` is preceded by a type.
 fn is_local_declaration(code: &str, at: usize, name: &str) -> bool {
-    let start = code[..at].rfind([';', '{', '}']).map_or(0, |i| i);
+    let start = code[..at].rfind([';', '{', '}']).unwrap_or(0);
     let stmt = &code[start..code[at..].find(';').map_or(code.len(), |i| at + i + 1)];
     LOCAL_DECL
         .captures(stmt)
