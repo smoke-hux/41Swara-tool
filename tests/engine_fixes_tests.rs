@@ -838,6 +838,46 @@ fn dead_role_assignment_without_validation_is_reportable() {
     );
 }
 
+/// `internal`/`private` excuses a swap because an internal helper has no external entry
+/// point to sandwich -- a claim about the ENCLOSING FUNCTION. Both layers tested it as a
+/// bare substring over a window, so an ordinary `uint256 private lastTrade;` state variable
+/// answered it: two Criticals and a High vanished from a swap passing a literal 0 as
+/// `amountOutMin`. A private state variable says nothing about who may call the swap.
+#[test]
+fn dead_private_state_var_does_not_excuse_a_zero_slippage_swap() {
+    let findings = scan("dead_slippage_private_state_var.sol");
+    assert!(
+        has(&findings, "Zero Slippage Swap"),
+        "`uint256 private lastTrade;` is a storage declaration, not the swap's visibility:\n{}",
+        summary(&findings)
+    );
+}
+
+/// The over-correction guard for the test above: a genuinely `internal` swap helper really
+/// does have no external entry point, and must stay suppressed.
+#[test]
+fn dead_internal_swap_helper_is_still_excused() {
+    let findings = scan("dead_slippage_internal_function.sol");
+    assert!(
+        !has(&findings, "Zero Slippage Swap"),
+        "an internal helper cannot be entered directly by a searcher:\n{}",
+        summary(&findings)
+    );
+}
+
+/// The AMM analyzer's backward window was a flat 30 lines, so it reached past the enclosing
+/// declaration into the PREVIOUS function -- the same "one function must not excuse its
+/// neighbour" defect the forward windows had. Here `commitTrade` is a different function.
+#[test]
+fn dead_neighbouring_commit_reveal_does_not_excuse_the_next_swap() {
+    let findings = scan("dead_slippage_neighbour_commit.sol");
+    assert!(
+        has(&findings, "Zero Slippage Swap"),
+        "`commitTrade` protects itself, not `badSwap`:\n{}",
+        summary(&findings)
+    );
+}
+
 /// Un-killing the rule above exposed that it never asserted its own title: it fired whether
 /// or not the address was validated, because the FP-3 check keys on "Zero Address" and this
 /// title says "Address Validation". And its `grantRole\s*\(` matches the `_grantRole(` that

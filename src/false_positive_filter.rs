@@ -3435,18 +3435,33 @@ impl FalsePositiveFilter {
         ctx: &ContractContext,
         only_slippage: bool,
     ) -> bool {
-        let snippet = vuln.code_snippet.to_lowercase();
         // Bounded by the enclosing function: a flat 35-line look-ahead reached into the NEXT
         // function, whose `minAmountOut` / `deadline` parameter then excused this one.
         let context = self
             .function_scoped_window(content, ctx, vuln.line_number, 3, 35)
             .to_lowercase();
 
-        if snippet.contains(" internal ")
-            || snippet.contains(" private ")
-            || context.contains(" internal ")
-            || context.contains(" private ")
-        {
+        // An `internal`/`private` function has no external entry point, so no searcher can
+        // position a trade around it -- that is the excuse here, and it is a statement about
+        // the ENCLOSING FUNCTION's visibility. As a substring test over the snippet and a
+        // 3-line lookback it was also answered by a STATE VARIABLE: `uint256 private
+        // lastTrade;` declared above the function silenced "Zero Slippage Swap - Extreme
+        // Sandwich Risk" (Critical), "Zero Slippage in swapExactTokensForTokens" (Critical)
+        // and "Sandwich-Attackable Swap" (High) on a swap passing a literal 0 as
+        // `amountOutMin`. A private state variable says nothing about who may call the swap,
+        // and almost every contract has one. `function_scoped_window` clamps only its
+        // look-AHEAD to the enclosing function, so the lookback reached contract scope.
+        //
+        // Read the enclosing function's own header instead -- `enclosing_function_header`
+        // spans continuation lines, so `)\n    internal\n{` is seen too.
+        let header_lines: Vec<&str> = content.lines().collect();
+        let enclosing_has_no_external_entry =
+            enclosing_function_header(&header_lines, vuln.line_number.saturating_sub(1))
+                .is_some_and(|header| {
+                    let padded = format!(" {} ", header.trim().to_lowercase());
+                    padded.contains(" internal ") || padded.contains(" private ")
+                });
+        if enclosing_has_no_external_entry {
             return false;
         }
         if ctx.is_test_contract {

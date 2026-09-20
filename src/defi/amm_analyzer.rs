@@ -300,11 +300,19 @@ impl AMMAnalyzer {
                     // Check if the swap is protected
                     let func_context = self.get_function_context(content, idx);
 
-                    // Check for commit-reveal or private mempool patterns
+                    // Check for commit-reveal or private mempool patterns.
+                    //
+                    // `private` is gone: rules run on comment-stripped source, so the
+                    // "private mempool" this was reaching for is never visible here, and
+                    // `private` is a reserved word that cannot be an identifier either. The
+                    // only thing it could ever match was the VISIBILITY keyword -- so an
+                    // ordinary `uint256 private lastTrade;` above the function suppressed
+                    // "Zero Slippage Swap - Extreme Sandwich Risk" (Critical) on a swap
+                    // passing a literal 0 as `amountOutMin`. The alternative could produce
+                    // false negatives and nothing else.
                     if !func_context.contains("commit")
                         && !func_context.contains("reveal")
                         && !func_context.contains("flashbots")
-                        && !func_context.contains("private")
                     {
                         // Check slippage
                         // `contains("0,")` also matched `1000,`, `500,`, `type(uint256).max,`
@@ -469,7 +477,23 @@ impl AMMAnalyzer {
         body
     }
 
+    /// The text from the enclosing callable's declaration down to `line_idx`.
+    ///
+    /// The window deliberately looks BACKWARDS: what both callers ask is "which function am
+    /// I inside, and what did it establish before this line?", and a declaration always
+    /// precedes its body. It used to be a flat 30 lines, which is the same defect the
+    /// forward windows had -- it reached past the declaration into the PREVIOUS function,
+    /// so that function's text answered this one's question: a neighbour's `commit`/`reveal`
+    /// suppressed a zero-slippage swap, and a neighbour's `receive`/`fallback` made an
+    /// unrelated Curve price read look like a callback. Stopping at the declaration keeps
+    /// the evidence local; 30 lines remains the cap when no declaration is in reach.
     fn get_function_context(&self, content: &str, line_idx: usize) -> String {
+        static CALLABLE_DECL: Lazy<Regex> = Lazy::new(|| {
+            Regex::new(
+                r"^\s*(?:function\s+\w+|constructor\s*\(|receive\s*\(|fallback\s*\(|modifier\s+\w+)",
+            )
+            .expect("invalid callable declaration regex")
+        });
         let lines: Vec<&str> = content.lines().collect();
         // `lines.len() - 1` underflows on empty input, and an out-of-range `line_idx`
         // would invert the range and panic. Both are guarded rather than assumed.
@@ -477,7 +501,11 @@ impl AMMAnalyzer {
             return String::new();
         }
         let end = line_idx.min(lines.len() - 1);
-        let start = line_idx.saturating_sub(30).min(end);
+        let floor = end.saturating_sub(30);
+        let start = (floor..=end)
+            .rev()
+            .find(|&i| CALLABLE_DECL.is_match(lines[i]))
+            .unwrap_or(floor);
         lines[start..=end].join("\n")
     }
 
