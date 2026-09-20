@@ -464,10 +464,24 @@ impl EIPAnalyzer {
                 eip_number: 2612,
                 vulnerability_id: "EIP2612-001".to_string(),
                 title: "Permit Signature Replay Attack".to_string(),
-                description: "Permit signatures can be replayed on different chains if DOMAIN_SEPARATOR doesn't include chainId, or replayed within the same contract if nonces aren't properly managed.".to_string(),
+                description: "The `permit` function recovers a signer but never consumes a nonce, so the same signature stays valid forever and can be replayed to re-grant the allowance after the owner has revoked or spent it.".to_string(),
                 severity: VulnerabilitySeverity::High,
-                pattern: Regex::new(r"function\s+permit\s*\(.*ecrecover|permit.*DOMAIN_SEPARATOR").unwrap(),
-                recommendation: "Ensure DOMAIN_SEPARATOR includes block.chainid. Verify nonce is incremented atomically. Check deadline hasn't passed.".to_string(),
+                // Was `function\s+permit\s*\(.*ecrecover|permit.*DOMAIN_SEPARATOR` with no
+                // `(?s)`: `.` could not cross a newline, so BOTH alternatives needed their
+                // two tokens on one physical line. A conventional ERC-2612 `permit` puts
+                // its parameters on seven lines and `ecrecover` a dozen lines further
+                // down, so the rule only ever matched a contrived single-line permit.
+                //
+                // Match the function HEADER up to its opening brace instead (bounded, so
+                // it cannot run away across the file), and leave the judgement to
+                // `has_actionable_evidence`, which delimits this function's own body with
+                // `closing_delimiter` and keeps the finding only when the body recovers a
+                // signer and never consumes a nonce. That is what makes a permit safe, so
+                // testing for it directly is what keeps correct ERC-2612 tokens quiet --
+                // and it is a claim about nonces, not about chain ids, so the finding no
+                // longer has to be excused by the `block.chainid` suppression below.
+                pattern: Regex::new(r"(?s)function\s+permit\s*\([^)]{0,400}\)[^{;]{0,200}\{").unwrap(),
+                recommendation: "Consume a per-owner nonce inside `permit` (hash `nonces[owner]++`, or OpenZeppelin's `_useNonce(owner)`) so each signature is single-use. Also check the deadline and keep block.chainid in DOMAIN_SEPARATOR.".to_string(),
                 cwe_id: Some("CWE-294".to_string()),
                 real_world_exploit: Some("Multiple protocols after chain forks".to_string()),
             },
@@ -704,8 +718,17 @@ impl EIPAnalyzer {
                             }
                         }
 
-                        // Suppress cross-chain / chainid findings if block.chainid is used anywhere
-                        if (vuln.title.contains("Chain ID") || vuln.title.contains("Replay"))
+                        // Suppress cross-chain / chainid findings if block.chainid is used anywhere.
+                        //
+                        // This used to also match every title containing "Replay", which
+                        // in practice meant EIP2612-001 "Permit Signature Replay Attack".
+                        // That finding is about a NONCE that is never consumed, and every
+                        // real ERC-2612 implementation -- vulnerable ones included --
+                        // mixes block.chainid into its domain separator, so the rule was
+                        // suppressed unconditionally. A present `block.chainid` only
+                        // answers the cross-chain half, which is EIP712-002's claim;
+                        // EIP2612-001 carries its own nonce evidence check instead.
+                        if vuln.title.contains("Chain ID")
                             && (content.contains("block.chainid") || content.contains("chainId()"))
                         {
                             continue;
@@ -818,6 +841,9 @@ impl EIPAnalyzer {
         if rule == "EIP3156-002" {
             return Self::flash_loan_callback_return_discarded(code, mat);
         }
+        if rule == "EIP2612-001" {
+            return Self::permit_body_never_consumes_a_nonce(code, mat);
+        }
         if !matches!(rule, "EIP4337-001" | "EIP4337-003" | "EIP1153-002") {
             return true;
         }
@@ -884,6 +910,40 @@ impl EIPAnalyzer {
             "EIP1153-002" => Self::has_uncleared_transient_lock(code, mat.start(), body),
             _ => true,
         }
+    }
+
+    /// Does this `permit` verify a signature without ever consuming a nonce?
+    ///
+    /// A correct ERC-2612 `permit` hashes and then advances a per-owner nonce
+    /// (`nonces[owner]++`, `_useNonce(owner)`, `_nonces[owner] += 1`, ...), which is
+    /// exactly what makes the signature single-use. The finding is worth reporting only
+    /// when the function's OWN body recovers a signer and no nonce is consumed anywhere
+    /// in it; a `permit` that merely reads `nonces[owner]` into the digest without
+    /// advancing it is the replayable shape. Bodyless declarations (interfaces, abstract
+    /// contracts) and inherited implementations say nothing either way and are dropped.
+    fn permit_body_never_consumes_a_nonce(code: &str, mat: &regex::Match<'_>) -> bool {
+        let open = mat.end() - 1;
+        let Some(close) = closing_delimiter(code, open, b'{', b'}') else {
+            return false;
+        };
+        let body = &code[open + 1..close];
+
+        static RECOVERS: Lazy<Regex> =
+            Lazy::new(|| Regex::new(r"\becrecover\s*\(|\brecover\s*\(|\btryRecover\s*\(").unwrap());
+        // Any write that ADVANCES a nonce: `nonces[owner]++`, `++_nonces[owner]`, a bare
+        // `nonce++` on a local copy that is written back, `nonces[owner] += 1`,
+        // `nonces[owner] = current + 1`, or OpenZeppelin's `_useNonce(owner)`. A plain
+        // assignment is only accepted when the target is INDEXED (`nonces[owner] = ..`):
+        // `uint256 nonce = nonces[owner];` merely reads the value into the digest, which
+        // is exactly the replayable shape this rule is looking for.
+        static CONSUMES_NONCE: Lazy<Regex> = Lazy::new(|| {
+            Regex::new(
+                r"(?i)_?use_?nonce\s*\(|\+\+\s*_?nonces?\b|\b_?nonces?\s*(?:\[[^\]]*\])?\s*\+\+|\b_?nonces?\s*\[[^\]]*\]\s*(?:\+=|=[^=])",
+            )
+            .unwrap()
+        });
+
+        RECOVERS.is_match(body) && !CONSUMES_NONCE.is_match(body)
     }
 
     /// Is the `onFlashLoan` return value actually thrown away?

@@ -769,3 +769,133 @@ fn empty_authorize_upgrade_is_still_reported_without_the_fp_filter() {
         summary(&findings)
     );
 }
+
+// ===========================================================================
+// Dead-filter audit -- rules that were correct but silently suppressed before
+// they could be reported. Each test names the suppression that was removed.
+// ===========================================================================
+
+/// `nonReentrant`, `whenNotPaused` and `whenPaused` were credited as caller authorization
+/// by the layer-1 keyword list, by the modifier names resolved from the inheritance chain,
+/// and by the layer-3 `has_local_access_control` guard-name regex. None of them says WHO
+/// may call a function.
+#[test]
+fn dead_timing_modifiers_do_not_count_as_access_control() {
+    let findings = scan("dead_timing_modifiers_are_not_authorization.sol");
+    let unguarded: Vec<u64> = titled(&findings, "Missing Access Control")
+        .iter()
+        .map(|f| f.line)
+        .collect();
+    for (line, modifier) in [(24, "nonReentrant"), (28, "whenNotPaused")] {
+        assert!(
+            unguarded.contains(&line),
+            "`{}` restricts when the function runs, not who may call it, so the setter at \
+             line {} is seizable by anybody:\n{}",
+            modifier,
+            line,
+            summary(&findings)
+        );
+    }
+    assert!(
+        !unguarded.contains(&37),
+        "`onlyOwner` IS a caller check and must still suppress the finding:\n{}",
+        summary(&findings)
+    );
+    // `initializer` (line 32) is not authorization either, but it is deliberately still
+    // credited: the bug it would otherwise hide is owned by `Unprotected Initializer
+    // Function`, `Missing Initializer Modifier` and the `UninitializedImplementation`
+    // category, none of which consults this predicate. Withdrawing the credit measured as
+    // zero new true positives and two Critical false positives on the clean corpus.
+    assert!(
+        !unguarded.contains(&32),
+        "the `initializer` exception is deliberate -- see has_access_control_modifier:\n{}",
+        summary(&findings)
+    );
+}
+
+/// The rule's premise is `onlyRole(DEFAULT_ADMIN_ROLE)` on a mint signature, and the match
+/// starts on the `function ...` line -- so both filter layers read the rule's own evidence
+/// as its excuse and the rule could never fire.
+#[test]
+fn dead_over_privileged_admin_role_is_reportable() {
+    let findings = scan("dead_over_privileged_admin_role.sol");
+    assert!(
+        has(&findings, "Over-Privileged Admin Role"),
+        "a rule whose premise is that a privileged modifier is present must not be \
+         suppressed because that modifier is present:\n{}",
+        summary(&findings)
+    );
+}
+
+/// Identical mechanism to `Over-Privileged Admin Role`.
+#[test]
+fn dead_role_assignment_without_validation_is_reportable() {
+    let findings = scan("dead_role_assignment_without_validation.sol");
+    assert!(
+        has(&findings, "Role Assignment Without Address Validation"),
+        "`onlyRole` is this rule's precondition, not its mitigation:\n{}",
+        summary(&findings)
+    );
+}
+
+/// Un-killing the rule above exposed that it never asserted its own title: it fired whether
+/// or not the address was validated, because the FP-3 check keys on "Zero Address" and this
+/// title says "Address Validation". And its `grantRole\s*\(` matches the `_grantRole(` that
+/// OpenZeppelin's own `grantRole` forwards to, so AccessControl's reference implementation
+/// reported itself -- a spurious High on every vendored or flattened copy of OZ.
+#[test]
+fn dead_role_assignment_spares_the_primitive_and_the_validated_grant() {
+    let findings = scan("dead_role_assignment_primitive_and_validated.sol");
+    let hits = titled(&findings, "Role Assignment Without Address Validation");
+    let lines: Vec<u64> = hits.iter().map(|f| f.line).collect();
+    assert_eq!(
+        lines,
+        vec![18],
+        "only the unvalidated application-level grant qualifies: OZ's own `grantRole` (L14) \
+         takes no validation policy of its own, and `addAuditor` (L23) has the very check \
+         the title names:\n{}",
+        summary(&findings)
+    );
+}
+
+/// `is_internal_or_private` is a substring test for a FUNCTION signature; applied to every
+/// line it also matched `string private s_password;`, which is the declaration the rule
+/// exists to report. The same test at layer 3 fell back to the flagged line for a finding
+/// outside any function.
+#[test]
+fn dead_private_secret_is_still_stored_on_chain() {
+    let findings = scan("dead_private_secret_on_chain.sol");
+    assert!(
+        has(&findings, "Sensitive Data Storage On-Chain"),
+        "`private` is a visibility keyword, not encryption -- the slot is still readable \
+         with eth_getStorageAt:\n{}",
+        summary(&findings)
+    );
+}
+
+/// The `create_safe_patterns` loop (SafeMath / pragma 0.8) runs before the category
+/// dispatch, so the `Fee-on-Transfer` exemptions written in `filter_arithmetic` and in
+/// layer 1 were unreachable code.
+#[test]
+fn dead_fee_on_transfer_survives_the_0_8_overflow_mitigations() {
+    let findings = scan("dead_fee_on_transfer_on_0_8.sol");
+    assert!(
+        has(&findings, "Fee-on-Transfer Token Vulnerability"),
+        "neither the 0.8 compiler nor SafeMath has anything to say about assuming the \
+         transferred amount arrived in full:\n{}",
+        summary(&findings)
+    );
+}
+
+/// The `UncheckedMathOperation` arm dropped every 0.8+ finding whose snippet held no
+/// `unchecked` / `<<` / `>>`, which is every occurrence of the Cetus liquidity pattern.
+#[test]
+fn dead_cetus_liquidity_pattern_survives_on_0_8() {
+    let findings = scan("dead_cetus_liquidity_on_0_8.sol");
+    assert!(
+        has(&findings, "AMM Liquidity Calculation"),
+        "the Cetus bug is an overflow in hand-rolled liquidity math, so 0.8's checked \
+         arithmetic is not a mitigation for it:\n{}",
+        summary(&findings)
+    );
+}

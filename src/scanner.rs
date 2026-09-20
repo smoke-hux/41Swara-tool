@@ -378,6 +378,12 @@ const SECP256K1_HALF_ORDER: &str =
     "7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0";
 
 /// The declaration of a token's own callback-capable entrypoint, as opposed to a call.
+/// The three role mutators that ARE the OpenZeppelin AccessControl surface, as opposed to
+/// an application function that happens to assign a role.
+static RE_ACCESS_CONTROL_PRIMITIVE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\bfunction\s+(?:grantRole|revokeRole|renounceRole)\s*\(")
+        .expect("invalid access control primitive regex")
+});
 static RE_CALLBACK_DECLARATION: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"\bfunction\s+(?:safeTransferFrom|safeBatchTransferFrom|_safeMint)\s*\(")
         .expect("invalid callback declaration regex")
@@ -649,6 +655,36 @@ impl ContractScanner {
         sig
     }
 
+    /// Does `name` denote a guard that restricts WHEN a function may run, or whether it
+    /// may be re-entered -- as opposed to WHO may call it?
+    ///
+    /// The resolved inheritance chain answers "is this modifier access control?" with
+    /// `GuardKind::restricts_callers()`, which counts `GuardKind::Pause` (and
+    /// `GuardKind::Initializer`) alongside `GuardKind::AccessControl`. So
+    /// `contract V is Pausable` makes the chain report `whenNotPaused` as a caller
+    /// restriction, and every admin setter carrying it was exempted from
+    /// `Missing Access Control on State-Changing Function` even though a `whenNotPaused`
+    /// setter is callable by anyone whenever the contract is live. The chain's verdict is
+    /// therefore filtered here before it is trusted.
+    ///
+    /// `initializer` / `reinitializer` are deliberately NOT listed: see the note on
+    /// `access_control_keywords` in [`Self::has_access_control_modifier`] for the
+    /// measurement behind that.
+    ///
+    /// The names mirror `inheritance::classify_modifier`'s own name-based tests, which is
+    /// how the overwhelming majority of these modifiers are classified. The root cause is
+    /// `GuardKind::restricts_callers` in `inheritance.rs`; fixing it there would make this
+    /// filter redundant, and would additionally catch the rare modifier that
+    /// `classify_modifier` assigns to `Pause` from its BODY (`_paused`, `paused()`) under
+    /// a name this predicate cannot recognise.
+    fn is_timing_or_one_shot_guard(name: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        name.contains("paused")
+            || name.contains("nonreentrant")
+            || name.contains("noreentrancy")
+            || name == "lock"
+    }
+
     /// Resolve well-known modifiers from inherited contracts.
     /// Maps common base contracts to the modifiers they provide.
     fn resolve_known_modifiers(
@@ -663,20 +699,16 @@ impl ContractScanner {
         if let Some(r) = inherited {
             // Only the CALLER-RESTRICTING ones: this list is consumed as access-control
             // evidence, and `modifier_names()` is every modifier in the file.
-            modifiers.extend_from_slice(r.access_modifier_names());
+            modifiers.extend(
+                r.access_modifier_names()
+                    .iter()
+                    .filter(|m| !Self::is_timing_or_one_shot_guard(m))
+                    .cloned(),
+            );
         }
         // OpenZeppelin Ownable → onlyOwner
         if content.contains("Ownable") || content.contains("is Ownable") {
             modifiers.push("onlyOwner".to_string());
-        }
-        // ReentrancyGuard → nonReentrant
-        if content.contains("ReentrancyGuard") {
-            modifiers.push("nonReentrant".to_string());
-        }
-        // Pausable → whenNotPaused, whenPaused
-        if content.contains("Pausable") || content.contains("is Pausable") {
-            modifiers.push("whenNotPaused".to_string());
-            modifiers.push("whenPaused".to_string());
         }
         // AccessControl → onlyRole
         if content.contains("AccessControl") {
@@ -686,11 +718,17 @@ impl ContractScanner {
         if content.contains("AccessManaged") {
             modifiers.push("restricted".to_string());
         }
-        // Initializable → initializer, reinitializer
-        if content.contains("Initializable") {
-            modifiers.push("initializer".to_string());
-            modifiers.push("reinitializer".to_string());
-        }
+        // REMOVED: `ReentrancyGuard → nonReentrant`, `Pausable → whenNotPaused/whenPaused`
+        // and `Initializable → initializer/reinitializer`. This list is consumed as
+        // ACCESS-CONTROL evidence (every caller passes it to `has_access_control_modifier`,
+        // whose final branch credits any name it holds), and none of those five modifiers
+        // restricts WHO may call a function -- only when, how often, or whether it may be
+        // re-entered. `inheritance.rs` has always classified them as `GuardKind::Pause` /
+        // `Initializer` / `ReentrancyGuard` rather than `AccessControl`, so the resolved
+        // chain above already excluded them; this string-matching fallback put them back
+        // for every file whose bases were not vendored, which is most files. Reentrancy
+        // suppression does not go through here: its arm tests the signature for
+        // `nonReentrant` directly.
         // Contract-defined modifiers -- but only the ones whose body actually restricts the
         // caller. `modifier validAddr(address a) { require(a != address(0)); _; }` is not
         // access control, and crediting every declared modifier hid the Critical on
@@ -747,7 +785,8 @@ impl ContractScanner {
         // lives in another file. Binary search over a sorted slice; no allocation.
         if let Some(r) = inherited {
             for token in &tokens {
-                if r.has_access_control_modifier(token) {
+                if !Self::is_timing_or_one_shot_guard(token) && r.has_access_control_modifier(token)
+                {
                     return true;
                 }
             }
@@ -757,7 +796,31 @@ impl ContractScanner {
         // authorizes nobody, however familiar its name. The name list below is a fallback
         // for names whose definition was not resolved at all.
         let resolved_but_not_access = |name: &str| -> bool { non_access.iter().any(|m| m == name) };
-        // Check for common access control and protection modifiers
+        // Modifier names that restrict WHO may call the function.
+        //
+        // REMOVED: `whenNotPaused`, `whenPaused` and `nonReentrant`. None of them names an
+        // authority: they restrict WHEN a function may run (pause state) or whether it may
+        // be RE-ENTERED. `function setOwner(address a) external nonReentrant { owner = a; }`
+        // is callable by anybody, exactly once per transaction -- which is all it takes.
+        // Because these are the most common OpenZeppelin modifiers in existence, crediting
+        // them blanket-exempted every admin setter that carried one.
+        //
+        // KEPT, and deliberately: `initializer` / `reinitializer`. They are not
+        // authorization either -- they restrict HOW OFTEN, not who -- but every bug that
+        // fact exposes is already owned by a dedicated rule that does NOT consult this
+        // predicate: `Unprotected Initializer Function`, `Missing Initializer Modifier`,
+        // `Unprotected Critical Function: initialize` and the `UninitializedImplementation`
+        // / `DoubleInitialization` categories. Dropping them here therefore reported no
+        // bug that was not already reported -- measured across the 886 `.sol` files in
+        // this repository it produced zero new true positives and two Critical false
+        // positives on curated CLEAN corpus files, both a wrongly-titled duplicate
+        // ("Missing Access Control on State-Changing Function") on the ordinary
+        // `function initialize(...) external initializer` of an upgradeable contract.
+        //
+        // KEPT: `private` and `internal`. They are visibility, not authorization, but they
+        // remove the function from the EXTERNAL call surface entirely, so "an arbitrary
+        // caller may invoke this" -- the claim every consumer of this predicate is testing
+        // -- is false for them in a way it is not for a timing or re-entry guard.
         let access_control_keywords = vec![
             "onlyOwner",
             "onlyAdmin",
@@ -774,11 +837,8 @@ impl ContractScanner {
             "restricted",
             "private",
             "internal",
-            "whenNotPaused",
-            "whenPaused",
             "initializer",
             "reinitializer",
-            "nonReentrant",
         ];
 
         for keyword in &access_control_keywords {
@@ -1990,9 +2050,14 @@ impl ContractScanner {
 
             VulnerabilityCategory::AccessControl
             | VulnerabilityCategory::RoleBasedAccessControl => {
-                // FP-3: Suppress "Missing Zero Address Validation" if validation exists nearby
+                // FP-3: Suppress "Missing Zero Address Validation" if validation exists nearby.
+                //
+                // "Role Assignment Without Address Validation" names a missing check too,
+                // but spells it "Address Validation", so it never reached this test and
+                // fired whether or not the check was there -- it asserted nothing its title
+                // claimed. It is included now.
                 if let Some(title) = rule_title {
-                    if title.contains("Zero Address") {
+                    if title.contains("Zero Address") || title.contains("Address Validation") {
                         let end = (line_idx + 16)
                             .min(lines.len())
                             .min(enclosing_function_end(lines, line_idx));
@@ -2009,9 +2074,29 @@ impl ContractScanner {
                             return false;
                         }
                     }
+                    // The same rule's `grantRole\s*\(` also matches the `_grantRole(` that
+                    // OpenZeppelin's own `grantRole` forwards to, so AccessControl's
+                    // reference implementation reported itself. These three functions ARE
+                    // the standard's surface: they take no validation policy of their own,
+                    // and granting a role to `address(0)` is inert because nothing can ever
+                    // sign for it. Vendored and flattened OZ is common enough that leaving
+                    // this would put a spurious High on a large share of real codebases.
+                    // An application-level `addOperator(address)` is unaffected.
+                    if title.contains("Address Validation")
+                        && RE_ACCESS_CONTROL_PRIMITIVE.is_match(line)
+                    {
+                        return false;
+                    }
                 }
+                // Does this finding claim that authorization is MISSING? Only such a
+                // finding is answered by "the function is guarded" -- see
+                // `premise_is_a_privileged_path` for the rules that are not.
+                let modifier_is_a_mitigation =
+                    !crate::false_positive_filter::premise_is_a_privileged_path(
+                        rule_title.unwrap_or(""),
+                    );
                 // Check if function already has modifiers or access control
-                if line.contains("function") {
+                if line.contains("function") && modifier_is_a_mitigation {
                     // Use multi-line signature to catch modifiers on continuation lines
                     let full_sig = self.get_full_function_signature(lines, line_idx);
                     if self.has_access_control_modifier(
@@ -2066,16 +2151,30 @@ impl ContractScanner {
                         }
                     }
                 }
-                // Don't report view/pure functions as critical (read-only)
-                if self.is_view_or_pure_function(line) {
-                    return false;
-                }
-                // Don't report internal/private functions (can't be called externally)
-                if self.is_internal_or_private(line) {
-                    return false;
+                // Both tests below read a FUNCTION SIGNATURE: "is this function read-only"
+                // and "is this function externally callable". Applied to any line, the
+                // substring test for " private " / " internal " also matches a STATE
+                // VARIABLE declaration -- and `string private s_password;` is precisely
+                // what "Sensitive Data Storage On-Chain" exists to report. `private` is a
+                // Solidity visibility keyword, not encryption: the slot is still readable
+                // with `eth_getStorageAt`, and an author who wrote `private` believing
+                // otherwise is the one who needs the finding. Gate them on the line being
+                // a function, as the modifier checks above already are.
+                if line.contains("function") {
+                    // Don't report view/pure functions as critical (read-only)
+                    if self.is_view_or_pure_function(line) {
+                        return false;
+                    }
+                    // Don't report internal/private functions (can't be called externally)
+                    if self.is_internal_or_private(line) {
+                        return false;
+                    }
                 }
                 // Don't report if using OpenZeppelin access control with any only* modifier
-                if scan_context.uses_openzeppelin && line.contains("function") {
+                if scan_context.uses_openzeppelin
+                    && line.contains("function")
+                    && modifier_is_a_mitigation
+                {
                     let full_sig = self.get_full_function_signature(lines, line_idx);
                     if scan_context
                         .known_modifiers

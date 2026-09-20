@@ -1862,11 +1862,31 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         // convention from a single audited contract. No real code matches it; the general
         // rule below (`mapping(..) x ... [++n]`) covers the shape.
 
-        // General unbounded storage pattern
+        // General unbounded storage pattern.
+        //
+        // The pattern used to require the `mapping(..) name` DECLARATION and the
+        // `[++counter]` write on ONE physical line, on a rule registered single-line. In
+        // Solidity the declaration is at contract scope and the write is inside a
+        // function, so the two are never on the same line: zero matches across all 1854
+        // `.sol` files in this repository. The write is the whole signal --
+        //
+        //     uint256 public n;
+        //     mapping(uint256 => address) public participants;
+        //     function join() external { participants[++n] = msg.sender; }
+        //
+        // -- so key on the write alone. `\]\s*[+-]?=\s*[^=\s]` accepts `=`, `+=` and
+        // `-=` while keeping `==` comparisons out: `\s*` cannot cross the first `=`, so
+        // the trailing `[^=\s]` has nothing to match in `x[++i] == y`.
+        // The rules table is regex-only -- there is no per-rule hook that could ask the
+        // SourceIndex whether the indexed identifier is a declared mapping -- and a
+        // multiline pattern cannot express "same identifier" without a backreference,
+        // which the regex crate does not support. The residual over-match is a
+        // fixed-size-array write `slots[++i] = x`, which is vanishingly rare because on a
+        // dynamic array the same expression reverts out of range.
         VulnerabilityRule::new(
             VulnerabilityCategory::StorageDoSAttacks,
             VulnerabilitySeverity::High,
-            r"mapping\s*\([^)]*\)\s+\w+.*\[\s*\+\+\w+\s*\]",
+            r"\w+\s*\[\s*\+\+\w+\s*\]\s*[+-]?=\s*[^=\s]",
             "Potential Storage DoS via Incremental Mapping".to_string(),
             "Incremental mapping assignments without bounds checking can lead to storage DoS"
                 .to_string(),
@@ -1902,13 +1922,31 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         )
         .unwrap(),
 
-        // Storage operations in loops
+        // Storage operations in loops.
+        //
+        // The pattern required the literal keyword `mapping` INSIDE the loop body. In
+        // Solidity that keyword only ever appears in a DECLARATION, so the canonical
+        // unbounded airdrop --
+        //
+        //     for (uint256 i = 0; i < users.length; i++) { balances[users[i]] = amount; }
+        //
+        // -- produced nothing, while the one shape that did match,
+        // `mapping(address => Info) storage ptr = infos;` inside a loop, is a local
+        // storage alias: a gas OPTIMISATION, i.e. the rule only ever fired on a false
+        // positive. Key on the write instead, and pick the shape that is specific to a
+        // storage write: a target indexed by an element of another array,
+        // `balances[users[i]] = ..` (or `+=`/`-=`; `==` stays out because `\s*` cannot
+        // cross the first `=`). A plain `out[i] = ..` is far more often a memory
+        // array being filled, and the rules table is regex-only -- there is no hook to
+        // cross-check the target against the declared state variables -- so matching
+        // every indexed write in a loop would be a mass false positive. Kept rather than
+        // deleted: `detect_push_payment_dos` diagnoses a pushed ETH transfer with a
+        // recipient veto, not unbounded storage growth, so it does not subsume this.
+        // `[^}]*?` keeps the match inside the loop's own body.
         VulnerabilityRule::new(
             VulnerabilityCategory::StorageDoSAttacks,
             VulnerabilitySeverity::Medium,
-            // `mapping.*=` ran to the last `=` in the file under `(?s)`, stretching the
-            // reported span over everything after the loop. Keep it on one statement.
-            r"for\s*\([^)]*\)\s*\{[^}]*mapping[^;{}]*=",
+            r"for\s*\([^)]*\)\s*\{[^}]*?\w+\s*\[\s*\w+\s*\[[^\]]*\]\s*\]\s*[+-]?=\s*[^=\s]",
             "Storage Operations in Loops".to_string(),
             "Storage operations within loops can cause excessive gas consumption".to_string(),
             "Consider batching operations or using different data structures".to_string(),
@@ -3765,10 +3803,19 @@ fn build_version_specific_rules(version: &CompilerVersion) -> Vec<VulnerabilityR
         .unwrap(),
     );
 
-    // Precision loss in division
+    // Precision loss in division.
+    //
+    // Category was ArithmeticIssues, which made this rule invisible on every 0.8+ file:
+    // the ArithmeticIssues context filter treats any title that is not "Unchecked
+    // Arithmetic"/"Fee-on-Transfer" as an overflow claim and drops it once the compiler
+    // checks overflow. Integer TRUNCATION is not overflow -- `a / b * c` loses the
+    // remainder on 0.8.30 exactly as it did on 0.4.24 -- so the rule was silent on the
+    // 847 of 874 pragmas in this repo that are 0.8+. Same defect, and same fix, as
+    // "Compounded Division Truncation" below: PrecisionLoss is the category that carries
+    // the other integer-division rules and dedups into the same math group.
     rules.push(
         VulnerabilityRule::new(
-            VulnerabilityCategory::ArithmeticIssues,
+            VulnerabilityCategory::PrecisionLoss,
             VulnerabilitySeverity::Medium,
             r"(\w+)\s*/\s*(\d+)\s*\*\s*(\d+)",
             "Precision Loss in Division".to_string(),
@@ -3931,10 +3978,18 @@ fn build_version_specific_rules(version: &CompilerVersion) -> Vec<VulnerabilityR
         _ => {}
     }
 
-    // Unsafe type conversions
+    // Unsafe type conversions.
+    //
+    // Same miscategorisation as "Precision Loss in Division" above: an explicit
+    // `uint64(uint256 x)` truncates silently, and 0.8's checked arithmetic does not cover
+    // explicit conversions, so the ArithmeticIssues overflow-claim suppression hid the
+    // rule on every 0.8+ contract. UnsafeDowncast carries its own context filter (SafeCast
+    // in scope, view/pure, literal casts, financial-looking operand only), which is the
+    // filtering this rule actually wants, and it is a separate dedup group from the math
+    // findings so a truncating cast and a wrapping addition on one line stay distinct.
     rules.push(
         VulnerabilityRule::new(
-            VulnerabilityCategory::ArithmeticIssues,
+            VulnerabilityCategory::UnsafeDowncast,
             VulnerabilitySeverity::High,
             r"uint64\s*\([^)]*uint256",
             "Unsafe Type Downcast".to_string(),

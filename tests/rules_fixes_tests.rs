@@ -1112,3 +1112,173 @@ fn rounding_parameterised_converter_is_not_inconsistent() {
 fn rounding_of_one_named_quantity_both_ways_is_still_reported() {
     assert_present("fix_rounding_same_quantity.sol", "Inconsistent Rounding");
 }
+
+// =====================================================================================
+// Dead rules: rules that could never fire, or that were filed under a category whose
+// context filter killed them. Fixtures are prefixed `dead_`.
+// =====================================================================================
+
+/// All findings on `name` whose title contains `needle`, as (category, line).
+fn hits(name: &str, needle: &str) -> Vec<(String, u64)> {
+    scan(name)
+        .into_iter()
+        .filter(|(_, _, title, _)| title.contains(needle))
+        .map(|(_, category, _, line)| (category, line))
+        .collect()
+}
+
+/// `Precision Loss in Division` was filed under ArithmeticIssues, whose context filter
+/// treats every title that is not "Unchecked Arithmetic"/"Fee-on-Transfer" as an overflow
+/// claim and drops it on Solidity 0.8+ -- 847 of the 874 pragmas in this repository.
+/// Integer truncation is not overflow and checked arithmetic does nothing about it, so the
+/// rule was silent on exactly the contracts it exists for. It now reports under
+/// PrecisionLoss, which has no such suppression.
+#[test]
+fn dead_precision_loss_in_division_fires_on_solidity_08() {
+    let found = hits(
+        "dead_precision_downcast_08.sol",
+        "Precision Loss in Division",
+    );
+    assert_eq!(
+        found.len(),
+        1,
+        "`amount / 100 * 3` on 0.8.24 must be reported once, got:\n{}",
+        describe(&scan("dead_precision_downcast_08.sol"))
+    );
+    assert_eq!(found[0].0, "PrecisionLoss", "wrong category: {found:?}");
+}
+
+/// Same defect, same fix: an explicit `uint64(uint256 x)` truncates silently on every
+/// compiler version, so the 0.8+ overflow suppression had no business hiding it.
+/// UnsafeDowncast is the category that carries the right filters for it.
+#[test]
+fn dead_unsafe_type_downcast_fires_on_solidity_08() {
+    let found = hits("dead_precision_downcast_08.sol", "Unsafe Type Downcast");
+    assert_eq!(
+        found.len(),
+        1,
+        "`uint64(uint256(amount))` on 0.8.24 must be reported once, got:\n{}",
+        describe(&scan("dead_precision_downcast_08.sol"))
+    );
+    assert_eq!(found[0].0, "UnsafeDowncast", "wrong category: {found:?}");
+}
+
+/// The other direction. Recategorising must not smuggle the findings past the new
+/// category's own filters, and must not widen the ArithmeticIssues overflow suppression:
+/// a SafeCast-guarded downcast stays silent, and plain `a + b` on 0.8+ stays silent.
+#[test]
+fn dead_recategorised_rules_still_respect_their_new_filters() {
+    assert_absent(
+        "dead_precision_downcast_safe_08.sol",
+        "Unsafe Type Downcast",
+    );
+    assert_absent(
+        "dead_precision_downcast_safe_08.sol",
+        "Unsafe Integer Downcast",
+    );
+    let rows = scan("dead_precision_downcast_safe_08.sol");
+    let arithmetic: Vec<_> = rows
+        .iter()
+        .filter(|(_, category, _, _)| category == "ArithmeticIssues")
+        .cloned()
+        .collect();
+    assert!(
+        arithmetic.is_empty(),
+        "checked arithmetic on 0.8.24 is still not an overflow finding, got:\n{}",
+        describe(&arithmetic)
+    );
+}
+
+/// `Potential Storage DoS via Incremental Mapping` wanted the `mapping(..)` DECLARATION and
+/// the `[++counter]` write on one physical line, on a rule registered single-line. The
+/// declaration is at contract scope and the write is inside a function, so the two are
+/// never on the same line: zero matches across every `.sol` file in the repository.
+#[test]
+fn dead_incremental_mapping_write_is_reported() {
+    let found = hits(
+        "dead_storage_incremental_map.sol",
+        "Potential Storage DoS via Incremental Mapping",
+    );
+    assert_eq!(
+        found.len(),
+        2,
+        "`participants[++n] = ..` and `stakes[++m] += ..` must both be reported, got:\n{}",
+        describe(&scan("dead_storage_incremental_map.sol"))
+    );
+    assert!(
+        found
+            .iter()
+            .all(|(category, _)| category == "StorageDoSAttacks"),
+        "wrong category: {found:?}"
+    );
+}
+
+/// The other direction: `[++i]` inside a COMPARISON grows nothing, and the bare
+/// `mapping(..)` declaration the old pattern keyed on is not a finding on its own.
+#[test]
+fn dead_incremental_mapping_comparison_is_not_reported() {
+    assert_absent(
+        "dead_storage_incremental_cmp.sol",
+        "Potential Storage DoS via Incremental Mapping",
+    );
+}
+
+/// `Storage Operations in Loops` required the literal keyword `mapping` INSIDE the loop
+/// body. That keyword only ever appears in a declaration, so the canonical unbounded
+/// airdrop produced nothing.
+#[test]
+fn dead_storage_write_in_loop_is_reported() {
+    let found = hits("dead_storage_loop_write.sol", "Storage Operations in Loops");
+    assert_eq!(
+        found.len(),
+        2,
+        "both the `=` and the `+=` airdrop loop must be reported, got:\n{}",
+        describe(&scan("dead_storage_loop_write.sol"))
+    );
+    assert!(
+        found
+            .iter()
+            .all(|(category, _)| category == "StorageDoSAttacks"),
+        "wrong category: {found:?}"
+    );
+}
+
+/// The other direction, and the reason the rule was worth fixing rather than leaving: the
+/// ONLY shape the old pattern matched was a local `mapping(..) storage ptr = ..` alias
+/// inside a loop, which is a gas optimisation. Filling a memory array is not a storage
+/// write either.
+#[test]
+fn dead_storage_alias_and_memory_writes_in_loops_are_not_reported() {
+    assert_absent("dead_storage_loop_alias.sol", "Storage Operations in Loops");
+}
+
+/// `[EIP-2612] Permit Signature Replay Attack` was dead twice over: the pattern had no
+/// `(?s)`, so `function permit ( .. ecrecover` needed both tokens on one physical line,
+/// and the finding was then dropped by a blanket "title contains Replay + the file
+/// mentions block.chainid" suppression that every real ERC-2612 token satisfies.
+#[test]
+fn dead_permit_without_nonce_consumption_is_reported() {
+    let found = hits(
+        "dead_permit_no_nonce.sol",
+        "[EIP-2612] Permit Signature Replay",
+    );
+    assert_eq!(
+        found.len(),
+        1,
+        "a permit that recovers a signer but never advances a nonce must be reported, got:\n{}",
+        describe(&scan("dead_permit_no_nonce.sol"))
+    );
+}
+
+/// The other direction, and the one that matters most here: a CORRECT ERC-2612 permit --
+/// `nonces[owner]++` in the digest, OpenZeppelin's `_useNonce(owner)`, or a bodyless
+/// interface declaration -- must stay silent. Advancing the nonce is what makes the
+/// signature single-use, so testing for it directly is what keeps this from becoming a
+/// finding on every permit in existence.
+#[test]
+fn dead_permit_with_nonce_consumption_is_not_reported() {
+    assert_absent(
+        "dead_permit_with_nonce.sol",
+        "[EIP-2612] Permit Signature Replay",
+    );
+}

@@ -979,6 +979,41 @@ fn declares_modifier(code: &str, name: &str) -> bool {
     false
 }
 
+/// Is this finding's PREMISE that a privileged path exists, rather than a claim that
+/// authorization is missing?
+///
+/// The access-control arm of the layer-1 filter suppresses a finding when the
+/// enclosing function carries a caller-restricting modifier. That answers exactly one
+/// question -- "could an arbitrary caller do this?" -- and it is the right answer for
+/// `Missing Access Control on State-Changing Function`, `Critical Function Missing
+/// Role Check`, `Unprotected Initialize Function` and friends.
+///
+/// It is the wrong answer, and a self-defeating one, for a rule whose regex only
+/// matches BECAUSE the modifier is there. `Over-Privileged Admin Role` requires
+/// `onlyRole(DEFAULT_ADMIN_ROLE)` on a mint/burn/transfer signature; `Role Assignment
+/// Without Address Validation` requires `onlyRole` plus a `grantRole` of an
+/// unvalidated argument. Both matches necessarily start on the `function ...` line, so
+/// the suppression read the rule's own evidence as the rule's excuse and neither could
+/// ever be reported. (`Role-Based Function with External Call` escaped only by
+/// accident: its regex starts at `onlyRole(`, so the snippet handed to layer 1 holds
+/// no `function` token and the modifier branch is skipped.)
+///
+/// The distinction is drawn from the title, in the vocabulary the two categories
+/// already use: a claim of absent authorization ("access control", "role check",
+/// "unprotected", "unauthorized") is answerable by a modifier; a statement about the
+/// privileged path itself ("role", "privileged") is not. Titles that name neither --
+/// `Missing Zero Address Validation`, `Missing Amount Validation` -- keep the
+/// suppression: their harm really is bounded by who can reach the function.
+pub(crate) fn premise_is_a_privileged_path(title: &str) -> bool {
+    let title = title.to_ascii_lowercase();
+    let claims_missing_authorization = title.contains("access control")
+        || title.contains("role check")
+        || title.contains("unprotected")
+        || title.contains("unauthorized");
+    let about_privilege = title.contains("role") || title.contains("privileg");
+    about_privilege && !claims_missing_authorization
+}
+
 /// An authorization check that actually covers this finding.
 ///
 /// `non_authorizing` names the modifiers whose definition is in reach and checks no caller;
@@ -999,11 +1034,18 @@ pub(crate) fn has_local_access_control(
     evidence: &LocalEvidence,
     non_authorizing: &[String],
 ) -> bool {
-    // `whenNotPaused` / `nonReentrant` / `initializer` are not authorization, but both
-    // filter layers have always accepted them on the function's own header; that judgement
-    // is local, so it is preserved here rather than changed as a side effect of this fix.
+    // `whenNotPaused` / `whenPaused` / `nonReentrant` were accepted here by name. They are
+    // not authorization: they restrict WHEN a function may run, or whether it may be
+    // re-entered -- never WHO may call it. `function setOwner(address a) external
+    // nonReentrant` is callable by anybody, and because these are the most common
+    // OpenZeppelin modifiers in existence, accepting them exempted every admin setter that
+    // carried one. They are gone from the layer-1 keyword list too
+    // (`Scanner::has_access_control_modifier`); the two must agree, or whichever layer
+    // still credits them keeps the finding suppressed on its own -- which is also why
+    // `initializer` / `reinitializer` stay here, matching the deliberate exception
+    // documented at that keyword list.
     let guard_name = re!(
-        r"\bonly[A-Za-z_]\w*|\brequiresAuth\b|\bauth\b|\bauthorized\b|\brestricted\b|\binitializer\b|\breinitializer\b|\bwhenNotPaused\b|\bnonReentrant\b"
+        r"\bonly[A-Za-z_]\w*|\brequiresAuth\b|\bauth\b|\bauthorized\b|\brestricted\b|\binitializer\b|\breinitializer\b"
     );
     let inline_check = re!(
         r"_checkOwner\s*\(|_checkRole\s*\(|_checkCanCall\s*\(|\bhasRole\s*\(|revert\s+\w*Unauthorized\w*|(?:require|if)\s*\([^;{}]*(?:msg\.sender|_msgSender\s*\(\s*\))\s*(?:==|!=)\s*[A-Za-z_]|(?:require|if)\s*\([^;{}]*[\w\])]\s*(?:==|!=)\s*(?:msg\.sender|_msgSender\s*\(\s*\))"
@@ -1026,7 +1068,7 @@ pub(crate) fn has_local_access_control(
             continue;
         }
         if !AUTHORIZATION_GUARD_NAME.is_match(token) {
-            // `initializer` / `whenNotPaused` / `nonReentrant`: accepted by name, as before.
+            // `initializer` / `reinitializer`: accepted by name, as before.
             return true;
         }
         // An authorization name: definitions must prove themselves. `closure` holds the
@@ -2481,12 +2523,25 @@ impl FalsePositiveFilter {
         // Everything else needs evidence local to the finding: one guarded function must
         // not excuse its unguarded neighbour.
         if self.config.semantic_analysis {
-            let unchecked_arithmetic =
+            // Every safe pattern in this loop is an OVERFLOW mitigation (`using SafeMath`,
+            // `pragma solidity 0.8`), so it may only answer an overflow claim. Both
+            // ArithmeticIssues rules that claim something else already carry an explicit
+            // exemption -- `filter_arithmetic`'s `Fee-on-Transfer` early-return and
+            // `should_report_vulnerability_with_title`'s `overflow_claim` gate -- but this
+            // loop runs BEFORE the category dispatch, so it silently deleted both findings
+            // before either exemption could be consulted and the written exemptions were
+            // unreachable code. The predicate mirrors the layer-1 `overflow_claim`:
+            //   * a rule ABOUT an `unchecked { }` block (0.8 emits no check there), and
+            //   * fee-on-transfer accounting, where `balanceOf(this) + amount` assumes the
+            //     transferred amount arrived in full -- nothing to do with wrapping.
+            let not_an_overflow_claim =
                 matches!(vuln.category, VulnerabilityCategory::ArithmeticIssues)
-                    && Self::arithmetic_is_unchecked(vuln, ctx);
+                    && (Self::arithmetic_is_unchecked(vuln, ctx)
+                        || vuln.title.contains("Unchecked Arithmetic")
+                        || vuln.title.contains("Fee-on-Transfer"));
             for safe in &self.safe_patterns {
                 if safe.category == vuln.category
-                    && !unchecked_arithmetic
+                    && !not_an_overflow_claim
                     && safe.pattern.is_match(&ctx.code_only)
                 {
                     return false;
@@ -2632,9 +2687,18 @@ impl FalsePositiveFilter {
                 true
             }
             VulnerabilityCategory::UncheckedMathOperation => {
+                // The Cetus $223M bug is an overflow in hand-rolled liquidity math -- a
+                // shift or `sqrt` helper whose own guard is wrong -- so 0.8's checked
+                // arithmetic is not a mitigation for it, and the helper call that the rule
+                // matches (`liquidity = sqrt(amount0 * amount1)`) carries no `<<`/`>>`
+                // token of its own. The version gate therefore deleted this rule on every
+                // modern contract, which is every contract it is aimed at.
+                let checked_arithmetic_is_no_mitigation =
+                    vuln.title.contains("AMM Liquidity Calculation");
                 // Don't report in Solidity 0.8+ for regular math (overflow protected)
                 // Only keep for unchecked blocks and bit shifts
                 if ctx.is_solidity_0_8_plus
+                    && !checked_arithmetic_is_no_mitigation
                     && !vuln.code_snippet.contains("unchecked")
                     && !vuln.code_snippet.contains("<<")
                     && !vuln.code_snippet.contains(">>")
@@ -3045,7 +3109,17 @@ impl FalsePositiveFilter {
         // by "the contract uses `onlyRole` somewhere" -- using the role is not setting up
         // its admin. The whole-contract answer is given, for the AccessControl category
         // only, by `locally_mitigated`, exactly where the old whole-file pattern applied.
-        if evidence.in_function && has_local_access_control(&evidence, &ctx.non_access_modifiers) {
+        //
+        // ... and only for a finding that CLAIMS authorization is missing. A rule whose
+        // premise is that a privileged path exists (`Over-Privileged Admin Role`,
+        // `Role Assignment Without Address Validation`) matches only because the modifier
+        // is on the header, so crediting it here reads the rule's own evidence as the
+        // rule's excuse -- the same defect this layer inherited from layer 1. See
+        // `premise_is_a_privileged_path`.
+        if evidence.in_function
+            && !premise_is_a_privileged_path(&vuln.title)
+            && has_local_access_control(&evidence, &ctx.non_access_modifiers)
+        {
             return false;
         }
 
@@ -3062,18 +3136,25 @@ impl FalsePositiveFilter {
             return false;
         }
 
-        // Visibility and mutability are properties of the enclosing function. For a
-        // finding outside any function, fall back to the flagged line itself.
-        let header = if evidence.in_function {
-            format!(" {} ", evidence.header.replace('\n', " "))
-        } else {
-            format!(" {} ", vuln.code_snippet)
-        };
-        if re!(r"[\s)](?:view|pure)[\s)]").is_match(&header) {
-            return false; // read-only, less critical
-        }
-        if re!(r"[\s)](?:internal|private)[\s)]").is_match(&header) {
-            return false; // not externally callable
+        // Visibility and mutability are properties of the enclosing FUNCTION: "read-only"
+        // and "not externally callable" are claims about a function signature and nothing
+        // else. The fallback to the flagged line for a finding outside any function read
+        // a STATE VARIABLE declaration as though it were a signature, and
+        // `string private s_password;` is exactly the declaration "Sensitive Data Storage
+        // On-Chain" exists to report: `private` is a Solidity visibility keyword, not
+        // encryption -- the slot is still readable with `eth_getStorageAt` -- so the
+        // author who wrote it believing otherwise is the one the finding is for. The rule
+        // was therefore suppressed on every occurrence that was actually right, and fired
+        // only when the secret was declared `public`. Same test, same reason, in layer 1
+        // (`Scanner::should_report_vulnerability_with_title`).
+        if evidence.in_function {
+            let header = format!(" {} ", evidence.header.replace('\n', " "));
+            if re!(r"[\s)](?:view|pure)[\s)]").is_match(&header) {
+                return false; // read-only, less critical
+            }
+            if re!(r"[\s)](?:internal|private)[\s)]").is_match(&header) {
+                return false; // not externally callable
+            }
         }
 
         // REMOVED: "file imports OpenZeppelin, some contract inherits Ownable, and some

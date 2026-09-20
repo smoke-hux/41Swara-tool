@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/benchmark.sh",
-  "generated_at": "2026-09-19T16:06:44Z",
+  "generated_at": "2026-09-20T12:27:05Z",
   "scanner_version": "0.14.0",
   "scan_options": {
     "min_severity": "low"
@@ -143,7 +143,7 @@
     "scan_complete": true,
     "scan_errors": [],
     "files": 20,
-    "total": 115,
+    "total": 116,
     "categories": {
       "AccessControl": 11,
       "ArbitraryExternalCall": 2,
@@ -177,7 +177,7 @@
       "SignatureReplay": 1,
       "SignatureVerificationBypass": 1,
       "SignatureVulnerabilities": 1,
-      "StorageDoSAttacks": 2,
+      "StorageDoSAttacks": 3,
       "TimeManipulation": 2,
       "TxOriginAuth": 2,
       "UncheckedReturnValues": 5,
@@ -191,7 +191,7 @@
       "Critical": 35,
       "High": 31,
       "Low": 24,
-      "Medium": 25
+      "Medium": 26
     },
     "per_file": {
       "01_reentrancy.sol": 3,
@@ -200,7 +200,7 @@
       "04_bad_randomness.sol": 3,
       "05_unchecked_call.sol": 10,
       "06_delegatecall.sol": 8,
-      "07_integer_overflow_unchecked.sol": 8,
+      "07_integer_overflow_unchecked.sol": 9,
       "08_floating_pragma.sol": 3,
       "09_dos_unbounded_loop.sol": 4,
       "10_timestamp_dependence.sol": 5,
@@ -262,6 +262,7 @@
         "LRTRehypothecation",
         "MissingEmergencyStop",
         "PragmaIssues",
+        "StorageDoSAttacks",
         "UnsafeTransferGas"
       ],
       "08_floating_pragma.sol": [
