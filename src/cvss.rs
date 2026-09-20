@@ -434,6 +434,18 @@ pub fn severity_to_cvss(severity: &VulnerabilitySeverity) -> CvssVector {
     }
 }
 
+/// The top of the CVSS 3.1 qualitative band a severity label claims, so a category vector
+/// can enrich a finding without contradicting the severity printed beside it.
+fn severity_band_ceiling(severity: &VulnerabilitySeverity) -> f64 {
+    match severity {
+        VulnerabilitySeverity::Critical => 10.0,
+        VulnerabilitySeverity::High => 8.9,
+        VulnerabilitySeverity::Medium => 6.9,
+        VulnerabilitySeverity::Low => 3.9,
+        VulnerabilitySeverity::Info => 3.9,
+    }
+}
+
 /// Enrich a list of vulnerabilities with CVSS scores and vector strings.
 pub fn enrich_with_cvss(vulnerabilities: &mut [Vulnerability]) {
     for vuln in vulnerabilities.iter_mut() {
@@ -459,10 +471,25 @@ pub fn enrich_with_cvss(vulnerabilities: &mut [Vulnerability]) {
         //     scored 7.4, so the ranking contradicted the severities it was shown next to.
         // Taking the maximum of the two keeps the category's richer vector wherever it is at
         // least as severe as the finding, and never scores a Medium-or-worse finding at 0.
+        //
+        // ... but a floor with no ceiling also overrides a DELIBERATE downgrade. Rules that
+        // were reduced to Info or Medium on purpose kept their category's vector, so
+        // "Constructor Role Assignment to Deployer" was printed `Medium` and scored CVSS
+        // 9.1: it sorted above every genuine High, was labelled `P1 - Immediate`, and
+        // reached SARIF as `security-severity: 9.1` with `level: note`. The downgrade had
+        // no effect on anything a reader actually ranks by.
+        //
+        // So the category vector may raise a score within the finding's own severity band,
+        // and no further. Every case the floor was added for still holds: a Critical scores
+        // 10.0 by severity, which no category vector can exceed, and a Medium can no longer
+        // be dressed as a Critical.
         let by_severity = severity_to_cvss(&vuln.severity);
+        let floor = by_severity.calculate_base_score();
+        let ceiling = severity_band_ceiling(&vuln.severity);
         let vector = match category_to_cvss(&vuln.category) {
             Some(by_category)
-                if by_category.calculate_base_score() >= by_severity.calculate_base_score() =>
+                if by_category.calculate_base_score() >= floor
+                    && by_category.calculate_base_score() <= ceiling =>
             {
                 by_category
             }
@@ -470,5 +497,54 @@ pub fn enrich_with_cvss(vulnerabilities: &mut [Vulnerability]) {
         };
         vuln.cvss_score = Some(vector.calculate_base_score());
         vuln.cvss_vector = Some(vector.to_vector_string());
+    }
+}
+
+#[cfg(test)]
+mod band_tests {
+    use super::*;
+    use crate::vulnerabilities::VulnerabilityCategory as C;
+    use crate::vulnerabilities::VulnerabilitySeverity as S;
+
+    fn vuln(severity: S, category: C) -> Vulnerability {
+        Vulnerability::high_confidence(
+            severity,
+            category,
+            "t".to_string(),
+            "d".to_string(),
+            1,
+            "c".to_string(),
+            "r".to_string(),
+        )
+    }
+
+    /// A category vector may enrich a finding inside its own severity band and no further.
+    /// `RoleBasedAccessControl` carries a 9.1 vector, so a rule deliberately reported as
+    /// Medium was scored 9.1: it outranked every genuine High, printed `P1 - Immediate`,
+    /// and reached SARIF as `security-severity: 9.1` with `level: note`.
+    #[test]
+    fn a_downgraded_finding_stays_inside_its_severity_band() {
+        let mut findings = vec![
+            vuln(S::Medium, C::RoleBasedAccessControl),
+            vuln(S::Info, C::RoleBasedAccessControl),
+        ];
+        enrich_with_cvss(&mut findings);
+        let medium = findings[0].cvss_score.expect("medium scored");
+        let info = findings[1].cvss_score.expect("info scored");
+        assert!(
+            medium <= 6.9,
+            "a Medium must not be scored into the Critical band, got {medium}"
+        );
+        assert!(info <= 3.9, "an Info must not outrank a High, got {info}");
+    }
+
+    /// The floor the clamp must not undo: a Critical in a category whose vector is weak (or
+    /// absent) is still scored by its severity, never dragged down to the category's number.
+    #[test]
+    fn a_critical_is_never_dragged_below_its_severity() {
+        let mut findings = vec![vuln(S::Critical, C::PragmaIssues)];
+        enrich_with_cvss(&mut findings);
+        let score = findings[0].cvss_score.expect("critical scored");
+        assert!(score >= 9.0, "a Critical must stay Critical, got {score}");
     }
 }

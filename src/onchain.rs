@@ -106,7 +106,13 @@ pub(crate) fn scrub_secrets(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     // Case-insensitive search for each secret-bearing parameter name.
-    let lower = text.to_lowercase();
+    //
+    // ASCII-only lowering, because every needle is ASCII and, unlike `to_lowercase`, it is
+    // BYTE-LENGTH PRESERVING: offsets found here are valid in `text`. Unicode lowercasing is
+    // not -- Turkish `İ` (2 bytes) becomes `i` + combining dot (3 bytes) -- so the two
+    // strings drifted apart on any non-ASCII input and the redaction landed at the wrong
+    // offset, leaking the front of the key (`apikey=S<redacted>`) or panicking mid-character.
+    let lower = text.to_ascii_lowercase();
     let mut cursor = 0usize;
     loop {
         let next = ["apikey=", "api_key=", "key=", "token=", "access_token="]
@@ -753,6 +759,21 @@ impl SourceFetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The offsets were taken from `text.to_lowercase()` and used to slice `text`. Unicode
+    /// lowercasing is not length-preserving -- Turkish dotted capital `İ` (2 bytes) becomes
+    /// `i` + combining dot (3 bytes) -- so on any non-ASCII input the two strings drift
+    /// apart and the redaction lands in the wrong place: either the key survives, or the
+    /// slice falls inside a character and panics. A provider error message quotes the
+    /// request URL, and a host name can carry non-ASCII.
+    #[test]
+    fn scrub_secrets_is_not_thrown_off_by_non_ascii() {
+        let url = "https://İstanbul.example/api?apikey=SECRETKEY123&chainid=1";
+        let scrubbed = scrub_secrets(url);
+        assert!(!scrubbed.contains("SECRETKEY123"), "{scrubbed}");
+        assert!(scrubbed.contains("apikey=<redacted>"), "{scrubbed}");
+        assert!(scrubbed.contains("chainid=1"), "{scrubbed}");
+    }
 
     #[test]
     fn scrub_secrets_removes_query_credentials() {

@@ -3549,7 +3549,19 @@ fn run_project_analysis(dir: &Path, args: &Args, ctx: &ScanContext) -> i32 {
 
     let mut project_scanner = ProjectScanner::new(dir.to_path_buf(), args.verbose)
         .with_options(ctx.exclude.clone(), args.quiet);
-    let result = match project_scanner.scan_project() {
+    // The same reporting filters as an ordinary scan, so `--min-severity`,
+    // `--include-swc`, the baseline and `[[overrides]]` mean the same thing here.
+    //
+    // They run INSIDE the analysis, between the file scan and the phases derived from it.
+    // Applied afterwards -- to a clone that fed only the exit code, with the report already
+    // rendered -- they changed nothing a reader sees: `--project-analysis --min-severity
+    // critical` printed every Low and Info it had found, and the hotspots, risk score and
+    // critical paths were computed over findings the same command had excluded.
+    let mut matched_overrides = std::collections::BTreeSet::new();
+    let result = match project_scanner.scan_project_with(|path, vulns| {
+        vulns.retain(|v| args.min_severity.matches(&v.severity));
+        apply_filters(vulns, args, ctx, path, &mut matched_overrides);
+    }) {
         Ok(result) => result,
         Err(e) => {
             eprintln!("{} during project analysis: {}", "Error".red(), e);
@@ -3561,14 +3573,7 @@ fn run_project_analysis(dir: &Path, args: &Args, ctx: &ScanContext) -> i32 {
         return EXIT_SCAN_ERROR;
     }
 
-    // The same reporting filters as an ordinary scan, so `--min-severity`,
-    // `--include-swc`, the baseline and `[[overrides]]` mean the same thing here.
-    let mut findings = project_scanner.findings_by_file();
-    let mut matched_overrides = std::collections::BTreeSet::new();
-    for (path, vulns) in &mut findings {
-        vulns.retain(|v| args.min_severity.matches(&v.severity));
-        apply_filters(vulns, args, ctx, path, &mut matched_overrides);
-    }
+    let findings = project_scanner.findings_by_file();
     report_override_usage(args, ctx, &matched_overrides);
 
     let skipped: Vec<FileScanError> = result
@@ -4652,7 +4657,18 @@ fn clear_previous_fetch(out_dir: &Path) -> Result<(), String> {
         .canonicalize()
         .map_err(|e| format!("cannot resolve --fetch-out {}: {e}", out_dir.display()))?;
     for relative in files {
-        let candidate = root.join(&relative);
+        // The manifest is a file on disk and may have been edited or planted. Every entry
+        // must be a plain relative path: `Path::starts_with` compares components LITERALLY,
+        // so `root.join("../../etc/passwd")` is still judged to start with `root` and the
+        // guard below waved it through -- this loop then deleted it.
+        let rel = Path::new(&relative);
+        if rel
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        let candidate = root.join(rel);
         // `symlink_metadata` so a planted symlink is removed, never followed.
         let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
             continue;
@@ -4685,9 +4701,18 @@ fn write_fetch_manifest(out_dir: &Path, written: &[PathBuf]) -> Result<(), Strin
     let root = out_dir
         .canonicalize()
         .map_err(|e| format!("cannot resolve --fetch-out {}: {e}", out_dir.display()))?;
+    // `written` holds `out_dir.join(..)`, which is RELATIVE whenever `--fetch-out` is --
+    // and the default `fetched_sources` is -- while `root` is canonicalised absolute.
+    // Stripping the absolute root off a relative path failed for every entry, so the
+    // manifest was written as `[]` on every ordinary run and `clear_previous_fetch` had
+    // nothing to remove: exactly the staleness this manifest was added to prevent.
+    // Resolve each path the same way the root was resolved before comparing them.
     let relative: Vec<String> = written
         .iter()
-        .filter_map(|path| path.strip_prefix(&root).ok())
+        .filter_map(|path| {
+            let resolved = path.canonicalize().unwrap_or_else(|_| root.join(path));
+            resolved.strip_prefix(&root).ok().map(Path::to_path_buf)
+        })
         .map(|rel| rel.to_string_lossy().replace('\\', "/"))
         .collect();
     let json = serde_json::to_string_pretty(&relative)
@@ -4700,6 +4725,55 @@ fn write_fetch_manifest(out_dir: &Path, written: &[PathBuf]) -> Result<(), Strin
 mod cache_tests {
     use super::*;
     use crate::cache::tests::{complete_finding, TestDirectory};
+
+    /// The manifest is what `clear_previous_fetch` uses to remove the previous run's
+    /// sources. `written` holds `out_dir.join(..)`, which is RELATIVE whenever `--fetch-out`
+    /// is -- and the default is -- while the root is canonicalised absolute, so stripping
+    /// the root off every entry failed and the manifest was written as `[]` on every
+    /// ordinary run.
+    #[test]
+    fn fetch_manifest_records_relatively_specified_outputs() {
+        let dir = TestDirectory::new();
+        let out = dir.0.join("fetched");
+        std::fs::create_dir_all(out.join("nested")).expect("mkdir");
+        let a = out.join("A.sol");
+        let b = out.join("nested/B.sol");
+        std::fs::write(&a, "a").expect("write a");
+        std::fs::write(&b, "b").expect("write b");
+
+        write_fetch_manifest(&out, &[a, b]).expect("manifest written");
+        let recorded = std::fs::read_to_string(out.join(FETCH_MANIFEST)).expect("read manifest");
+        let entries: Vec<String> = serde_json::from_str(&recorded).expect("parse manifest");
+        assert_eq!(entries, vec!["A.sol", "nested/B.sol"], "{recorded}");
+    }
+
+    /// A manifest is a file on disk and may have been edited or planted. `Path::starts_with`
+    /// compares components LITERALLY, so `root.join("../outside.txt")` was still judged to
+    /// start with the root and the cleanup deleted a file outside the fetch directory.
+    #[test]
+    fn fetch_cleanup_refuses_to_escape_the_output_directory() {
+        let dir = TestDirectory::new();
+        let out = dir.0.join("fetched");
+        std::fs::create_dir_all(&out).expect("mkdir");
+        let outside = dir.0.join("outside.txt");
+        std::fs::write(&outside, "keep me").expect("write outside");
+        std::fs::write(out.join("A.sol"), "a").expect("write inside");
+        std::fs::write(
+            out.join(FETCH_MANIFEST),
+            serde_json::to_string(&vec!["../outside.txt", "A.sol"]).expect("serialise"),
+        )
+        .expect("write manifest");
+
+        clear_previous_fetch(&out).expect("cleanup");
+        assert!(
+            outside.exists(),
+            "a `..` entry must never be followed out of the fetch directory"
+        );
+        assert!(
+            !out.join("A.sol").exists(),
+            "an ordinary entry is still removed"
+        );
+    }
 
     fn args_for(path: &Path) -> Args {
         Args::parse_from(["41", path.to_str().unwrap(), "--quiet"])

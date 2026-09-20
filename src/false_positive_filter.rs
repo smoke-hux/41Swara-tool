@@ -947,6 +947,14 @@ pub(crate) fn declared_modifier_names(code: &str) -> Vec<String> {
 ///
 /// `code` must be comment-stripped source.
 pub(crate) fn caller_restricting_modifiers(code: &str) -> Vec<String> {
+    // `new`, deliberately, NOT the memoised `for_source`. This runs three times per file
+    // (twice from `build_scan_context`, once from `extract_context_with`), so routing it
+    // through the memo looks like the obvious win -- but that memo holds a single entry,
+    // and the calls here interleave with `for_source` calls carrying different text. Every
+    // one then missed, so the cache cost (hash + rebuild + `Rc` allocation) was paid on top
+    // of the parse. Measured over the 262 OpenZeppelin contracts, best of five runs each:
+    // 0.39s with `new`, 0.53s through the memo. A real improvement needs a multi-entry
+    // cache, or the index built once and threaded through the call chain.
     let index = SourceIndex::new(code);
     index
         .callables

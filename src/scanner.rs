@@ -2049,8 +2049,18 @@ impl ContractScanner {
                 {
                     return false;
                 }
+                // "Storage Operations in Loops" is a MULTILINE rule, so `line` is only its
+                // `for (..)` header and the write itself is further down -- reading the
+                // target from `line` alone left the exclusion dead for one of the two rules
+                // it is meant to cover. Search from the reported line to the end of the
+                // function instead, and take the first indexed write.
+                let span: String = lines[line_idx..fn_end]
+                    .iter()
+                    .map(|(_, l)| *l)
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 if let Some(target) = RE_INDEXED_WRITE_TARGET
-                    .captures(line)
+                    .captures(&span)
                     .and_then(|c| c.get(1))
                     .map(|m| m.as_str())
                 {

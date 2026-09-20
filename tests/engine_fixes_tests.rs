@@ -971,10 +971,24 @@ fn rev_memory_arrays_are_not_a_storage_dos() {
     ] {
         assert!(
             !has(&findings, title),
-            "{title} on a `memory` array inside a `pure` function:\n{}",
+            "{title} on a `memory` array -- the fixture's last function is NOT `pure`, so \
+             the exclusion has to read the write target out of the multiline rule's span:\n{}",
             summary(&findings)
         );
     }
+}
+
+/// The true-positive twin of the test above: an unbounded loop writing a storage mapping is
+/// exactly what the rule is for, and narrowing it must not cost that.
+#[test]
+fn rev_storage_write_in_a_loop_is_still_reported() {
+    let findings = scan("rev_storage_write_in_loop.sol");
+    assert!(
+        has(&findings, "Storage Operations in Loops"),
+        "`balances[users[i]] = amounts[i]` writes a storage mapping once per caller-supplied \
+         entry:\n{}",
+        summary(&findings)
+    );
 }
 
 /// `unchecked_operands_validated` accepted only a comparison guard naming two operands, so

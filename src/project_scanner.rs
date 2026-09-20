@@ -102,7 +102,85 @@ impl ProjectScanner {
         grouped.into_iter().collect()
     }
 
+    /// Run the caller's reporting filters over the findings in place.
+    ///
+    /// Called at the end of Phase 1, BEFORE the dependency, cross-file and risk phases read
+    /// the findings. `cli.rs` used to apply `--min-severity`, `--include-swc`, the baseline
+    /// and `[[overrides]]` to a clone that fed only the exit code, and the report had
+    /// already been rendered: its counts, hotspots, risk score and critical paths described
+    /// findings the reader was told were excluded. The filters both REMOVE findings and
+    /// rewrite them (a severity override), so the caller is handed one `Vec` per file --
+    /// exactly what it gets for an ordinary scan -- and the result is folded back in.
+    fn apply_finding_filter<F>(&mut self, filter: &mut F)
+    where
+        F: FnMut(&Path, &mut Vec<Vulnerability>),
+    {
+        let mut by_file: BTreeMap<PathBuf, Vec<Vulnerability>> = BTreeMap::new();
+        for entry in &self.total_vulnerabilities {
+            by_file
+                .entry(entry.file_path.clone())
+                .or_default()
+                .push(entry.vulnerability.clone());
+        }
+        for (path, vulns) in by_file.iter_mut() {
+            filter(path, vulns);
+        }
+        // A finding is identified by its line and title, which is what the reporting
+        // filters leave untouched; severity and id may have been rewritten by an override.
+        let survivor = |kept: &[Vulnerability], v: &Vulnerability| -> Option<Vulnerability> {
+            kept.iter()
+                .find(|k| k.line_number == v.line_number && k.title == v.title)
+                .cloned()
+        };
+        self.total_vulnerabilities.retain_mut(|entry| {
+            match by_file
+                .get(&entry.file_path)
+                .and_then(|kept| survivor(kept, &entry.vulnerability))
+            {
+                Some(updated) => {
+                    entry.vulnerability = updated;
+                    true
+                }
+                None => false,
+            }
+        });
+        for (path, info) in self.contracts.iter_mut() {
+            let kept = by_file.get(path).cloned().unwrap_or_default();
+            info.vulnerabilities
+                .retain_mut(|v| match survivor(&kept, v) {
+                    Some(updated) => {
+                        *v = updated;
+                        true
+                    }
+                    None => false,
+                });
+        }
+    }
+
+    /// Analyse the project, applying no reporting filters. See [`Self::scan_project_with`].
     pub fn scan_project(&mut self) -> Result<ProjectAnalysisResult, std::io::Error> {
+        self.scan_project_with(|_, _| {})
+    }
+
+    /// Analyse the project, running `filter` over each file's findings once the files have
+    /// been scanned and before anything is derived from them.
+    pub fn scan_project_with<F>(
+        &mut self,
+        mut filter: F,
+    ) -> Result<ProjectAnalysisResult, std::io::Error>
+    where
+        F: FnMut(&Path, &mut Vec<Vulnerability>),
+    {
+        self.scan_project_inner(&mut filter)
+    }
+
+    fn scan_project_inner<F>(
+        &mut self,
+        filter: &mut F,
+    ) -> Result<ProjectAnalysisResult, std::io::Error>
+    where
+        F: FnMut(&Path, &mut Vec<Vulnerability>),
+    {
         macro_rules! say {
             ($($arg:tt)*) => {{
                 if !self.quiet {
@@ -166,6 +244,11 @@ impl ProjectScanner {
                 sol_files.len()
             );
         }
+
+        // The caller's reporting filters run here, between the scan and everything derived
+        // from it, so the counts, hotspots, risk score and critical paths below describe
+        // the findings the reader is actually shown.
+        self.apply_finding_filter(filter);
 
         // Phase 2: Build dependency graph
         say!(

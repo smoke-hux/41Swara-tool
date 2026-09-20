@@ -1310,6 +1310,41 @@ fn fetch_failures_exit_with_the_scan_error_code() {
 // #79 — project analysis
 // ---------------------------------------------------------------------------------------
 
+/// `--project-analysis` rendered its report BEFORE applying the reporting filters, and then
+/// applied them only to a clone that fed the exit code. So `--min-severity critical`
+/// printed every Low and Info the scan had found, and the hotspots, risk score and critical
+/// paths were all computed over findings the same command had just excluded.
+#[test]
+fn project_analysis_report_honours_min_severity() {
+    let scratch = Scratch::new("project_filter");
+    scratch.write("src/Vault.sol", VULNERABLE);
+
+    let unfiltered = stdout(&run_in(scratch.path(), &["src", "--project-analysis"]));
+    let filtered = stdout(&run_in(
+        scratch.path(),
+        &["src", "--project-analysis", "--min-severity", "critical"],
+    ));
+
+    let count = |text: &str| -> usize {
+        text.lines()
+            .find_map(|l| {
+                l.split("Total Vulnerabilities:")
+                    .nth(1)
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|n| n.parse::<usize>().ok())
+            })
+            .unwrap_or_else(|| panic!("no vulnerability total in:\n{text}"))
+    };
+
+    let all = count(&unfiltered);
+    let critical_only = count(&filtered);
+    assert!(all > 0, "the fixture must produce findings:\n{unfiltered}");
+    assert!(
+        critical_only < all,
+        "`--min-severity critical` must reach the printed report: {all} -> {critical_only}\n{filtered}"
+    );
+}
+
 #[test]
 fn project_analysis_honours_excludes_and_is_deterministic() {
     let scratch = Scratch::new("project");
