@@ -1282,3 +1282,23 @@ fn dead_permit_with_nonce_consumption_is_not_reported() {
         "[EIP-2612] Permit Signature Replay",
     );
 }
+
+/// The guard class that keeps this rule off import paths included `-`, but a path segment
+/// IS introduced by a hyphen: `contracts-upgradeable/access/...`, `forge-std/interfaces/...`
+/// and `@redstone-oracles-monorepo/packages/evm-connector/...` all matched at the hyphen.
+/// Moving the rule to `PrecisionLoss` removed the 0.8+ suppression that had hidden them.
+#[test]
+fn rev_compounded_division_ignores_hyphenated_import_paths() {
+    let rows = scan("rev_division_import_paths.sol");
+    let lines: Vec<u64> = rows
+        .iter()
+        .filter(|(_, _, title, _)| title.contains("Compounded Division Truncation"))
+        .map(|(_, _, _, line)| *line)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![15],
+        "only the real `amount / users / rounds` qualifies; the three imports are paths:\n{}",
+        describe(&rows)
+    );
+}

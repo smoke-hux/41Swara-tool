@@ -939,3 +939,62 @@ fn dead_cetus_liquidity_pattern_survives_on_0_8() {
         summary(&findings)
     );
 }
+
+// ---------------------------------------------------------------------------
+// Regressions introduced by the dead-rule revival itself, caught on review.
+// ---------------------------------------------------------------------------
+
+/// The callback rule's alternation was widened to the `_safeTransfer` family without
+/// mirroring it into `RE_CALLBACK_DECLARATION`, so the guard stopped recognising
+/// `function _safeTransferFrom(..)` and OpenZeppelin's ERC1155 reported its own DECLARATION
+/// line as a callback reentrancy risk -- the exact thing that guard exists to prevent.
+#[test]
+fn rev_callback_declaration_is_not_a_call_site() {
+    let findings = scan("rev_callback_declaration.sol");
+    assert!(
+        !has(&findings, "ERC721/ERC1155 Callback Reentrancy Risk"),
+        "a declaration hands control to nobody; only a call site does:\n{}",
+        summary(&findings)
+    );
+}
+
+/// Both `StorageDoSAttacks` rules key on an indexed WRITE, which a local `memory` array
+/// satisfies just as well as a storage mapping -- and a `pure` function cannot touch
+/// storage at all. Without storage evidence the High fired on `uint256[8] memory slots;
+/// slots[++counter] = v;`.
+#[test]
+fn rev_memory_arrays_are_not_a_storage_dos() {
+    let findings = scan("rev_memory_not_storage.sol");
+    for title in [
+        "Storage Operations in Loops",
+        "Potential Storage DoS via Incremental Mapping",
+    ] {
+        assert!(
+            !has(&findings, title),
+            "{title} on a `memory` array inside a `pure` function:\n{}",
+            summary(&findings)
+        );
+    }
+}
+
+/// `unchecked_operands_validated` accepted only a comparison guard naming two operands, so
+/// OpenZeppelin's checked-invariant shape -- `_totalSupply += amount;` bounding an unchecked
+/// part-add -- was reported High. The widening is deliberately limited to ADDITION: a
+/// preceding checked add proves nothing about an unchecked subtraction, which is the
+/// dangerous direction and the one the original fix existed to catch.
+#[test]
+fn rev_checked_invariant_excuses_addition_but_never_subtraction() {
+    let findings = scan("rev_unchecked_checked_invariant.sol");
+    let lines: Vec<u64> = findings
+        .iter()
+        .filter(|f| f.title.contains("Unchecked Arithmetic"))
+        .map(|f| f.line)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![21],
+        "`_mint` (L12) is bounded by the checked total; `drain` (L21) is an underflow the \
+         same preceding add says nothing about:\n{}",
+        summary(&findings)
+    );
+}

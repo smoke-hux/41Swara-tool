@@ -384,13 +384,29 @@ static RE_ACCESS_CONTROL_PRIMITIVE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"\bfunction\s+(?:grantRole|revokeRole|renounceRole)\s*\(")
         .expect("invalid access control primitive regex")
 });
+/// The name written by the two `StorageDoSAttacks` rules, i.e. the identifier before the
+/// index in `a[++n] = v` and `a[b[i]] = v`. Mirrors those two patterns so the arm reads the
+/// same target they matched, rather than the first bracket on the line (a loop header's
+/// `i < a[0]` would otherwise win).
+static RE_INDEXED_WRITE_TARGET: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(\w+)\s*\[\s*(?:\+\+\w+|\w+\s*\[[^\]]*\])\s*\]\s*[+-]?=")
+        .expect("invalid indexed write target regex")
+});
+/// The callback-capable names, spelled EXACTLY as the "ERC721/ERC1155 Callback Reentrancy
+/// Risk" rule spells them. The two must stay in step: the rule's alternation was widened to
+/// the `_safeTransfer` family (`_safeTransferFrom`, `_safeBatchTransfer`, ...) without
+/// mirroring it here, so the declaration guard below stopped recognising
+/// `function _safeTransferFrom(..)` and OpenZeppelin's ERC1155 reported its own
+/// DECLARATION line as a callback reentrancy risk -- the precise thing this guard exists
+/// to prevent.
+const CALLBACK_NAMES: &str =
+    r"(?:safeTransferFrom|safeBatchTransferFrom|_safe(?:Mint|(?:Batch)?Transfer(?:From)?))";
 static RE_CALLBACK_DECLARATION: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"\bfunction\s+(?:safeTransferFrom|safeBatchTransferFrom|_safeMint)\s*\(")
+    Regex::new(&format!(r"\bfunction\s+{CALLBACK_NAMES}\s*\("))
         .expect("invalid callback declaration regex")
 });
 static RE_CALLBACK_NAME: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"\b(?:safeTransferFrom|safeBatchTransferFrom|_safeMint)\s*\(")
-        .expect("invalid callback name regex")
+    Regex::new(&format!(r"\b{CALLBACK_NAMES}\s*\(")).expect("invalid callback name regex")
 });
 /// A typed local declaration with an initialiser: `uint256 id = ids[i];`.
 static RE_TYPED_LOCAL_DECL: Lazy<Regex> = Lazy::new(|| {
@@ -2008,6 +2024,47 @@ impl ContractScanner {
                 // Don't report if it's inside unchecked block and we know it's intentional
                 if line.contains("unchecked") && overflow_claim {
                     return false;
+                }
+                true
+            }
+
+            VulnerabilityCategory::StorageDoSAttacks => {
+                // Both rules in this category key on an INDEXED WRITE -- `a[++n] = v` and
+                // `a[b[i]] = v` -- and a local `memory` array satisfies either exactly as
+                // well as a storage mapping does. Neither pattern can carry that evidence
+                // itself: the rules table is pure regex, and `regex` has no backreference
+                // with which to tie the written name to a declared state variable. So the
+                // storage half of the claim is decided here.
+                //
+                // Without it, the High "Potential Storage DoS via Incremental Mapping"
+                // fired on `uint256[8] memory slots; slots[++counter] = v;` and
+                // "Storage Operations in Loops" on `bool[] memory seen;
+                // seen[indexes[i]] = true;` -- both inside `pure` helpers, where storage
+                // cannot be touched at all, let alone grown without bound.
+                let Some((fn_start, fn_end)) = enclosing_function_range(lines, line_idx) else {
+                    // Contract level: no locals are in scope, so the write is storage.
+                    return true;
+                };
+                if self.is_view_or_pure_function(&self.get_full_function_signature(lines, fn_start))
+                {
+                    return false;
+                }
+                if let Some(target) = RE_INDEXED_WRITE_TARGET
+                    .captures(line)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str())
+                {
+                    // A `memory` declaration of that same name anywhere in the function --
+                    // a local OR a parameter, since `f(uint256[] memory ids)` makes
+                    // `ids[i] = v` a memory write just the same.
+                    let is_memory_local = lines[fn_start..fn_end].iter().any(|(_, l)| {
+                        l.contains("memory")
+                            && l.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                                .any(|tok| tok == target)
+                    });
+                    if is_memory_local {
+                        return false;
+                    }
                 }
                 true
             }

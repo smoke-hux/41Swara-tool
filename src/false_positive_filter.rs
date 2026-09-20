@@ -1758,7 +1758,53 @@ impl FalsePositiveFilter {
             .collect::<Vec<_>>()
             .join("\n");
         let operands = Self::operand_names(&block);
-        // One shared name is a coincidence (`require(amount > 0)`); two are a relation.
+
+        // Does the block SUBTRACT? Underflow is the dangerous direction, and the two
+        // widenings below are both arguments about addition only.
+        let subtracts = re!(r"-=|--|\w\s*-\s*\w").is_match(&block);
+
+        // (1) Every compound assignment in the block adds a bare integer literal, and none
+        // subtracts: `unchecked { _balances[to] += 1; }` (OpenZeppelin ERC721 `_mint`)
+        // needs 2**256 executions to wrap, so no reachable input overflows it. There is no
+        // guard to find because none is needed.
+        let assign = re!(r"(\+=|-=|\*=|/=)\s*([^;]+);");
+        let mut saw_assignment = false;
+        let adds_literals_only = assign.captures_iter(&block).all(|c| {
+            saw_assignment = true;
+            c.get(1).map(|m| m.as_str()) == Some("+=")
+                && c.get(2)
+                    .is_some_and(|m| m.as_str().trim().chars().all(|ch| ch.is_ascii_digit()))
+        });
+        if saw_assignment && adds_literals_only && !subtracts {
+            return true;
+        }
+
+        // (2) The "checked above" invariant: a CHECKED arithmetic statement earlier in the
+        // same function that shares an operand with the block. OpenZeppelin writes
+        // `_totalSupply += amount;` and then `unchecked { _balances[account] += amount; }`
+        // -- if the total did not overflow, the part cannot either. This argument holds for
+        // ADDITION ONLY: a preceding checked add proves nothing about an unchecked
+        // subtraction, so `total += amount;` before `unchecked { bal[u] -= amount; }` stays
+        // reported.
+        let checked_arithmetic = re!(r"\+=|\w\s*\+\s*\w");
+        if !subtracts
+            && ctx
+                .index
+                .lines
+                .iter()
+                .take(line.saturating_sub(1))
+                .skip(callable.start.saturating_sub(1))
+                .any(|text| {
+                    !text.contains("unchecked")
+                        && checked_arithmetic.is_match(text)
+                        && Self::operand_names(text).intersection(&operands).count() >= 1
+                })
+        {
+            return true;
+        }
+
+        // (3) An explicit guard relating the operands. One shared name is a coincidence
+        // (`require(amount > 0)`); two are a relation.
         if operands.len() < 2 {
             return false;
         }

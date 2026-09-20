@@ -4027,10 +4027,20 @@ fn build_version_specific_rules(version: &CompilerVersion) -> Vec<VulnerabilityR
     //     `contracts/token/ERC20` (strip_comments blanks comments but keeps string
     //     literals, so import paths reach the rule). Every path segment is introduced by
     //     `/`, `"`, `@` or `.`, never by an operator or whitespace, so requiring the first
-    //     operand to follow one of `= ( , + - *` or whitespace keeps arithmetic and drops
+    //     operand to follow one of `= ( , + *` or whitespace keeps arithmetic and drops
     //     paths and URLs. Rust's regex crate has no lookbehind, so that leading character
     //     is part of the match; only the line number is reported, so the wider span is
     //     invisible in the output.
+    //
+    //     `-` was in that class and had to come out: a path segment IS introduced by a
+    //     hyphen, so `@openzeppelin/contracts-upgradeable/access/Ownable.sol`,
+    //     `forge-std/interfaces/IERC20.sol` and
+    //     `@redstone-oracles-monorepo/packages/evm-connector/...` all matched at the
+    //     hyphen -- 18 false positives on a single 91-file repository, and the rule fired
+    //     on this repository's own `fix_uups_guarded_hook.sol` import. Moving the rule to
+    //     `PrecisionLoss` removed the 0.8+ suppression that had been hiding them. The only
+    //     arithmetic lost is an UNSPACED subtraction feeding a compound division
+    //     (`a-b/c/d`); the spaced form still matches on the whitespace branch.
     //   * the category was ArithmeticIssues, whose context filter drops every title that
     //     does not mention "Unchecked Arithmetic"/"Fee-on-Transfer" on Solidity 0.8+ as an
     //     overflow claim the compiler already checks. Truncation is not overflow and 0.8
@@ -4041,7 +4051,7 @@ fn build_version_specific_rules(version: &CompilerVersion) -> Vec<VulnerabilityR
         VulnerabilityRule::new(
             VulnerabilityCategory::PrecisionLoss,
             VulnerabilitySeverity::Medium,
-            r"[=(,+\-*\s]\s*\w+\s*/\s*\w+\s*(?:\*\s*\w+\s*)?/\s*\w+",
+            r"[=(,+*\s]\s*\w+\s*/\s*\w+\s*(?:\*\s*\w+\s*)?/\s*\w+",
             "Compounded Division Truncation".to_string(),
             "Two divisions in one expression: the first truncation is fed into the second, so the relative error compounds".to_string(),
             "Reorder so all multiplications happen first, or use a fixed-point library (mulDiv) that keeps the intermediate product at full width"
