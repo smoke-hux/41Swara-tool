@@ -3338,3 +3338,574 @@ mod line_prefilter_tests {
         }
     }
 }
+
+/// Rule liveness: every declared detection rule must fire on something.
+///
+/// `scripts/benchmark.sh` compares *finding counts* against a committed baseline, so it
+/// can only see regressions in what the scanner already detects. A rule that fires on
+/// nothing changes no count anywhere, meets no `// EXPECT:` marker (those assert a
+/// CATEGORY, which some other rule almost always still produces), and is therefore
+/// indistinguishable from a clean codebase. Eleven rules reached v0.14.0 in exactly that
+/// state — a regex that could never match, a category whose filter always suppressed it,
+/// a guard that treated the rule's own premise as its excuse.
+///
+/// This module closes that hole: it scans the repository's Solidity fixtures, records
+/// every finding title actually emitted, and requires each title the catalogue declares
+/// to appear — or to be listed in [`UNEXERCISED_RULES`] with a reason. Both directions
+/// are asserted, so the allowlist cannot silently rot either.
+#[cfg(test)]
+mod rule_liveness_tests {
+    use crate::parser::CompilerVersion;
+    use crate::vulnerabilities::{create_version_specific_rules, create_vulnerability_rules};
+    use rayon::prelude::*;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
+
+    /// Directories walked (recursively) for the liveness sweep. Everything Solidity that
+    /// ships in the repository, so a rule only lands on the allowlist when *no* fixture
+    /// anywhere exercises it.
+    const FIXTURE_ROOTS: &[&str] = &[
+        "tests/corpus/vuln",
+        "tests/corpus/clean",
+        "tests/contracts",
+        "test_contracts",
+    ];
+
+    /// Sanity floors. A refactor that moves the fixtures or empties the catalogue would
+    /// otherwise turn this test into a no-op (or into 144 spurious failures) instead of
+    /// saying what actually broke.
+    const MIN_FIXTURES: usize = 150;
+    const MIN_DECLARED_RULES: usize = 100;
+
+    /// Rules that are declared but currently fire on nothing in the fixture corpus, each
+    /// with the reason it is acceptable. **This list is reviewed, not inherited**: an
+    /// entry here is a rule nothing guards, so every line is a standing invitation to
+    /// write a fixture and delete it.
+    ///
+    /// Two rules govern edits:
+    ///
+    /// - Adding an entry requires a reason that distinguishes "the corpus lacks this
+    ///   shape" from "the rule cannot fire". The second is a bug — fix the rule instead.
+    /// - Removing an entry is mandatory the moment the rule starts firing. The test
+    ///   fails on a listed rule that fires, so the list cannot accumulate stale excuses.
+    ///
+    /// `// pending: pre-0.8 corpus` marks entries expected to disappear as pre-0.8
+    /// fixtures land; they are gated to compiler versions the corpus barely contains.
+    const UNEXERCISED_RULES: &[(&str, &str)] = &[
+        // --- Shadowed: the shape IS in the corpus, but a sibling finding always wins ---
+        // These fire and are then merged away or filtered. Each is a candidate for
+        // deletion in its own right: a rule that a better sibling always outranks is a
+        // rule that never reaches a user.
+        (
+            "Critical Function Missing Role Check",
+            "merged into the AccessControl 'authorization' dedup group behind \
+             `Missing Access Control on State-Changing Function`, which matches the same line",
+        ),
+        (
+            "Critical: setPassword Missing Access Control",
+            "pattern is hardcoded to one contest contract's identifiers (`setPassword`/`s_password`) \
+             and the generic missing-access-control finding dedups it away where they do appear",
+        ),
+        (
+            "Custom Safe Shift Implementation (Cetus Pattern)",
+            "the only corpus match is a `pure` helper with no unchecked shift, which the \
+             UncheckedMathOperation filter exempts",
+        ),
+        (
+            "Default Admin Role Auto-Assignment",
+            "Info-severity note deduped behind `Constructor Role Assignment to Deployer`, \
+             which reports the same `_grantRole(DEFAULT_ADMIN_ROLE, msg.sender)` line",
+        ),
+        (
+            "ERC-777 Callback Hook Implemented (dForce Attack Pattern)",
+            "receiver-callback dedup cluster: `[EIP-777] ERC-777 Reentrancy via tokensReceived Hook` \
+             reports the same declaration",
+        ),
+        (
+            "Potential Division by Zero",
+            "ArithmeticIssues is dropped on 0.8+ as an overflow claim the compiler already handles; \
+             `Division Without Zero Check in <fn>` (LogicError) carries the finding instead",
+        ),
+        (
+            "Potentially Uninitialized Implementation",
+            "the only corpus `initialize(...) initializer` functions are the guard fixtures under \
+             tests/contracts/false_positives, written to be exempt",
+        ),
+        (
+            "Proxy Upgrade Function Detected",
+            "presence-only rule: every corpus `upgrade*` function carries an access-control \
+             modifier, which the AccessControl context filter exempts",
+        ),
+        (
+            "Role Admin Hierarchy Setup",
+            "Medium presence-only note on a `_setRoleAdmin` line; role-definition lines are \
+             suppressed as false-positive noise by the RBAC filter",
+        ),
+        (
+            "Single-Step Ownership Transfer",
+            "every corpus `transferOwnership` is OpenZeppelin `Ownable`/`Ownable2Step` shaped, \
+             which the AccessControl filter exempts",
+        ),
+        (
+            "Storage Collision in Upgradeable Contracts",
+            "dedup group 13: `Missing Storage Gap in <contract>` is the same observation about the \
+             same declaration and outranks it",
+        ),
+        (
+            "Unchecked External Call",
+            "deduped behind `Unchecked Low-Level Call`, which reports the same `x.call(data);` line \
+             under both UncheckedReturnValues and LowLevelCalls",
+        ),
+        (
+            "Unprotected Add Liquidity Function",
+            "superseded on the same function by `Missing Slippage Protection in addLiquidity()` and \
+             `First Depositor Attack Vector`",
+        ),
+        (
+            "Unprotected Initialize Function",
+            "merged into the AccessControl 'authorization' group behind \
+             `Unprotected Initializer Function` and `Missing Initializer Modifier`",
+        ),
+        (
+            "Unprotected Proxy Admin Function (Aevo Pattern)",
+            "deduped behind `Unprotected Critical Function: transferOwnership` on the same line",
+        ),
+        (
+            "Unprotected Selfdestruct",
+            "selfdestruct dedup cluster: `Unprotected Critical Function: <fn>` and \
+             `Deprecated selfdestruct Usage (EIP-6780)` both outrank it",
+        ),
+        (
+            "Unsafe Integer Downcast",
+            "the only corpus downcasts are the deliberately-safe ones in \
+             tests/contracts/rules/dead_precision_downcast_safe_08.sol, which the \
+             SafeCast/view/literal filter exempts",
+        ),
+        // --- Corpus gap: no fixture contains the shape the pattern requires ---
+        // Write one and delete the entry. The described shape is what the fixture needs.
+        (
+            "Assembly Delegatecall",
+            "no fixture puts a `delegatecall` inside an `assembly { ... }` block",
+        ),
+        (
+            "Bad Pseudo-Random Number Generation",
+            "no fixture assigns `uint x = uint(... block.<field> ...) %` -- corpus PRNG cases use \
+             the keccak256 form another rule covers",
+        ),
+        (
+            "Balance Division Without Remainder Check",
+            "no fixture divides a bare `balance` by a variable and ends the statement there",
+        ),
+        (
+            "Block Number Based Randomness",
+            "no fixture uses `block.number %` or `block.number ^` (the keccak form is \
+             `Weak Randomness Source`)",
+        ),
+        (
+            "Conditional Delegatecall",
+            "no fixture puts a `delegatecall` inside an `if (...) { ... }` body",
+        ),
+        (
+            "Custom Signature Verification Function (Wormhole Pattern)",
+            "no fixture declares a `verify*Signature*` function",
+        ),
+        (
+            "Delegatecall with Calldata",
+            "no fixture passes `calldata` directly into `delegatecall(...)`",
+        ),
+        (
+            "Delegatecall with Stored Address",
+            "no fixture delegatecalls through an identifier ending in `Address`",
+        ),
+        (
+            "Delegatecall with User-Controlled Address",
+            "no fixture writes `.delegatecall(... msg.sender ...)` on one line",
+        ),
+        // pending: pre-0.8 corpus
+        (
+            "Deprecated Function Usage",
+            "no fixture calls `.callcode`, `.sha3` or `.suicide`; these are pre-0.5 spellings \
+             that a 0.4-era fixture would exercise",
+        ),
+        (
+            "Documentation Parameter Mismatch",
+            "no fixture has a NatSpec `@param` tag within 300 characters of a zero-argument function",
+        ),
+        (
+            "ECDSA.recover Usage Detected",
+            "fixtures use raw `ecrecover`; none calls OpenZeppelin `ECDSA.recover(...)` as a bare \
+             statement",
+        ),
+        (
+            "ERC-4337 Paymaster Validation",
+            "no fixture declares `validatePaymasterUserOp`",
+        ),
+        (
+            "Financial Division Without Remainder Handling",
+            "pattern is the literal `participant_payout_amount = balance / valid_submissions` from \
+             one audit-contest contract, so nothing else can ever match it -- delete or generalise",
+        ),
+        (
+            "Flash Loan Price Manipulation Vector",
+            "no fixture pairs `getReserves()` with a lowercase `price` on one line, divides \
+             `reserveN / reserveN`, or writes `tokenN.balanceOf ... price`",
+        ),
+        (
+            "Governance Execution Without Timelock",
+            "no fixture declares an `execute*` function taking `proposalId` with `external` on the \
+             same line",
+        ),
+        (
+            "MEV-Exposed Rebalance/Harvest",
+            "no fixture declares an external `rebalance`/`harvest`/`compound`/`skim`/`rebase` \
+             function",
+        ),
+        (
+            "Manual Remainder Calculation",
+            "no fixture declares `uint256 remainder = x - (...)`",
+        ),
+        (
+            "Payout Calculation Precision Loss",
+            "no fixture assigns `payout... = ... address(this).balance / ...`",
+        ),
+        (
+            "Permit2 Unlimited Allowance",
+            "no fixture calls `permit2.approve(..., type(uint160).max)`",
+        ),
+        (
+            "Potential Reward Calculation Logic Error",
+            "no fixture has a `reward* = a * b / c *` multiply-divide-multiply chain",
+        ),
+        (
+            "Potential Storage to Memory Copy",
+            "no fixture assigns a storage array to a `T[] memory` local in a single statement",
+        ),
+        (
+            "Precision Loss in Pricing Calculation",
+            "no fixture has a `price`/`value`/`amount` assignment of the form `a / b * c`",
+        ),
+        (
+            "Proxy Function with Delegatecall",
+            "no fixture declares a function whose name contains `proxy` with a `delegatecall` in \
+             its first 400 characters",
+        ),
+        (
+            "Quadratic Loop Over Dynamic Array (DoS)",
+            "no fixture nests two `.length`-bounded `for` loops (the Puppy Raffle duplicate check \
+             is the canonical shape)",
+        ),
+        (
+            "Remainder Transfer to msg.sender",
+            "pattern requires a local literally named `remainder` in \
+             `msg.sender.call{value: remainder}` -- one contest contract's spelling, not a shape",
+        ),
+        (
+            "Reward Calculation Based on Balance",
+            "no fixture multiplies `balanceOf(msg.sender)` by a reward or fee term",
+        ),
+        (
+            "Role Management Function Without Access Control",
+            "no fixture declares its own external `grant`/`revoke`/`renounce`*`Role` function body \
+             (fixtures call OpenZeppelin's)",
+        ),
+        (
+            "Role-Based Function with External Call",
+            "no fixture has `onlyRole(...)` within 400 characters of a `.call{value:`",
+        ),
+        (
+            "State Variable Shadowing",
+            "pattern only catches a parameter literally named `totalSupply`; no fixture has one, \
+             and the rule's title promises far more than the pattern delivers",
+        ),
+        (
+            "Submission Function Without Rate Limiting",
+            "no fixture declares an external `submit*` whose body contains a `++`",
+        ),
+        (
+            "Upgradeable Storage Layout Risk",
+            "no fixture declares a contract with three or more bases and `Upgradeable` in the base \
+             list",
+        ),
+        (
+            "Withdrawal Balance Update Logic",
+            "no fixture has a `withdraw*` body containing `balance -=` or `balance = balance -` \
+             (fixtures write `balances[msg.sender] -=`)",
+        ),
+    ];
+
+    /// What the catalogue declares about one rule, for the failure report.
+    struct DeclaredRule {
+        /// Which rule sets declare this title: `base`, or the compiler versions whose
+        /// version-specific set contains it.
+        gates: Vec<&'static str>,
+        category: String,
+        multiline: bool,
+        pattern: String,
+    }
+
+    /// Every `.sol` file under [`FIXTURE_ROOTS`], sorted for a deterministic report.
+    fn collect_sol_files() -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let mut stack: Vec<PathBuf> = FIXTURE_ROOTS.iter().map(PathBuf::from).collect();
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "sol") {
+                    files.push(path);
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// The declared catalogue: the version-independent rule set plus the version-specific
+    /// set for every compiler generation, keyed by title (several versions declare the
+    /// same rule).
+    fn declared_rules() -> BTreeMap<String, DeclaredRule> {
+        let mut declared: BTreeMap<String, DeclaredRule> = BTreeMap::new();
+        let sets = [
+            ("base", None),
+            ("0.4", Some(CompilerVersion::V04)),
+            ("0.5", Some(CompilerVersion::V05)),
+            ("0.6", Some(CompilerVersion::V06)),
+            ("0.7", Some(CompilerVersion::V07)),
+            ("0.8", Some(CompilerVersion::V08)),
+        ];
+        for (gate, version) in sets {
+            let rules = match version {
+                None => create_vulnerability_rules(),
+                Some(v) => create_version_specific_rules(&v),
+            };
+            for rule in rules {
+                declared
+                    .entry(rule.title.clone())
+                    .or_insert_with(|| DeclaredRule {
+                        gates: Vec::new(),
+                        category: format!("{:?}", rule.category),
+                        multiline: rule.multiline,
+                        pattern: rule.pattern.as_str().to_string(),
+                    })
+                    .gates
+                    .push(gate);
+            }
+        }
+        declared
+    }
+
+    /// A reported title is not always a rule title verbatim. An analyzer layer can prefix
+    /// a bracketed tag (`[EIP-3156] `, `[Threat Model] `, `[Slither] `), and some findings
+    /// append the contract or function they were found in after a colon
+    /// (`Unprotected Critical Function: withdraw`). Both forms are recorded so that a rule
+    /// is not reported dead over its own decoration — without this, the first run of this
+    /// sweep produced 18 phantom dead rules, all of them prefixes.
+    fn emitted_forms(title: &str) -> Vec<String> {
+        let body = match title.strip_prefix('[') {
+            Some(rest) => match rest.split_once("] ") {
+                Some((_, body)) => body,
+                None => title,
+            },
+            None => title,
+        };
+        let mut forms = vec![body.to_string()];
+        if let Some((head, _tail)) = body.split_once(": ") {
+            forms.push(head.to_string());
+        }
+        forms
+    }
+
+    /// Every finding title the scanner emits over the fixture corpus, in its default
+    /// configuration — the full pipeline, so a rule suppressed by a filter or merged away
+    /// by deduplication counts as not firing, which is the point.
+    fn emitted_titles(files: &[PathBuf]) -> BTreeSet<String> {
+        let scanner = super::ContractScanner::with_config(false, super::ScannerConfig::default());
+        files
+            .par_iter()
+            .map(|path| {
+                let mut titles = BTreeSet::new();
+                if let Ok(result) = scanner.scan_file(path) {
+                    for vuln in &result.vulnerabilities {
+                        titles.extend(emitted_forms(&vuln.title));
+                    }
+                }
+                titles
+            })
+            .reduce(BTreeSet::new, |mut acc, titles| {
+                acc.extend(titles);
+                acc
+            })
+    }
+
+    /// Why a dead rule is dead, as far as its regex alone can tell. Distinguishes "no
+    /// fixture contains this shape" (write one) from "the shape is there and something
+    /// downstream removed the finding" (a filter, a dedup group, or a broken rule).
+    fn diagnose(rule: &DeclaredRule, texts: &[(PathBuf, String)]) -> String {
+        let Ok(re) = regex::Regex::new(&rule.pattern) else {
+            return "pattern failed to recompile for diagnosis".to_string();
+        };
+        let mut hits = 0usize;
+        let mut sample = None;
+        for (path, text) in texts {
+            if rule.multiline {
+                if re.is_match(text) {
+                    hits += 1;
+                    sample.get_or_insert_with(|| format!("{}", path.display()));
+                }
+            } else {
+                for (idx, line) in text.lines().enumerate() {
+                    if re.is_match(line) {
+                        hits += 1;
+                        sample.get_or_insert_with(|| {
+                            format!("{}:{} {}", path.display(), idx + 1, line.trim())
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        match sample {
+            None => "pattern matches NOTHING in the corpus -> the corpus lacks the shape, \
+                     or the pattern cannot match Solidity at all"
+                .to_string(),
+            Some(sample) => format!(
+                "pattern matches {hits} file(s) but no finding survived -> a filter, a dedup \
+                 group, or a version gate removed it; first match at {sample}"
+            ),
+        }
+    }
+
+    #[test]
+    fn every_declared_rule_fires_on_something() {
+        let files = collect_sol_files();
+        assert!(
+            files.len() >= MIN_FIXTURES,
+            "only {} Solidity fixtures found under {:?} (expected at least {MIN_FIXTURES}). \
+             The liveness sweep has lost its corpus -- check the paths, and run the test from \
+             the crate root.",
+            files.len(),
+            FIXTURE_ROOTS,
+        );
+
+        let declared = declared_rules();
+        assert!(
+            declared.len() >= MIN_DECLARED_RULES,
+            "only {} rules in the catalogue (expected at least {MIN_DECLARED_RULES}). \
+             Either the rule set shrank drastically or this test is no longer reading it.",
+            declared.len(),
+        );
+
+        let fired = emitted_titles(&files);
+        let allowlisted: BTreeMap<&str, &str> = UNEXERCISED_RULES.iter().copied().collect();
+        assert_eq!(
+            allowlisted.len(),
+            UNEXERCISED_RULES.len(),
+            "UNEXERCISED_RULES contains a duplicate title",
+        );
+
+        // Direction 1: an allowlist entry for a rule the catalogue no longer declares is a
+        // stale excuse -- the rule was renamed or deleted and the entry outlived it.
+        let stale: Vec<&str> = allowlisted
+            .keys()
+            .copied()
+            .filter(|title| !declared.contains_key(*title))
+            .collect();
+
+        // Direction 2: an allowlist entry for a rule that now fires. Leaving it listed
+        // would let the rule die again unnoticed.
+        let revived: Vec<&str> = allowlisted
+            .keys()
+            .copied()
+            .filter(|title| fired.contains(*title))
+            .collect();
+
+        // Direction 3: the one this test exists for -- a declared rule that fired on
+        // nothing and nobody has signed off on it.
+        let dead: Vec<&String> = declared
+            .keys()
+            .filter(|title| !fired.contains(*title) && !allowlisted.contains_key(title.as_str()))
+            .collect();
+
+        if stale.is_empty() && revived.is_empty() && dead.is_empty() {
+            return;
+        }
+
+        let mut report = String::new();
+        report.push_str(&format!(
+            "\nRule liveness sweep over {} Solidity fixtures: {} rules declared, {} fired.\n",
+            files.len(),
+            declared.len(),
+            declared.keys().filter(|t| fired.contains(*t)).count(),
+        ));
+
+        if !dead.is_empty() {
+            // Only read the corpus a second time when there is something to explain.
+            let texts: Vec<(PathBuf, String)> = files
+                .par_iter()
+                .filter_map(|path| {
+                    std::fs::read_to_string(path)
+                        .ok()
+                        .map(|raw| (path.clone(), super::ContractScanner::strip_comments(&raw)))
+                })
+                .collect();
+
+            report.push_str(&format!(
+                "\n{} DECLARED RULE(S) FIRED ON NOTHING.\n\
+                 A rule that never fires is indistinguishable from a clean codebase: it moves \
+                 no\nbenchmark count and meets no `// EXPECT:` marker, so nothing else in the \
+                 suite can\nsee it die. For each one, decide which of these it is and act:\n\
+                 \n  (a) the rule is broken      -> fix the pattern, the filter, or the \
+                 category\n  (b) the corpus lacks it     -> add a fixture that exercises the \
+                 shape\n  (c) legitimately unexercised -> add it to UNEXERCISED_RULES in \
+                 src/scanner.rs\n                                  with a one-line reason \
+                 saying why\n\n",
+                dead.len(),
+            ));
+            for title in &dead {
+                let rule = &declared[*title];
+                report.push_str(&format!(
+                    "  * {title}\n      category {} | {} | applies to: {}\n      {}\n",
+                    rule.category,
+                    if rule.multiline {
+                        "multiline"
+                    } else {
+                        "single-line"
+                    },
+                    rule.gates.join(", "),
+                    diagnose(rule, &texts),
+                ));
+            }
+        }
+
+        if !revived.is_empty() {
+            report.push_str(&format!(
+                "\n{} ALLOWLISTED RULE(S) NOW FIRE.\n\
+                 Delete them from UNEXERCISED_RULES in src/scanner.rs -- a rule left on the \
+                 list is\na rule this test stops guarding, and the list is only useful while \
+                 it is exact.\n\n",
+                revived.len(),
+            ));
+            for title in &revived {
+                report.push_str(&format!("  * {title}\n      was: {}\n", allowlisted[title]));
+            }
+        }
+
+        if !stale.is_empty() {
+            report.push_str(&format!(
+                "\n{} ALLOWLIST ENTR(IES) NAME A RULE THE CATALOGUE NO LONGER DECLARES.\n\
+                 The rule was renamed or removed; drop the entry (or fix the title) in\n\
+                 UNEXERCISED_RULES in src/scanner.rs.\n\n",
+                stale.len(),
+            ));
+            for title in &stale {
+                report.push_str(&format!("  * {title}\n"));
+            }
+        }
+
+        panic!("{report}");
+    }
+}

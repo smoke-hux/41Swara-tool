@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/benchmark.sh",
-  "generated_at": "2026-09-20T12:27:05Z",
+  "generated_at": "2026-09-20T21:29:38Z",
   "scanner_version": "0.14.0",
   "scan_options": {
     "min_severity": "low"
@@ -12,8 +12,8 @@
   "clean": {
     "scan_complete": true,
     "scan_errors": [],
-    "files": 23,
-    "total": 36,
+    "files": 24,
+    "total": 35,
     "categories": {
       "AccessControl": 2,
       "ArbitraryExternalCall": 1,
@@ -28,8 +28,8 @@
       "MissingEvents": 3,
       "MissingSlippageProtection": 1,
       "MissingSwapDeadline": 1,
-      "NamingConventions": 2,
       "OracleManipulation": 1,
+      "PragmaIssues": 1,
       "ReadOnlyReentrancy": 1,
       "Reentrancy": 1,
       "UnsafeExternalCalls": 2,
@@ -37,14 +37,14 @@
     },
     "severities": {
       "Critical": 3,
-      "High": 9,
+      "High": 10,
       "Low": 6,
-      "Medium": 18
+      "Medium": 16
     },
     "per_file": {
       "01_ownable_two_step.sol": 2,
       "02_access_control_roles.sol": 1,
-      "03_reentrancy_guard.sol": 3,
+      "03_reentrancy_guard.sol": 1,
       "04_safe_erc20.sol": 7,
       "05_checked_arithmetic.sol": 0,
       "06_pull_payment.sol": 4,
@@ -64,7 +64,8 @@
       "20_v4_safe_callback.sol": 4,
       "21_p256_result_validated.sol": 2,
       "22_lz_composer_validated.sol": 0,
-      "23_erc7540_authorized_request.sol": 3
+      "23_erc7540_authorized_request.sol": 3,
+      "24_pre08_safemath_ledger.sol": 1
     },
     "per_file_categories": {
       "01_ownable_two_step.sol": [
@@ -75,8 +76,7 @@
         "MissingEvents"
       ],
       "03_reentrancy_guard.sol": [
-        "MissingEmergencyStop",
-        "NamingConventions"
+        "MissingEmergencyStop"
       ],
       "04_safe_erc20.sol": [
         "ArbitraryExternalCall",
@@ -136,19 +136,22 @@
         "AccessControl",
         "FeeOnTransferAssumption",
         "MissingEvents"
+      ],
+      "24_pre08_safemath_ledger.sol": [
+        "PragmaIssues"
       ]
     }
   },
   "vuln": {
     "scan_complete": true,
     "scan_errors": [],
-    "files": 20,
-    "total": 116,
+    "files": 24,
+    "total": 160,
     "categories": {
-      "AccessControl": 11,
+      "AccessControl": 15,
       "ArbitraryExternalCall": 2,
-      "ArithmeticIssues": 3,
-      "AssemblyUsage": 2,
+      "ArithmeticIssues": 18,
+      "AssemblyUsage": 3,
       "CompilerBug": 1,
       "CrossChainReplay": 1,
       "DelegateCalls": 3,
@@ -157,21 +160,24 @@
       "ERC7540UnauthorizedRequest": 2,
       "FeeOnTransferAssumption": 1,
       "FrontRunning": 2,
-      "InputValidationFailure": 11,
+      "GasOptimization": 5,
+      "InputValidationFailure": 12,
       "LRTRehypothecation": 1,
       "LayerZeroComposeUnvalidated": 2,
-      "LogicError": 4,
+      "LogicError": 5,
       "LowLevelCalls": 2,
-      "MissingEmergencyStop": 5,
+      "MissingEmergencyStop": 7,
       "MissingEvents": 6,
       "MissingSlippageProtection": 1,
       "MissingSwapDeadline": 1,
       "MissingTimelock": 3,
+      "NamingConventions": 1,
       "OracleManipulation": 1,
       "P256PrecompileUncheckedResult": 2,
-      "PragmaIssues": 3,
+      "PragmaIssues": 7,
+      "PrecisionLoss": 1,
       "RandomnessVulnerabilities": 2,
-      "ReadOnlyReentrancy": 1,
+      "ReadOnlyReentrancy": 2,
       "Reentrancy": 2,
       "SelfdestructDeprecation": 1,
       "SignatureReplay": 1,
@@ -182,16 +188,18 @@
       "TxOriginAuth": 2,
       "UncheckedReturnValues": 5,
       "UniswapV4UnlockCallbackUnprotected": 1,
+      "UnprotectedAdminSweep": 1,
       "UnprotectedProxyUpgrade": 1,
-      "UnsafeExternalCalls": 8,
-      "UnsafeTransferGas": 8,
+      "UnsafeDowncast": 1,
+      "UnsafeExternalCalls": 9,
+      "UnsafeTransferGas": 13,
       "UnusedReturnValues": 3
     },
     "severities": {
-      "Critical": 35,
-      "High": 31,
-      "Low": 24,
-      "Medium": 26
+      "Critical": 50,
+      "High": 42,
+      "Low": 30,
+      "Medium": 38
     },
     "per_file": {
       "01_reentrancy.sol": 3,
@@ -213,7 +221,11 @@
       "17_p256_precompile_unchecked.sol": 6,
       "18_lz_compose_unvalidated.sol": 7,
       "19_erc7540_unauthorized_request.sol": 4,
-      "20_compiler_bug_trigger.sol": 1
+      "20_compiler_bug_trigger.sol": 1,
+      "21_pre08_v04_presale.sol": 11,
+      "22_pre08_v05_token.sol": 11,
+      "23_pre08_v06_vault.sol": 11,
+      "24_pre08_v07_staking.sol": 11
     },
     "per_file_categories": {
       "01_reentrancy.sol": [
@@ -345,6 +357,43 @@
       ],
       "20_compiler_bug_trigger.sol": [
         "CompilerBug"
+      ],
+      "21_pre08_v04_presale.sol": [
+        "AccessControl",
+        "ArithmeticIssues",
+        "GasOptimization",
+        "InputValidationFailure",
+        "NamingConventions",
+        "PragmaIssues",
+        "UnsafeTransferGas"
+      ],
+      "22_pre08_v05_token.sol": [
+        "AccessControl",
+        "ArithmeticIssues",
+        "GasOptimization",
+        "PragmaIssues",
+        "ReadOnlyReentrancy",
+        "UnprotectedAdminSweep",
+        "UnsafeTransferGas"
+      ],
+      "23_pre08_v06_vault.sol": [
+        "AccessControl",
+        "ArithmeticIssues",
+        "GasOptimization",
+        "MissingEmergencyStop",
+        "PragmaIssues",
+        "PrecisionLoss",
+        "UnsafeDowncast",
+        "UnsafeTransferGas"
+      ],
+      "24_pre08_v07_staking.sol": [
+        "AccessControl",
+        "ArithmeticIssues",
+        "AssemblyUsage",
+        "LogicError",
+        "MissingEmergencyStop",
+        "PragmaIssues",
+        "UnsafeExternalCalls"
       ]
     }
   }

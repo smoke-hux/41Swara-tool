@@ -947,14 +947,47 @@ pub(crate) fn declared_modifier_names(code: &str) -> Vec<String> {
 ///
 /// `code` must be comment-stripped source.
 pub(crate) fn caller_restricting_modifiers(code: &str) -> Vec<String> {
-    // `new`, deliberately, NOT the memoised `for_source`. This runs three times per file
-    // (twice from `build_scan_context`, once from `extract_context_with`), so routing it
-    // through the memo looks like the obvious win -- but that memo holds a single entry,
-    // and the calls here interleave with `for_source` calls carrying different text. Every
-    // one then missed, so the cache cost (hash + rebuild + `Rc` allocation) was paid on top
-    // of the parse. Measured over the 262 OpenZeppelin contracts, best of five runs each:
-    // 0.39s with `new`, 0.53s through the memo. A real improvement needs a multi-entry
-    // cache, or the index built once and threaded through the call chain.
+    // `new`, deliberately, NOT the memoised `for_source`. This runs about three times per
+    // file (twice from `build_scan_context`, once from `extract_context_with`), so routing
+    // it through the memo looks like the obvious win. It was tried: over the 262
+    // OpenZeppelin contracts, best of five runs each, 0.39s with `new` against 0.53s
+    // through the memo.
+    //
+    // Treat that pair of numbers as "no reliable win", NOT as evidence that the memo is
+    // expensive here. The first explanation written down -- that the single-entry memo
+    // thrashes because these calls interleave with `for_source` calls carrying other text
+    // -- was measured afterwards and is WRONG: 1480 calls, 1174 hits, 306 misses over 262
+    // files, which is near the one-per-file floor. The more careful interleaved A/B below
+    // also showed this whole area sits under the measurement noise, with the sign of the
+    // difference following run order. Both readings are kept because the mistake is
+    // instructive: a plausible cause was attached to a real-looking number, and only the
+    // second measurement caught it.
+    //
+    // The follow-up -- a multi-entry cache, and the index built once per file -- was then
+    // written and measured, and is NOT here because it does not pay. Do not write it again
+    // without new numbers. What was built: a content-keyed LRU of the RESULT (a handful of
+    // entries, each owning its own source string, compared for equality on a hash hit) to
+    // collapse the two `build_scan_context` calls, plus `extract_context_with` reusing the
+    // `SourceIndex` it has already built from the same `ctx.code_only` two statements
+    // earlier instead of building a second one. Output over the 262 contracts was
+    // byte-identical, and the call counts confirmed it did what it claimed: index builds
+    // across a whole scan fell from 1273 to 796, the two `build_scan_context` calls became
+    // one (262 hits on 524 calls), and `extract_context_with`'s 215 rebuilds went away.
+    //
+    // It is still not worth it, because the thing being eliminated is small. One pass of
+    // this function over all 262 files costs ~22ms of single-threaded CPU (84us per file),
+    // so the 477 parses removed are ~40ms against a ~1.02s single-threaded scan: ~4% of
+    // CPU, and spread over the eight threads the scan actually runs on, ~5ms of a ~0.45s
+    // wall clock. That is under the measurement noise. Interleaved A/B of the two binaries
+    // in the shipping configuration, min of eight runs each, disagreed about the SIGN
+    // depending on which ran first: 0.423s vs 0.527s one way, 0.695s vs 0.765s the other.
+    //
+    // The remaining option -- threading one index per file down through `scanner.rs` --
+    // buys the same ~40ms and no more, since 796 of the 1273 builds are already one per
+    // file or close to it. `SourceIndex::for_source`'s single-entry memo was checked at the
+    // same time and is not thrashing either: 1480 calls, 1174 hits, and its 306 misses over
+    // 262 files are near the one-per-file floor. Index building is ~10% of a scan and most
+    // of it is irreducible.
     let index = SourceIndex::new(code);
     index
         .callables
@@ -1993,8 +2026,18 @@ impl FalsePositiveFilter {
             }
         }
 
-        // Detect SafeMath (pre-0.8 overflow library)
-        ctx.uses_safemath = content.contains("using SafeMath for") || content.contains("SafeMath.");
+        // Detect SafeMath (pre-0.8 overflow library) -- from CODE ONLY.
+        //
+        // This read RAW content, and it is a whole-file kill switch: `uses_safemath` drops
+        // the entire `ArithmeticIssues` category. So one line of prose mentioning the
+        // library disarmed every arithmetic finding in the file -- a NatSpec comment
+        // reading "this accounting was updated without SafeMath." took a real pre-0.8
+        // overflow from reported to silent, the sentence saying SafeMath is ABSENT being
+        // read as proof that it is present. Same defect as the `is_test_contract` and
+        // mitigation checks fixed earlier on this branch: a whole-file claim decided on
+        // text that includes comments.
+        ctx.uses_safemath =
+            ctx.code_only.contains("using SafeMath for") || ctx.code_only.contains("SafeMath.");
 
         // Detect ReentrancyGuard (OZ, Solmate, or custom mutex pattern)
         ctx.uses_reentrancy_guard = content.contains("ReentrancyGuard")

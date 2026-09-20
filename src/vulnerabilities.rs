@@ -1593,11 +1593,19 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         // REMOVED: Too broad and noisy - now handled by context-aware ImmutabilityIssues check
         // This was flagging every public uint256 regardless of whether it could be immutable
 
-        // Typos in function/event names (common ones)
+        // Typos in function/event names (common ones).
+        //
+        // Word-boundaried. As a bare substring alternation the CORRECTLY spelled
+        // `Deposited` matched the `Deposite` entry, so `event Deposited(...)` and every
+        // `emit Deposited(...)` beside it were reported as typos -- two Mediums for
+        // spelling a word right. `recieve`/`transfered`/`Withdrawl` are equally prefixes of
+        // nothing, but `Deposite` is a prefix of a word almost every token contract uses.
+        // `\b` on both ends keeps each entry matching the misspelling and not a longer
+        // identifier that merely contains it.
         VulnerabilityRule::new(
             VulnerabilityCategory::NamingConventions,
             VulnerabilitySeverity::Medium,
-            r"raffleStarttime|kaccak256|prizeZPool|totalFEees|tokenIdRarity|SetNet|recieve|occured|transfered|Withdrawl|Deposite",
+            r"\b(?:raffleStarttime|kaccak256|prizeZPool|totalFEees|tokenIdRarity|SetNet|recieve|occured|transfered|Withdrawl|Deposite)\b",
             "Potential Typo in Code".to_string(),
             "Suspected typo in variable, event, or function name that could indicate a bug".to_string(),
             "Review for typos and correct any spelling mistakes that could cause bugs".to_string(),

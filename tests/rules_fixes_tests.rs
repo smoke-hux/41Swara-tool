@@ -1302,3 +1302,215 @@ fn rev_compounded_division_ignores_hyphenated_import_paths() {
         describe(&rows)
     );
 }
+
+// =====================================================================================
+// Pre-0.8 version-gated rules — coverage for rules that had no corpus at all
+//
+// `create_version_specific_rules` registers a whole family of rules only for
+// `CompilerVersion::V04..V07`, and a few for a single era. The repository's corpora held
+// 290 files at 0.8, 8 at 0.7, one at 0.6, one at 0.4 and NONE at 0.5, so most of these
+// rules could have been broken indefinitely with every test still green. The fixtures
+// below are the missing input; each also carries the other direction (a safe twin, a
+// version-gate twin, or both) so the rule is held to a precision standard too.
+// =====================================================================================
+
+/// The six arithmetic rules registered only for pre-0.8 compilers. They are all
+/// `ArithmeticIssues`, and the dedup pass merges same-group findings **within one
+/// function**, so the fixture gives each rule a function of its own — otherwise only the
+/// loudest of the six would be observable.
+#[test]
+fn pre08_arithmetic_rules_fire_on_a_0_7_contract() {
+    for title in [
+        "Integer Overflow Risk (Pre-0.8.0)",
+        "Integer Underflow Risk (Pre-0.8.0)",
+        "Integer Multiplication Overflow Risk",
+        "Unchecked Increment (Pre-0.8.0)",
+        "Unchecked Decrement (Pre-0.8.0)",
+        "Token Balance Manipulation",
+    ] {
+        assert_present("pre08_arith_v07_vuln.sol", title);
+    }
+}
+
+/// Precision, half one: the same six operations routed through a checked-math library.
+/// `ScanContext::has_safemath` is the suppression that makes this rule family usable at
+/// all — without it every 2017-era contract would report six Criticals for doing the
+/// right thing.
+#[test]
+fn pre08_arithmetic_rules_are_silent_when_safemath_is_used() {
+    for title in [
+        "Integer Overflow Risk (Pre-0.8.0)",
+        "Integer Underflow Risk (Pre-0.8.0)",
+        "Integer Multiplication Overflow Risk",
+        "Unchecked Increment (Pre-0.8.0)",
+        "Unchecked Decrement (Pre-0.8.0)",
+        "Token Balance Manipulation",
+    ] {
+        assert_absent("pre08_arith_v07_safe.sol", title);
+    }
+}
+
+/// Precision, half two: the version gate itself. The fixture is the vulnerable one with
+/// the pragma changed to 0.8.24, where the compiler reverts on overflow and none of these
+/// rules may be registered.
+#[test]
+fn pre08_arithmetic_rules_are_not_registered_on_0_8() {
+    for title in [
+        "Integer Overflow Risk (Pre-0.8.0)",
+        "Integer Underflow Risk (Pre-0.8.0)",
+        "Integer Multiplication Overflow Risk",
+        "Unchecked Increment (Pre-0.8.0)",
+        "Unchecked Decrement (Pre-0.8.0)",
+        "Token Balance Manipulation",
+    ] {
+        assert_absent("pre08_arith_v08_gate.sol", title);
+    }
+}
+
+/// 0.4.x only: the contract-name constructor. `suicide()` (0.4/0.5) and the `.transfer()`
+/// gas note (0.4/0.5/0.6) are in scope at this pragma too.
+#[test]
+fn pre08_v04_constructor_suicide_and_transfer_gas_are_reported() {
+    for title in [
+        "Constructor as Function Name (0.4.x)",
+        "Unprotected Suicide Function",
+        "transfer() Gas Limitation",
+    ] {
+        assert_present("pre08_v04_legacy_vuln.sol", title);
+    }
+}
+
+/// The other direction for all three: a 0.4.26 contract using the `constructor` keyword,
+/// a pull payment and no `suicide()` must draw none of them.
+#[test]
+fn pre08_v04_modern_constructor_and_pull_payment_are_silent() {
+    for title in [
+        "Constructor as Function Name (0.4.x)",
+        "Unprotected Suicide Function",
+        "transfer() Gas Limitation",
+    ] {
+        assert_absent("pre08_v04_legacy_safe.sol", title);
+    }
+}
+
+/// `Legacy Compiler Version (0.5.x)` is registered for `CompilerVersion::V05` alone, and
+/// the repository contained no 0.5 file whatsoever — the rule had never once been
+/// executed. `suicide()` and the `.transfer()` gas note are still in scope at 0.5.
+#[test]
+fn pre08_v05_legacy_pragma_suicide_and_transfer_gas_are_reported() {
+    for title in [
+        "Legacy Compiler Version (0.5.x)",
+        "Unprotected Suicide Function",
+        "transfer() Gas Limitation",
+    ] {
+        assert_present("pre08_v05_legacy_vuln.sol", title);
+    }
+}
+
+/// The 0.5 pragma rule and the `suicide()` rule are both gated OFF at 0.6: the 0.6 rule
+/// set carries `selfdestruct` instead, so the fixture's literal `suicide(treasury)` call
+/// must produce nothing.
+#[test]
+fn pre08_legacy_05_pragma_and_suicide_rules_are_not_registered_on_0_6() {
+    assert_absent(
+        "pre08_v06_truncation_vuln.sol",
+        "Legacy Compiler Version (0.5.x)",
+    );
+    assert_absent(
+        "pre08_v06_truncation_vuln.sol",
+        "Unprotected Suicide Function",
+    );
+}
+
+/// `Precision Loss in Division` and `Unsafe Type Downcast` fire on every version, but both
+/// used to be filed under `ArithmeticIssues` and so were invisible on 0.8+. This is the
+/// pre-0.8 half of their coverage; `dead_precision_downcast_08.sol` above is the 0.8 half.
+/// The `.transfer()` gas note is still registered at 0.6.
+#[test]
+fn pre08_v06_precision_loss_and_downcast_are_reported() {
+    for title in [
+        "Precision Loss in Division",
+        "Unsafe Type Downcast",
+        "transfer() Gas Limitation",
+    ] {
+        assert_present("pre08_v06_truncation_vuln.sol", title);
+    }
+}
+
+/// The other direction: multiplying before dividing loses no precision, and a bounds-
+/// checked `SafeCast` narrowing reverts instead of truncating.
+#[test]
+fn pre08_v06_mul_before_div_and_safecast_are_silent() {
+    assert_absent(
+        "pre08_v06_truncation_safe.sol",
+        "Precision Loss in Division",
+    );
+    assert_absent("pre08_v06_truncation_safe.sol", "Unsafe Type Downcast");
+}
+
+/// `Free Memory Pointer Corruption` is registered for `CompilerVersion::V07` alone.
+#[test]
+fn pre08_v07_free_memory_pointer_corruption_is_reported() {
+    let found = hits(
+        "pre08_v07_memptr_vuln.sol",
+        "Free Memory Pointer Corruption",
+    );
+    assert_eq!(
+        found.len(),
+        1,
+        "the assembly block that stores to 0x40 must be reported once, got:\n{}",
+        describe(&scan("pre08_v07_memptr_vuln.sol"))
+    );
+    assert_eq!(
+        found[0].0, "UnsafeExternalCalls",
+        "wrong category: {found:?}"
+    );
+}
+
+/// The other direction: the rule requires a STORE to 0x40. An assembly block that only
+/// reads the free memory pointer (`mload(0x40)`) — by far the more common shape — is not
+/// a finding.
+#[test]
+fn pre08_v07_reading_the_free_memory_pointer_is_not_reported() {
+    assert_absent(
+        "pre08_v07_memptr_safe.sol",
+        "Free Memory Pointer Corruption",
+    );
+}
+
+/// The version gate: the identical assembly block on 0.8 draws nothing, because the rule
+/// is only added to the 0.7 rule set.
+#[test]
+fn pre08_free_memory_pointer_rule_is_not_registered_on_0_8() {
+    assert_absent(
+        "pre08_v08_memptr_gate.sol",
+        "Free Memory Pointer Corruption",
+    );
+}
+
+/// The `.transfer()` gas note is registered for 0.4/0.5/0.6 only. The 0.7 fixture calls
+/// `sink.transfer(amount)` and must NOT draw it — the 2300-gas stipend is identical on
+/// 0.7, so this asymmetry is the rule's declared scope, not a property of the code.
+#[test]
+fn pre08_transfer_gas_rule_is_not_registered_on_0_7() {
+    assert_absent("pre08_v07_memptr_vuln.sol", "transfer() Gas Limitation");
+}
+
+/// The typo list matched by bare substring, so the CORRECTLY spelled `Deposited` hit the
+/// `Deposite` entry: `event Deposited(..)` and every `emit Deposited(..)` beside it were
+/// reported as typos. Word boundaries keep each entry on its own misspelling.
+#[test]
+fn rev_typo_rule_spares_correctly_spelled_identifiers() {
+    let rows = scan("rev_typo_correct_spelling.sol");
+    let lines: Vec<u64> = rows
+        .iter()
+        .filter(|(_, _, title, _)| title.contains("Potential Typo in Code"))
+        .map(|(_, _, _, line)| *line)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![10],
+        "only `recieve` is a typo; `Deposited` is the word spelled right:\n{}",
+        describe(&rows)
+    );
+}

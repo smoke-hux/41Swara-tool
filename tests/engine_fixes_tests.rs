@@ -1012,3 +1012,28 @@ fn rev_checked_invariant_excuses_addition_but_never_subtraction() {
         summary(&findings)
     );
 }
+
+/// `uses_safemath` is a whole-file kill switch -- it drops the entire `ArithmeticIssues`
+/// category -- and it was decided on RAW content. A NatSpec line reading "this accounting
+/// was updated without SafeMath." therefore disarmed every arithmetic finding in the file:
+/// the sentence saying the library is ABSENT was read as proof that it is present.
+#[test]
+fn rev_safemath_named_in_a_comment_does_not_disarm_arithmetic() {
+    let findings = scan("rev_safemath_in_a_comment.sol");
+    assert!(
+        has(&findings, "Integer Overflow Risk"),
+        "a comment mentioning SafeMath is prose, not a mitigation:\n{}",
+        summary(&findings)
+    );
+}
+
+/// The twin: where SafeMath really is in use, the suppression must still apply.
+#[test]
+fn rev_safemath_actually_used_still_suppresses_arithmetic() {
+    let findings = scan("rev_safemath_actually_used.sol");
+    assert!(
+        !has(&findings, "Integer Overflow Risk"),
+        "`using SafeMath for uint256` is the mitigation this check exists for:\n{}",
+        summary(&findings)
+    );
+}
