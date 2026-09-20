@@ -728,6 +728,18 @@ impl SourceIndex {
             .is_some_and(|c| c.extends_elsewhere)
     }
 
+    /// Is `line` inside a `library` body (as opposed to a contract, abstract or not)?
+    /// A library declares no storage, so the operands of its arithmetic all come from
+    /// callers that may live in another file.
+    pub fn line_is_in_library(&self, line: usize) -> bool {
+        self.contracts
+            .iter()
+            .filter(|c| line >= c.start && line <= c.end)
+            .min_by_key(|c| c.end - c.start)
+            .and_then(|c| self.lines.get(c.start.saturating_sub(1)))
+            .is_some_and(|decl| decl.trim_start().starts_with("library"))
+    }
+
     /// Name of the innermost contract/library whose body contains `line`, in CODE.
     /// `None` for a line outside every contract (pragma, import, free function).
     pub fn contract_name_at(&self, line: usize) -> Option<&str> {
@@ -1581,33 +1593,149 @@ impl FalsePositiveFilter {
                 .is_match(&vuln.code_snippet)
     }
 
-    /// Is the `unchecked` block at `line` inside an INTERNAL or PRIVATE function?
+    /// Is the `unchecked` block at `line` an INTERNAL or PRIVATE routine of a `library`?
     ///
-    /// Then the bounds of its operands are established by its callers -- which may be in
-    /// another file -- and nothing local can decide whether the arithmetic can wrap. That is
-    /// the shape of every `unchecked` block in a math or collection library
-    /// (`Math.mulDiv`, `EnumerableSet._at`, `ERC721._increaseBalance(address, uint128)`),
-    /// each annotated with the invariant its callers guarantee. The finding is kept for
-    /// `public`/`external` functions, where the operands really are attacker-supplied.
-    fn unchecked_operands_are_the_callers_problem(ctx: &ContractContext, line: usize) -> bool {
+    /// A library holds no storage: every operand of its arithmetic is a parameter that a
+    /// caller supplies, and that caller may live in another file (`using L for T`), so
+    /// nothing here can decide whether the arithmetic wraps. That is the shape of every
+    /// `unchecked` block in a math or collection library (`Math.mulDiv`,
+    /// `EnumerableSet._at`, `SafeCast`), each annotated with the invariant its callers
+    /// guarantee.
+    ///
+    /// A CONTRACT's `internal` helper is a different animal: it reads and writes the
+    /// contract's own storage, and `function _sub(address a, uint256 v) internal {
+    /// unchecked { balances[a] -= v; } }` is a real, reachable underflow. Accepting bare
+    /// `internal`/`private` deleted every one of those.
+    fn unchecked_is_library_internal(ctx: &ContractContext, line: usize) -> bool {
+        if !ctx.index.line_is_in_library(line) {
+            return false;
+        }
         let evidence = ctx.index.local_evidence(line);
         evidence.in_function && re!(r"\b(?:internal|private)\b").is_match(&evidence.modifiers)
     }
 
-    /// Does the enclosing function check something BEFORE `line`?
+    /// Solidity keywords, types and built-in namespaces: never an operand name.
+    fn is_operand_name(token: &str) -> bool {
+        const RESERVED: &[&str] = &[
+            "unchecked",
+            "if",
+            "else",
+            "for",
+            "while",
+            "do",
+            "return",
+            "returns",
+            "require",
+            "assert",
+            "revert",
+            "emit",
+            "new",
+            "delete",
+            "break",
+            "continue",
+            "try",
+            "catch",
+            "memory",
+            "storage",
+            "calldata",
+            "public",
+            "private",
+            "internal",
+            "external",
+            "view",
+            "pure",
+            "payable",
+            "constant",
+            "immutable",
+            "function",
+            "address",
+            "bool",
+            "string",
+            "true",
+            "false",
+            "type",
+            "this",
+            "super",
+            "abi",
+            "keccak256",
+            "wei",
+            "gwei",
+            "ether",
+            "seconds",
+            "minutes",
+            "hours",
+            "days",
+            "weeks",
+        ];
+        !RESERVED.contains(&token) && !re!(r"^(?:u?int\d*|bytes\d*|fixed\d*x?\d*)$").is_match(token)
+    }
+
+    /// The identifiers appearing in `text`, with `msg.sender` / `block.timestamp` and the
+    /// like folded into one token each so that a `require(msg.sender == owner)` cannot pass
+    /// for two operand mentions.
+    fn operand_names(text: &str) -> std::collections::BTreeSet<String> {
+        let folded = re!(r"\b(msg|block|tx)\s*\.\s*(\w+)").replace_all(text, "${1}_${2}");
+        re!(r"\b[A-Za-z_]\w*")
+            .find_iter(&folded)
+            .map(|m| m.as_str().to_string())
+            .filter(|t| Self::is_operand_name(t))
+            .collect()
+    }
+
+    /// Does the enclosing function constrain the OPERANDS of this `unchecked` block before
+    /// entering it?
     ///
-    /// `require` / `revert` / `assert` / an `if` guard: evidence that the operands of an
-    /// `unchecked` block were constrained by the function itself.
-    fn function_prefix_validates(ctx: &ContractContext, line: usize) -> bool {
+    /// The evidence required is a comparison guard -- `require` / `if` / `assert` / a
+    /// reverting branch carrying a relational operator -- that names at least two of the
+    /// identifiers the block does arithmetic on. That is exactly the OpenZeppelin shape
+    /// (`if (fromBalance < value) revert ...;` ahead of `unchecked { _balances[from] =
+    /// fromBalance - value; }`), and it is what makes the wrap impossible.
+    ///
+    /// The predecessor of this check accepted a bare `if (` anywhere earlier in the
+    /// function, so `if (paused) revert();` in front of `unchecked { balances[msg.sender]
+    /// -= amount; }` silently deleted a genuine balance underflow.
+    fn unchecked_operands_validated(vuln: &Vulnerability, ctx: &ContractContext) -> bool {
+        let line = vuln.line_number;
         let Some(callable) = ctx.index.callable_at(line) else {
             return false;
         };
+        // The whole `unchecked { ... }` span, not just its opening line: a multiline rule
+        // reports the block's first line, whose text is only `unchecked {`.
+        let block_end = vuln
+            .end_line_number
+            .unwrap_or(line)
+            .max(line)
+            .min(callable.end);
+        let block: String = ctx
+            .index
+            .lines
+            .iter()
+            .take(block_end)
+            .skip(line.saturating_sub(1))
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let operands = Self::operand_names(&block);
+        // One shared name is a coincidence (`require(amount > 0)`); two are a relation.
+        if operands.len() < 2 {
+            return false;
+        }
         let guard = re!(r"\brequire\s*\(|\brevert\b|\bassert\s*\(|\bif\s*\(");
-        ctx.code_only
-            .lines()
+        let comparison = re!(r"<=|>=|<|>|==|!=");
+        ctx.index
+            .lines
+            .iter()
+            .take(line.saturating_sub(1))
             .skip(callable.start.saturating_sub(1))
-            .take(line.saturating_sub(callable.start))
-            .any(|text| guard.is_match(text))
+            .any(|text| {
+                guard.is_match(text)
+                    && comparison.is_match(text)
+                    && Self::operand_names(text)
+                        .intersection(&operands)
+                        .take(2)
+                        .count()
+                        == 2
+            })
     }
 
     /// The statement a finding points at: its line, extended to the terminating `;`.
@@ -2834,15 +2962,17 @@ impl FalsePositiveFilter {
 
     /// Filter arithmetic issues
     fn filter_arithmetic(&self, vuln: &Vulnerability, ctx: &ContractContext) -> bool {
-        // An `unchecked` block whose function validates first is a deliberate gas
-        // optimisation, not a missing overflow check: an `if (from == address(0))` or a
-        // `require(balance >= value)` ahead of the block is what makes the wrap impossible,
-        // and OpenZeppelin annotates every such block with the invariant that holds. This
-        // is judged BEFORE the "inside an unchecked block" exemption below, which is what
-        // keeps the finding alive in the first place.
+        // An `unchecked` block whose function has already constrained THE OPERANDS is a
+        // deliberate gas optimisation, not a missing overflow check: a
+        // `require(balance >= amount)` naming both sides of `balance - amount` is what
+        // makes the wrap impossible, and OpenZeppelin annotates every such block with the
+        // invariant that holds. This is judged BEFORE the "inside an unchecked block"
+        // exemption below, which is what keeps the finding alive in the first place.
+        // Neither exemption may rest on an unrelated conditional or on a visibility
+        // keyword: both shapes suppressed real, reachable underflows.
         if vuln.title.contains("Unchecked Arithmetic")
-            && (Self::function_prefix_validates(ctx, vuln.line_number)
-                || Self::unchecked_operands_are_the_callers_problem(ctx, vuln.line_number))
+            && (Self::unchecked_operands_validated(vuln, ctx)
+                || Self::unchecked_is_library_internal(ctx, vuln.line_number))
         {
             return false;
         }

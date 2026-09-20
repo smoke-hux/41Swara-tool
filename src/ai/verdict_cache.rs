@@ -56,8 +56,7 @@ fn file_is_trustworthy(path: &Path) -> bool {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                let mode = meta.mode();
-                meta.uid() == unsafe { libc_getuid() } && mode & 0o002 == 0
+                unix_trust(meta.uid(), meta.mode(), current_uid())
             }
             #[cfg(not(unix))]
             {
@@ -68,21 +67,55 @@ fn file_is_trustworthy(path: &Path) -> bool {
     }
 }
 
+/// The trust decision for a Unix file, split out from the syscalls so every branch —
+/// including "the uid of this process could not be determined" — is unit-testable.
 #[cfg(unix)]
-unsafe fn libc_getuid() -> u32 {
-    // `std` exposes no uid getter and the crate takes no libc dependency; the real uid of
-    // the current process is readable from procfs, and /proc is always mounted on the
-    // Linux targets this ships for. Fall back to the file's own owner check being
-    // skipped (returning a sentinel that cannot match) if it is unavailable.
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("Uid:"))
-                .and_then(|l| l.split_whitespace().next().map(str::to_string))
-        })
-        .and_then(|uid| uid.parse::<u32>().ok())
-        .unwrap_or(u32::MAX)
+fn unix_trust(file_uid: u32, mode: u32, current_uid: Option<u32>) -> bool {
+    if mode & 0o002 != 0 {
+        return false;
+    }
+    match current_uid {
+        Some(uid) => file_uid == uid,
+        // Linux: procfs is the only uid source available here, so if it could not be read
+        // ownership is unproven and the cache stays untrusted. Never relax this: a cache
+        // entry can mute a finding.
+        #[cfg(target_os = "linux")]
+        None => false,
+        // Other Unixes (macOS, the BSDs) have no procfs, and `std` exposes no `getuid`
+        // without a C dependency. Ownership therefore cannot be checked at all there, so
+        // the decision rests on the remaining evidence: not a symlink, not world-writable,
+        // and — since the loader reads the file right after — readable by this process.
+        // Distrusting unconditionally instead would disable the cache on those platforms
+        // and warn about a file the user does own.
+        #[cfg(not(target_os = "linux"))]
+        None => true,
+    }
+}
+
+/// Real uid of this process, or `None` where it cannot be determined.
+///
+/// `std` exposes no uid getter and the crate takes no libc dependency; on Linux the real
+/// uid is readable from procfs. This deliberately does *not* run on other Unixes: there
+/// `/proc/self/status` simply does not exist, and treating its absence as "uid u32::MAX"
+/// made every real file's owner mismatch, so a macOS user's own cache was written and
+/// then ignored on every later run.
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("Uid:"))
+                    .and_then(|l| l.split_whitespace().next().map(str::to_string))
+            })
+            .and_then(|uid| uid.parse::<u32>().ok())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// A cached model judgement.
@@ -324,6 +357,54 @@ mod tests {
         assert!(
             cache.get("future").is_none(),
             "future timestamp must be dropped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every branch of the Unix trust decision, including the one that only happens off
+    /// Linux: a uid we cannot determine must not turn a file the user owns into a
+    /// distrust verdict, and must not loosen anything on Linux.
+    #[cfg(unix)]
+    #[test]
+    fn unix_trust_covers_ownership_permissions_and_an_unknown_uid() {
+        // World-writable is never trusted, whoever owns it.
+        assert!(!unix_trust(1000, 0o666, Some(1000)));
+        assert!(!unix_trust(1000, 0o777, None));
+        // Ours and not world-writable: trusted. Group-writable is tolerated (umask 002).
+        assert!(unix_trust(1000, 0o600, Some(1000)));
+        assert!(unix_trust(1000, 0o660, Some(1000)));
+        // Someone else's file, whenever we can tell.
+        assert!(!unix_trust(0, 0o644, Some(1000)));
+        // Uid unknown: strict on Linux, where procfs is the documented source and its
+        // absence means ownership is unproven; permissive on Unixes that have no uid
+        // source at all, where the old sentinel silently disabled the cache.
+        assert_eq!(unix_trust(1000, 0o600, None), !cfg!(target_os = "linux"));
+    }
+
+    /// The uid we read must be the uid the kernel stamps on our own files.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn current_uid_matches_the_owner_of_a_file_we_create() {
+        use std::os::unix::fs::MetadataExt;
+        let path = std::env::temp_dir().join(format!("41swara-uid-{}", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        let uid = std::fs::metadata(&path).unwrap().uid();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(current_uid(), Some(uid));
+    }
+
+    /// A cache this process just wrote itself must be trusted on every Unix.
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_we_wrote_ourselves_is_trusted() {
+        let dir = std::env::temp_dir().join(format!("41swara-vc-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CACHE_FILE);
+        std::fs::write(&path, "{}").unwrap();
+        assert!(
+            file_is_trustworthy(&path),
+            "our own cache file must not be refused"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

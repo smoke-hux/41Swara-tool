@@ -960,3 +960,155 @@ fn issue10_49_exploit_references_carry_the_corrected_dates() {
         kilo.description
     );
 }
+
+// ---------------------------------------------------------------------------
+// Second-pass corrections: defects found by reviewing the issue #10 rule work
+// itself. Each pair is (false positive the rewrite introduced or left behind,
+// true positive that must survive the correction).
+// ---------------------------------------------------------------------------
+
+/// `\w+/\w+/\w+` with no left context also describes a PATH. `strip_comments` blanks
+/// comments but keeps string literals, so an import reached the rule and
+/// `@openzeppelin/contracts/token/ERC20/IERC20.sol` matched at `contracts/token/ERC20`.
+#[test]
+fn compounded_division_does_not_match_an_import_path_or_url() {
+    assert_absent(
+        "fix_compounded_division_fp.sol",
+        "Compounded Division Truncation",
+    );
+}
+
+/// The true-positive twin, and a second regression in one: the rule used to sit in
+/// `ArithmeticIssues`, whose context filter drops any title on Solidity 0.8+ that does not
+/// name "Unchecked Arithmetic"/"Fee-on-Transfer" as an overflow claim the compiler already
+/// handles. Truncation is not overflow, so the rule was silent on exactly the modern
+/// contracts it exists for. This fixture is `^0.8.20`: if the category regresses, it
+/// disappears again.
+#[test]
+fn compounded_division_still_fires_on_two_divisions_on_0_8() {
+    let rows = scan("fix_compounded_division_vuln.sol");
+    let hits: Vec<_> = rows
+        .iter()
+        .filter(|(_, _, title, _)| title.contains("Compounded Division Truncation"))
+        .collect();
+    assert_eq!(
+        hits.len(),
+        2,
+        "expected both `a / b / c` and `a / b * c / d`, got:\n{}",
+        describe(&rows)
+    );
+    assert!(
+        hits.iter().all(|(_, cat, _, _)| cat == "PrecisionLoss"),
+        "must not return to ArithmeticIssues, where the 0.8+ overflow filter silences it:\n{}",
+        describe(&rows)
+    );
+}
+
+/// As a `[\s\S]{0,400}?` multiline rule the two dynamic parameters and the packed hash were
+/// free to come from DIFFERENT functions. Here the dynamic parameters belong to `setInfo`
+/// and the only `abi.encodePacked` packs one fixed-size `bytes32` in `id`.
+#[test]
+fn hash_collision_needs_the_dynamic_args_and_the_hash_in_one_function() {
+    assert_absent("fix_hash_collision_fp.sol", "Hash Collision Attack Risk");
+}
+
+/// The true positive, plus the reporting half of the same defect: a multiline finding is
+/// reported at the line its match STARTS on, so the old rule pointed at the function
+/// signature. It must point at the hash (line 9), not at `function commit` (line 8). The
+/// EIP-712 digest in the same file is all fixed-width and must stay unreported.
+#[test]
+fn hash_collision_is_reported_on_the_hash_and_spares_eip712() {
+    let rows = scan("fix_hash_collision_vuln.sol");
+    let hits: Vec<_> = rows
+        .iter()
+        .filter(|(_, _, title, _)| title.contains("Hash Collision Attack Risk"))
+        .collect();
+    assert_eq!(
+        hits.len(),
+        1,
+        "only the two-adjacent-dynamic-args pack collides:\n{}",
+        describe(&rows)
+    );
+    assert_eq!(
+        hits[0].3,
+        9,
+        "must report the keccak256 line, not the signature:\n{}",
+        describe(&rows)
+    );
+}
+
+/// `\b_safe(?:Mint|Transfer|BatchTransferFrom)\s*\(` put `\s*\(` directly after the
+/// alternation, turning the intended `_safeTransfer` PREFIX into an exact name: OpenZeppelin
+/// ERC1155's internal `_safeTransferFrom(...)` never matched while `_safeBatchTransferFrom(`
+/// did. Both hand control to the recipient before the caller finishes.
+#[test]
+fn erc1155_internal_safe_transfer_helpers_are_both_detected() {
+    let rows = scan("fix_erc1155_safe_transfer_from.sol");
+    let lines: Vec<u64> = rows
+        .iter()
+        .filter(|(_, _, title, _)| title.contains("ERC721/ERC1155 Callback Reentrancy Risk"))
+        .map(|(_, _, _, line)| *line)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![10, 17],
+        "expected the _safeTransferFrom and _safeBatchTransferFrom call sites:\n{}",
+        describe(&rows)
+    );
+}
+
+/// The two `IncorrectEquality` rules were deleted in favour of the SWC-132 rule, but that
+/// one required the comparison to sit inside `require|assert|if|while(`, so the bare
+/// assignment and bare return forms of the same selfdestruct-forced-ETH bypass were left
+/// reported by nothing. All three forms, once each.
+#[test]
+fn strict_balance_equality_covers_assignment_return_and_require() {
+    let rows = scan("fix_strict_balance_equality.sol");
+    let lines: Vec<u64> = rows
+        .iter()
+        .filter(|(_, _, title, _)| title.contains("Strict Balance Equality"))
+        .map(|(_, _, _, line)| *line)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![11, 16, 20],
+        "expected the `bool s =`, `return` and `require(` forms exactly once each:\n{}",
+        describe(&rows)
+    );
+}
+
+/// `(?m)^\s*receiver\.onFlashLoan\s*\(` re-anchors `^` on every CONTINUATION line, so the
+/// canonical ERC-3156 lender -- which wraps `require(` across lines and begins the next one
+/// with the call -- still matched the "unchecked" rule that recommends that very check.
+#[test]
+fn flash_loan_callback_checked_across_lines_is_not_reported() {
+    assert_absent(
+        "fix_flashloan_checked_callback.sol",
+        "Flash Loan Unchecked Callback Return",
+    );
+}
+
+/// The true-positive twin: the return value really is discarded.
+#[test]
+fn flash_loan_callback_with_a_discarded_return_is_reported() {
+    assert_present(
+        "fix_flashloan_unchecked_callback.sol",
+        "Flash Loan Unchecked Callback Return",
+    );
+}
+
+/// A rounding line with no assignment target named no quantity, but fell back to a SHARED
+/// `"<return>"` sentinel -- so two DIFFERENT `return` statements in opposite branches looked
+/// like one quantity rounded both ways, and the standard `Math.Rounding`-parameterised
+/// ERC-4626 converter was reported Critical.
+#[test]
+fn rounding_parameterised_converter_is_not_inconsistent() {
+    assert_absent("fix_rounding_converter.sol", "Inconsistent Rounding");
+}
+
+/// The true-positive twin: one named quantity really is assigned both a down-rounded and an
+/// up-rounded value in the same function.
+#[test]
+fn rounding_of_one_named_quantity_both_ways_is_still_reported() {
+    assert_present("fix_rounding_same_quantity.sol", "Inconsistent Rounding");
+}

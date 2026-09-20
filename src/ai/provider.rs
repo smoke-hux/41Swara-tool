@@ -240,9 +240,11 @@ impl AnthropicProvider {
             .filter(|k| !k.trim().is_empty())
             .ok_or(AiError::MissingApiKey)?;
         // An API key must never travel in cleartext to another host. A local proxy over
-        // plain HTTP is fine and remains allowed.
+        // plain HTTP is fine and remains allowed. Stated as "https, or loopback" rather
+        // than "not http://" so that a scheme we do not recognise (or a base with no
+        // scheme at all) is refused instead of quietly slipping past the guard.
         let effective_base = base.unwrap_or(ANTHROPIC_BASE);
-        if effective_base.starts_with("http://") && !base_is_loopback(effective_base) {
+        if !base_is_https(effective_base) && !base_is_loopback(effective_base) {
             return Err(AiError::Config(format!(
                 "refusing to send ANTHROPIC_API_KEY over cleartext HTTP to a remote host \
                  ({effective_base}); use https, or point --ai-base-url at localhost"
@@ -467,26 +469,67 @@ fn parse_retry_after(body: &str) -> Option<u64> {
 // Ollama
 // ---------------------------------------------------------------------------------
 
+/// Host portion of a base URL: no DNS, no port, no userinfo, brackets removed from an
+/// IPv6 literal. An authority we cannot parse confidently yields `""`, which every
+/// caller treats as "remote" — the safe direction.
+fn base_host(base: &str) -> &str {
+    let without_scheme = base.split_once("://").map(|(_, rest)| rest).unwrap_or(base);
+    // The authority ends at the first path/query/fragment delimiter.
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    // `user:pass@host` - the host is what follows the last `@`.
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    match host_port.strip_prefix('[') {
+        // Bracketed IPv6 literal: everything up to `]`, and nothing but a port may follow.
+        Some(rest) => match rest.split_once(']') {
+            Some((host, after)) if after.is_empty() || after.starts_with(':') => host,
+            _ => "",
+        },
+        // Reg-name or IPv4 literal: one optional `:port` and no other colon.
+        None => match host_port.split_once(':') {
+            Some((host, port)) if !port.contains(':') => host,
+            Some(_) => "",
+            None => host_port,
+        },
+    }
+}
+
 /// Does this base URL point at this machine?
 ///
-/// Host-only check (no DNS): the loopback literals and `localhost`. Anything else — a LAN
-/// address, a tunnel host, a name that happens to resolve to 127.0.0.1 — counts as remote,
-/// which is the safe direction for a disclosure notice.
+/// Host-only check (no DNS): the host must be `localhost` itself or an IP literal that
+/// is a loopback address. Anything else — a LAN address, a tunnel host, a *name* such as
+/// `127.0.0.1.evil.example` that merely looks like a literal and resolves wherever its
+/// owner points it — counts as remote, which is the safe direction both for the
+/// disclosure notice and for the cleartext-credential guard.
 pub(crate) fn base_is_loopback(base: &str) -> bool {
-    let without_scheme = base.split_once("://").map(|(_, rest)| rest).unwrap_or(base);
-    let host = without_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .rsplit_once('@')
-        .map(|(_, h)| h)
-        .unwrap_or_else(|| without_scheme.split(['/', '?', '#']).next().unwrap_or(""));
-    let host = host.strip_prefix('[').map_or_else(
-        || host.split(':').next().unwrap_or(host),
-        |v6| v6.split_once(']').map(|(h, _)| h).unwrap_or(v6),
-    );
-    matches!(host, "localhost" | "127.0.0.1" | "::1" | "0:0:0:0:0:0:0:1")
-        || host.starts_with("127.")
+    let host = base_host(base);
+    // DNS names are case-insensitive, so `LocalHost` is the same host as `localhost`.
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        // `::1`, plus `::ffff:127.0.0.1`, which the stack routes to IPv4 loopback.
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+/// Is this base URL's scheme `https`, whatever case it was typed in?
+///
+/// URL schemes are case-insensitive and are normalised before the socket is opened, so
+/// `HTTPS://` must be recognised here and `HTTP://` must not sneak past the credential
+/// guard. ASCII whitespace and control characters are dropped first because URL parsers
+/// strip them too, so `" HTTP://host"` and `"ht\ttp://host"` both dial plain HTTP.
+fn base_is_https(base: &str) -> bool {
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_control())
+        .collect();
+    cleaned
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
 }
 
 /// Local Ollama provider. Free, and keeps source on the machine.
@@ -618,6 +661,96 @@ impl Provider for OllamaProvider {
 #[cfg(test)]
 mod tests {
 
+    /// Serialises the tests that read or write `ANTHROPIC_API_KEY`, which is process-wide.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A host that merely *looks* like a loopback literal is a DNS name under someone
+    /// else's control: it must never satisfy the cleartext guard or the local-only
+    /// disclosure.
+    #[test]
+    fn hostnames_that_only_look_like_loopback_are_remote() {
+        for remote in [
+            "http://127.0.0.1.evil.example:11434",
+            "http://127.0.0.1.nip.io",
+            "http://127notanip.example",
+            "http://1270.0.0.1",
+            "http://localhost.evil.example",
+            "http://[::1].evil.example",
+            "http://0.0.0.0:11434",
+        ] {
+            assert!(
+                !base_is_loopback(remote),
+                "{remote} resolves through DNS and must count as remote"
+            );
+        }
+        // Genuine loopback literals still pass.
+        for local in [
+            "http://127.0.0.1:11434",
+            "http://127.9.9.9/v1",
+            "http://[::1]:11434",
+            "http://[0:0:0:0:0:0:0:1]",
+            "http://LocalHost:11434",
+        ] {
+            assert!(base_is_loopback(local), "{local} should be local");
+        }
+    }
+
+    /// URL schemes are case-insensitive and are normalised before the socket is opened,
+    /// so the cleartext guard must be too.
+    #[test]
+    fn cleartext_guard_is_not_fooled_by_scheme_case_or_lookalike_hosts() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var(ANTHROPIC_KEY_ENV).ok();
+        std::env::set_var(ANTHROPIC_KEY_ENV, "not-a-real-key-for-tests");
+
+        let refused: Vec<(&str, bool)> = [
+            "HTTP://proxy.example.com",
+            "Http://proxy.example.com/v1",
+            "http://proxy.example.com",
+            "http://127.0.0.1.evil.example:8080",
+            "HTTP://127.0.0.1.evil.example:8080",
+        ]
+        .into_iter()
+        .map(|base| {
+            let refused = matches!(
+                AnthropicProvider::from_env(None, Some(base), "medium", 5, 0, false),
+                Err(AiError::Config(_))
+            );
+            (base, refused)
+        })
+        .collect();
+
+        let allowed: Vec<(&str, bool)> = [
+            "https://api.anthropic.com",
+            "HTTPS://api.anthropic.com",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "HTTP://[::1]:8080",
+        ]
+        .into_iter()
+        .map(|base| {
+            let ok = AnthropicProvider::from_env(None, Some(base), "medium", 5, 0, false).is_ok();
+            (base, ok)
+        })
+        .collect();
+
+        match previous {
+            Some(v) => std::env::set_var(ANTHROPIC_KEY_ENV, v),
+            None => std::env::remove_var(ANTHROPIC_KEY_ENV),
+        }
+        drop(_guard);
+
+        for (base, was_refused) in refused {
+            assert!(
+                was_refused,
+                "{base} would send x-api-key in cleartext to a remote host"
+            );
+        }
+        for (base, was_allowed) in allowed {
+            assert!(was_allowed, "{base} should be accepted");
+        }
+    }
+
     #[test]
     fn loopback_detection_covers_the_forms_a_user_types() {
         for local in [
@@ -723,6 +856,7 @@ mod tests {
 
     #[test]
     fn anthropic_provider_requires_a_key() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Only assert the error path when the environment genuinely has no key, so the
         // test is meaningful in CI and inert on a developer machine that exports one.
         if std::env::var(ANTHROPIC_KEY_ENV)

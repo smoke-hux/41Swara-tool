@@ -638,9 +638,18 @@ struct ScanContext {
     root: PathBuf,
 }
 
-/// Paths that are never scanned unless the user asks for them explicitly: generated PoC
-/// tests would otherwise be discovered by the next scan of the same tree.
-const DEFAULT_EXCLUDES: [&str; 2] = ["**/test/poc/**", "test/poc/**"];
+/// The directory `--generate-poc` writes to when `--poc-out` is not given.
+const POC_DIR_NAME: &str = "41swara-poc";
+
+/// Paths that are never scanned: this tool's own generated PoC tests, which would
+/// otherwise be discovered as sources by the next scan of the same tree.
+///
+/// This used to be `**/test/poc/**`, which silently hid *hand-written* `test/poc/`
+/// sources — a repo whose only contract lives there reported `files_discovered: 0` and
+/// exited 0, a silently empty scan indistinguishable from a clean one. PoCs have not been
+/// written to `test/poc/` since 0.14.0, so the default now covers only the directory this
+/// tool creates itself, and anything the excludes skip is counted and reported.
+const DEFAULT_EXCLUDES: [&str; 2] = ["**/41swara-poc/**", "41swara-poc/**"];
 
 impl ScanContext {
     fn build(args: &Args, target: &Path) -> Result<Self, i32> {
@@ -1564,33 +1573,60 @@ fn emit_machine_document(args: &Args, document: &str) -> bool {
     }
 }
 
+/// Drop ANSI escape sequences: a report written to a file is read by editors, diff tools
+/// and CI log viewers, not by a terminal.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        // CSI (`ESC [ ... final`) is all `colored` emits; a bare ESC is dropped.
+        if chars.next() == Some('[') {
+            for byte in chars.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&byte) {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Deliver a human-readable report: to `--output` when given, otherwise to stdout.
 ///
 /// `--audit`, `--report`, `--project-analysis` and `--abi` printed straight to stdout, so
 /// `-o` was silently ignored for exactly the modes whose output people archive.
 fn emit_text_document(args: &Args, document: &str) -> bool {
     match args.output {
-        Some(ref path) => match std::fs::write(path, format!("{}\n", document.trim_end())) {
-            Ok(()) => {
-                if !args.quiet {
-                    eprintln!(
-                        "{} report saved to: {}",
-                        "Saved".green().bold(),
-                        path.display()
-                    );
+        // Never ANSI-coloured: `--project-analysis`/`--abi` build their report out of
+        // `colored` values, so an interactive run (where `colored` sees a tty) wrote a
+        // file full of `\x1b[94;1m` escapes. The terminal path keeps its colour.
+        Some(ref path) => {
+            match std::fs::write(path, format!("{}\n", strip_ansi(document).trim_end())) {
+                Ok(()) => {
+                    if !args.quiet {
+                        eprintln!(
+                            "{} report saved to: {}",
+                            "Saved".green().bold(),
+                            path.display()
+                        );
+                    }
+                    true
                 }
-                true
+                Err(e) => {
+                    eprintln!(
+                        "{} Failed to write output to {}: {}",
+                        "Error:".red().bold(),
+                        path.display(),
+                        e
+                    );
+                    false
+                }
             }
-            Err(e) => {
-                eprintln!(
-                    "{} Failed to write output to {}: {}",
-                    "Error:".red().bold(),
-                    path.display(),
-                    e
-                );
-                false
-            }
-        },
+        }
         None => {
             println!("{document}");
             true
@@ -1633,12 +1669,20 @@ fn exit_code_for(
 /// Emit the JSON/SARIF document for a run that produced no results at all (nothing to
 /// scan, or every file failed). No-op for the text format. Returns false if `--output`
 /// could not be written.
-fn emit_failed_scan_document(args: &Args, errors: &[FileScanError], discovered: usize) -> bool {
+fn emit_failed_scan_document(
+    args: &Args,
+    errors: &[FileScanError],
+    discovered: usize,
+    excluded: usize,
+) -> bool {
     if args.format == "json" {
         let json_output = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "files_scanned": discovered.saturating_sub(errors.len()),
             "files_discovered": discovered,
+            // Skipped on purpose by an exclude pattern: a scan with nothing to do because
+            // everything was excluded is not the same as a clean one.
+            "files_excluded": excluded,
             "files_with_findings": 0,
             "files_errored": errors.len(),
             "scan_complete": errors.is_empty(),
@@ -1795,11 +1839,7 @@ fn merge_slither_findings(
     // Slither's paths are relative to its own working directory, so compare on the file
     // name plus as much of the tail as both sides share.
     let belongs_to = |finding_file: Option<&str>, scanned: &Path| match finding_file {
-        Some(name) => {
-            let name = name.replace('\\', "/");
-            let scanned = scanned.to_string_lossy().replace('\\', "/");
-            scanned.ends_with(&name) || name.ends_with(scanned.trim_start_matches("./"))
-        }
+        Some(name) => same_source_file(name, scanned),
         // A finding with no source mapping cannot be attributed; keep it global.
         None => true,
     };
@@ -1886,6 +1926,30 @@ fn merge_slither_findings(
     }
 }
 
+/// Does the path a tool reported (`reported`) name the file this scan walked (`scanned`)?
+///
+/// The two paths are relative to different working directories, so only their shared tail
+/// can be compared — but it has to be compared *component by component*. A raw string
+/// suffix test (`scanned.ends_with(reported)`) attributes Slither's `Vault.sol` to the
+/// scan's `contracts/MyVault.sol`, so the finding is appended to, and the correlation
+/// confidence boost lands on, the wrong file (`Token.sol` vs `MockToken.sol` likewise).
+fn same_source_file(reported: &str, scanned: &Path) -> bool {
+    fn components(path: &str) -> Vec<&str> {
+        path.split(['/', '\\'])
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect()
+    }
+    let scanned = scanned.to_string_lossy();
+    let reported = components(reported);
+    let scanned = components(&scanned);
+    if reported.is_empty() || scanned.is_empty() {
+        return false;
+    }
+    // Whichever path is shorter must be a whole-component suffix of the other.
+    let shared = reported.len().min(scanned.len());
+    reported[reported.len() - shared..] == scanned[scanned.len() - shared..]
+}
+
 /// Identity of a Slither finding, so it is only ever merged once.
 fn slither_key(finding: &integrations::slither::SlitherFinding) -> String {
     format!(
@@ -1905,7 +1969,61 @@ fn poc_output_dir(args: &Args) -> PathBuf {
         .clone()
         // In the working directory, not in the scanned tree: the same place the Markdown
         // report is auto-saved.
-        .unwrap_or_else(|| PathBuf::from("41swara-poc"))
+        .unwrap_or_else(|| PathBuf::from(POC_DIR_NAME))
+}
+
+/// The absolute path `path` denotes, whether or not it exists yet.
+///
+/// `canonicalize()` fails on a directory that has not been created, and the guard below
+/// used to fall back to a lexical `starts_with` that answered "outside the tree" for
+/// `41swara-poc` vs `.` — so the first `--generate-poc` run wrote into the scanned tree
+/// and the second, with the directory now existing, aborted. Symlinks are resolved for
+/// the part of the path that does exist, so both sides compare against the same real
+/// root.
+fn absolute_path(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = normalized.clone();
+    loop {
+        if let Ok(real) = cursor.canonicalize() {
+            let mut resolved = real;
+            for name in tail.iter().rev() {
+                resolved.push(name);
+            }
+            return resolved;
+        }
+        match cursor.file_name().map(std::ffi::OsStr::to_os_string) {
+            Some(name) => tail.push(name),
+            None => return normalized,
+        }
+        if !cursor.pop() {
+            return normalized;
+        }
+    }
+}
+
+/// Is this the tool's own PoC artefact directory, the one [`DEFAULT_EXCLUDES`] skips?
+///
+/// Writing there is safe even inside the scanned tree, because discovery never picks it
+/// up; any other directory inside the tree would be scanned as sources next time.
+fn is_poc_artifact_dir(out_dir: &Path) -> bool {
+    out_dir.file_name().is_some_and(|name| name == POC_DIR_NAME)
 }
 
 /// Generate Foundry PoC test files for Critical/High findings.
@@ -1918,16 +2036,19 @@ fn generate_foundry_pocs(
 ) -> bool {
     use integrations::foundry::FoundryIntegration;
 
-    // Refuse to write inside the tree that was just scanned.
-    let inside_target = match (out_dir.canonicalize(), project_root.canonicalize()) {
-        (Ok(out), Ok(root)) => out.starts_with(&root) && out != root,
-        _ => out_dir.starts_with(project_root) && out_dir != project_root,
-    };
-    if inside_target {
+    // Refuse to write inside the tree that was just scanned — unless it is this tool's own
+    // `41swara-poc` directory, which discovery always skips. Resolved without requiring
+    // the directory to exist: the guard used to fail open on the first run (nothing to
+    // canonicalize) and then abort on every run after it.
+    let out_abs = absolute_path(out_dir);
+    let root_abs = absolute_path(project_root);
+    let inside_target = out_abs.starts_with(&root_abs) && out_abs != root_abs;
+    if inside_target && !is_poc_artifact_dir(&out_abs) {
         eprintln!(
-            "{} --poc-out {} is inside the scanned tree; generated tests would be scanned as sources. Pick a directory outside it.",
+            "{} --poc-out {} is inside the scanned tree; generated tests would be scanned as sources. Pick a directory outside it, or name it {}.",
             "Error:".red().bold(),
-            out_dir.display()
+            out_dir.display(),
+            POC_DIR_NAME
         );
         return false;
     }
@@ -2350,7 +2471,7 @@ fn process_file(args: &Args, ctx: &ScanContext, path: &PathBuf) -> i32 {
                     report_scan_errors(std::slice::from_ref(&error), 1, args.verbose);
                     // A machine-format consumer still gets a well-formed document that says
                     // what went wrong, instead of empty stdout it cannot parse.
-                    emit_failed_scan_document(args, &[error], 1);
+                    emit_failed_scan_document(args, &[error], 1, 0);
                     EXIT_SCAN_ERROR
                 }
             }
@@ -2617,7 +2738,9 @@ fn run_watch_mode(dir: &PathBuf, args: &Args, ctx: &ScanContext) -> i32 {
 fn perform_quick_scan(scanner: &ContractScanner, dir: &Path, args: &Args, ctx: &ScanContext) {
     // Honour the run's excludes, exactly like a normal scan.
     let mut discovery_errors = Vec::new();
-    let sol_files: Vec<PathBuf> = discover_sol_files(dir, &ctx.exclude, &mut discovery_errors);
+    let mut excluded = 0usize;
+    let sol_files: Vec<PathBuf> =
+        discover_sol_files(dir, &ctx.exclude, &mut discovery_errors, &mut excluded);
     report_scan_errors(&discovery_errors, sol_files.len(), args.verbose);
 
     if sol_files.is_empty() {
@@ -2713,10 +2836,14 @@ fn perform_quick_scan(scanner: &ContractScanner, dir: &Path, args: &Args, ctx: &
 /// Collect the `.sol` files under `dir`, sorted, recording anything that could not be
 /// inspected instead of dropping it silently (`filter_map(|e| e.ok())` used to hide
 /// unreadable sub-directories, and symlinked sources were skipped without a word).
+///
+/// `excluded` counts the `.sol` files an exclude pattern skipped, so a scan that found
+/// nothing can say *why* instead of reporting a silently empty, apparently clean run.
 fn discover_sol_files(
     root: &Path,
     exclude_patterns: &[Pattern],
     errors: &mut Vec<FileScanError>,
+    excluded: &mut usize,
 ) -> Vec<PathBuf> {
     let dir = root;
     let mut files: Vec<PathBuf> = Vec::new();
@@ -2740,7 +2867,11 @@ fn discover_sol_files(
         };
         let path = entry.path();
         let is_sol = path.extension().is_some_and(|ext| ext == "sol");
-        if !is_sol || should_exclude_file(path, root, exclude_patterns) {
+        if !is_sol {
+            continue;
+        }
+        if should_exclude_file(path, root, exclude_patterns) {
+            *excluded += 1;
             continue;
         }
         if entry.file_type().is_file() {
@@ -2809,14 +2940,18 @@ fn process_directory(args: &Args, ctx: &ScanContext, dir: &PathBuf) -> i32 {
 
     // Collect .sol files
     let mut discovery_errors: Vec<FileScanError> = ctx.input_errors.clone();
+    // `.sol` files an exclude pattern (the user's, or the built-in PoC directory) skipped.
+    let mut files_excluded = 0usize;
     let sol_files: Vec<PathBuf> = if args.git_diff {
         // Git diff mode - only scan modified files
         match get_git_modified_files(dir, &args.git_branch) {
             Ok(files) => {
+                let discovered = files.len();
                 let files: Vec<PathBuf> = files
                     .into_iter()
                     .filter(|f| !should_exclude_file(f, &ctx.root, &exclude_patterns))
                     .collect();
+                files_excluded = discovered - files.len();
                 if !args.quiet && args.format != "json" && args.format != "sarif" {
                     println!(
                         "{} {} modified .sol files from git diff",
@@ -2838,13 +2973,18 @@ fn process_directory(args: &Args, ctx: &ScanContext, dir: &PathBuf) -> i32 {
                     kind: "unreadable",
                     error: format!("git diff failed: {e}"),
                 };
-                emit_failed_scan_document(args, &[failure], 0);
+                emit_failed_scan_document(args, &[failure], 0, 0);
                 return EXIT_SCAN_ERROR;
             }
         }
     } else {
         // Normal mode - scan all files, applying exclude patterns
-        discover_sol_files(dir, &exclude_patterns, &mut discovery_errors)
+        discover_sol_files(
+            dir,
+            &exclude_patterns,
+            &mut discovery_errors,
+            &mut files_excluded,
+        )
     };
     let compiler_infos: Arc<Mutex<std::collections::HashMap<PathBuf, parser::CompilerInfo>>> =
         Arc::new(Mutex::new(std::collections::HashMap::new()));
@@ -2852,10 +2992,24 @@ fn process_directory(args: &Args, ctx: &ScanContext, dir: &PathBuf) -> i32 {
     if sol_files.is_empty() {
         if !args.quiet {
             eprintln!("{}", "No .sol files found in directory".yellow());
+            // An empty scan caused by an exclude pattern reported exactly like a clean
+            // one; say which it was.
+            if files_excluded > 0 {
+                eprintln!(
+                    "{} {} .sol file(s) matched an exclude pattern and were not scanned",
+                    "Note:".yellow(),
+                    files_excluded
+                );
+            }
         }
         report_scan_errors(&discovery_errors, discovery_errors.len(), args.verbose);
         // Machine formats always get a parseable document, even for "nothing to scan".
-        let written = emit_failed_scan_document(args, &discovery_errors, discovery_errors.len());
+        let written = emit_failed_scan_document(
+            args,
+            &discovery_errors,
+            discovery_errors.len(),
+            files_excluded,
+        );
         return if written && discovery_errors.is_empty() {
             0
         } else {
@@ -3149,6 +3303,9 @@ fn process_directory(args: &Args, ctx: &ScanContext, dir: &PathBuf) -> i32 {
             // that have findings, so `files_scanned - files_with_findings` files were clean.
             "files_scanned": files_scanned,
             "files_discovered": sol_files.len(),
+            // Skipped on purpose by an exclude pattern (the user's, or the built-in
+            // `41swara-poc` artefact directory).
+            "files_excluded": files_excluded,
             "files_with_findings": results.len(),
             "files_errored": scan_errors.len(),
             "scan_complete": scan_errors.is_empty(),

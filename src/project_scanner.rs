@@ -533,9 +533,13 @@ impl ProjectScanner {
                         .zip(target_path.canonicalize().ok())
                         .map(|(a, b)| a == b)
                         .unwrap_or(false);
+                    // Whole last component, not a string suffix: `import
+                    // "./mocks/MyToken.sol"` is not an import of `src/Token.sol`, and
+                    // counting it as one inflated `cross_file_impact` and every critical
+                    // path built from it.
                     let same_by_name = target_file
                         .as_deref()
-                        .is_some_and(|name| path.ends_with(name));
+                        .is_some_and(|name| path.rsplit(['/', '\\']).next() == Some(name));
                     if same_by_path || same_by_name {
                         return true;
                     }

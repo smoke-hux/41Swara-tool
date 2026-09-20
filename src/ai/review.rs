@@ -353,7 +353,10 @@ impl AiSession {
     ///
     /// Never the absolute path: on a desktop checkout that carries the account name, and
     /// the model only needs enough to reason about the file. The last two components are
-    /// kept so sibling files stay distinguishable.
+    /// kept so sibling files stay distinguishable — unless the parent *is* the home
+    /// directory, in which case only the file name is kept: this label is interpolated
+    /// straight into the prompt and never passes through [`redact`], so the home
+    /// component would be the one piece of the path that reaches the provider unredacted.
     fn prompt_label(path: &Path) -> String {
         let mut parts: Vec<String> = path
             .components()
@@ -364,6 +367,9 @@ impl AiSession {
         parts.reverse();
         if parts.is_empty() {
             return path.display().to_string();
+        }
+        if parts.len() == 2 && is_home_component(path.parent(), &parts[0]) {
+            parts.remove(0);
         }
         parts.join("/")
     }
@@ -853,6 +859,29 @@ fn to_vulnerability(finding: AiFinding, lines: &[&str], model: &str) -> Vulnerab
     .with_confidence_percent(percent)
 }
 
+/// Would keeping this parent component put the user's home directory - and with it the
+/// OS account name - into an outgoing prompt?
+///
+/// True when the parent path is exactly `$HOME`, and also when the component merely
+/// equals the home directory's own last component, because that string *is* the account
+/// name wherever it appears. `$HOME` is read at call time, matching the home-path
+/// redaction in `redact`, so a build never bakes a path in.
+fn is_home_component(parent: Option<&Path>, name: &str) -> bool {
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    let home = home.to_string_lossy().trim_end_matches('/').to_string();
+    if home.is_empty() || home == "/" {
+        return false;
+    }
+    let home = Path::new(&home);
+    if parent == Some(home) {
+        return true;
+    }
+    home.file_name()
+        .is_some_and(|account| account.to_string_lossy() == name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -953,6 +982,44 @@ mod tests {
 
     fn session(mock: MockProvider, config: AiConfig) -> AiSession {
         AiSession::with_provider(config, Box::new(mock))
+    }
+
+    /// The prompt label is the one piece of the path that reaches the provider, and
+    /// `redact::redact` never sees it, so it must not carry the OS account name.
+    #[test]
+    fn prompt_label_never_carries_the_account_name() {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return; // Nothing to leak if the platform has no HOME.
+        };
+        let account = home
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if account.is_empty() {
+            return;
+        }
+
+        // `41swara --ai ~/Vault.sol`
+        let label = AiSession::prompt_label(&home.join("Vault.sol"));
+        assert_eq!(label, "Vault.sol", "home-level file keeps only its name");
+        assert!(
+            !label.split('/').any(|c| c == account),
+            "prompt label {label:?} leaks the account name"
+        );
+
+        // A real project checkout still keeps its parent directory for context.
+        assert_eq!(
+            AiSession::prompt_label(&home.join("work/vault/Vault.sol")),
+            "vault/Vault.sol"
+        );
+        assert_eq!(
+            AiSession::prompt_label(&PathBuf::from("contracts/Vault.sol")),
+            "contracts/Vault.sol"
+        );
+        assert_eq!(
+            AiSession::prompt_label(&PathBuf::from("Vault.sol")),
+            "Vault.sol"
+        );
     }
 
     #[test]

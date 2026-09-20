@@ -88,6 +88,59 @@ fn normalize_int_type(ty: &str) -> String {
     }
 }
 
+/// Index of the delimiter closing the one at `open`, or `None` when it is unbalanced.
+/// `content[open]` must be `open_delim`. Byte-wise, which is safe because the delimiters
+/// are ASCII and a multi-byte UTF-8 continuation byte can never equal one.
+fn match_delim(content: &str, open: usize, open_delim: u8, close_delim: u8) -> Option<usize> {
+    let bytes = content.as_bytes();
+    if bytes.get(open) != Some(&open_delim) {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, byte) in bytes.iter().enumerate().skip(open) {
+        if *byte == open_delim {
+            depth += 1;
+        } else if *byte == close_delim {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+/// Split an argument list on the commas that are not nested inside `(`/`[` or a string.
+fn split_top_level_args(list: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut quote: Option<char> = None;
+    for (idx, ch) in list.char_indices() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push(list[start..idx].trim().to_string());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = list[start..].trim();
+    if !last.is_empty() || !args.is_empty() {
+        args.push(last.to_string());
+    }
+    args
+}
+
 #[derive(Debug, Clone)]
 struct ExtractedFunction {
     name: String,
@@ -5454,6 +5507,109 @@ impl AdvancedAnalyzer {
         vulns.extend(self.detect_tx_origin_auth(content));
         vulns.extend(self.detect_value_transfer_in_loop(content));
         vulns.extend(self.detect_unlimited_approval_to_param(content));
+        vulns.extend(self.detect_packed_hash_collision(content));
+        vulns
+    }
+
+    /// SWC-133: `abi.encodePacked` of two ADJACENT dynamically sized values.
+    ///
+    /// Packed encoding drops the length prefix, so `encodePacked("a", "bc")` and
+    /// `encodePacked("ab", "c")` produce identical bytes and one signature or commitment
+    /// authorises both inputs. The ambiguity exists ONLY where two dynamic values sit next
+    /// to each other: with fixed-width operands (`address`, `uint256`, `bytes32`) every
+    /// field boundary is known, which is why the canonical EIP-712 digest
+    /// `keccak256(abi.encodePacked(bytes2(0x1901), domainSeparator, structHash))` is safe.
+    ///
+    /// This replaces the regex rule of the same title, which could not express either half
+    /// of that. As a `[\s\S]{0,400}?` multiline pattern its two dynamic parameters and its
+    /// `abi.encodePacked` were free to come from DIFFERENT functions, and because a
+    /// multiline finding is reported at the line the match STARTS on, it pointed at the
+    /// function signature rather than at the hash. Here the parameter list and the packed
+    /// call are read from the same function by brace matching, the packed arguments are
+    /// resolved against that function's dynamic parameters, and the finding is reported on
+    /// the hash itself.
+    fn detect_packed_hash_collision(&self, content: &str) -> Vec<Vulnerability> {
+        let mut vulns = Vec::new();
+        if !content.contains("abi.encodePacked") {
+            return vulns;
+        }
+
+        let fn_re = re!(r"\bfunction\s+\w+\s*\(");
+        let dyn_param_re = re!(r"\b(?:string|bytes|\w+\[\])\s+(?:memory|calldata)\s+(\w+)");
+        let packed_re = re!(r"(?:keccak256|sha256)\s*\(\s*abi\.encodePacked\s*\(");
+        let ident_re = re!(r"^[A-Za-z_$][\w$]*$");
+
+        for header_match in fn_re.find_iter(content) {
+            // Parameter list: the paren the match ends on, balanced to its partner.
+            let params_open = header_match.end() - 1;
+            let Some(params_close) = match_delim(content, params_open, b'(', b')') else {
+                continue;
+            };
+            let dynamic: Vec<&str> = dyn_param_re
+                .captures_iter(&content[params_open + 1..params_close])
+                .filter_map(|c| c.get(1).map(|g| g.as_str()))
+                .collect();
+            if dynamic.len() < 2 {
+                continue;
+            }
+
+            // Body: the first brace after the parameter list. An interface or abstract
+            // declaration ends in `;` instead, and must not borrow the next function's body.
+            let tail = &content[params_close + 1..];
+            let Some(body_rel) = tail.find('{') else {
+                continue;
+            };
+            if tail[..body_rel].contains(';') {
+                continue;
+            }
+            let body_open = params_close + 1 + body_rel;
+            let Some(body_close) = match_delim(content, body_open, b'{', b'}') else {
+                continue;
+            };
+
+            for packed in packed_re.find_iter(&content[body_open..body_close]) {
+                let args_open = body_open + packed.end() - 1;
+                let Some(args_close) = match_delim(content, args_open, b'(', b')') else {
+                    continue;
+                };
+                let args = split_top_level_args(&content[args_open + 1..args_close]);
+                // Two ADJACENT dynamic operands are what makes the encoding ambiguous.
+                let is_dynamic =
+                    |arg: &String| ident_re.is_match(arg) && dynamic.contains(&arg.as_str());
+                if !args
+                    .windows(2)
+                    .any(|w| is_dynamic(&w[0]) && is_dynamic(&w[1]))
+                {
+                    continue;
+                }
+
+                let offset = body_open + packed.start();
+                let line_number = content[..offset].matches('\n').count() + 1;
+                let snippet = content[..offset]
+                    .rfind('\n')
+                    .map(|nl| &content[nl + 1..])
+                    .unwrap_or(&content[offset..])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                vulns.push(Vulnerability::high_confidence(
+                    VulnerabilitySeverity::Medium,
+                    VulnerabilityCategory::UnsafeExternalCalls,
+                    "Hash Collision Attack Risk".to_string(),
+                    "Two adjacent dynamically sized arguments are hashed with \
+                     abi.encodePacked: the packed bytes of (\"a\",\"bc\") and (\"ab\",\"c\") \
+                     are identical, so one signature or commitment authorises both inputs."
+                        .to_string(),
+                    line_number,
+                    snippet,
+                    "Use abi.encode() (each field padded to 32 bytes), or hash each dynamic \
+                     value separately before packing."
+                        .to_string(),
+                ));
+            }
+        }
         vulns
     }
 
@@ -6316,12 +6472,19 @@ impl AdvancedAnalyzer {
                             same_statement_mix = true;
                             break;
                         }
-                        // Track which quantity each direction is applied to.
-                        let target = lhs_re
+                        // Track which quantity each direction is applied to. A line with no
+                        // assignment target names no quantity, so it cannot be compared with
+                        // anything: the shared `"<return>"` sentinel it used to fall back to
+                        // made two DIFFERENT `return` statements in opposite branches look
+                        // like one variable rounded both ways, which reported the standard
+                        // `Math.Rounding`-parameterised ERC-4626 converter as Critical.
+                        let Some(target) = lhs_re
                             .captures(body_line)
                             .and_then(|c| c.get(1))
                             .map(|m| m.as_str())
-                            .unwrap_or("<return>");
+                        else {
+                            continue;
+                        };
                         if rounds_down {
                             down_targets.push(target);
                         } else {

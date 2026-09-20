@@ -101,12 +101,18 @@ const MAX_IMPORT_STMT_BYTES: usize = 1_024;
 static RE_IMPORT_KW: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\bimport\b").expect("invalid import regex"));
 
-/// A contract/interface/library declaration at the start of a line, optionally preceded by
-/// the closing brace of the previous one: flattened and minified sources write
-/// `} contract B is A {` on a single line, and anchoring on whitespace alone lost every
-/// contract after the first in such a file (no bases, no members, no storage layout).
+/// A contract/interface/library declaration at the start of a line, OR one following the
+/// closing brace of the previous definition anywhere on a line: flattened and minified
+/// sources write `} contract B is A {` (or the whole file on one line), and anchoring on
+/// whitespace alone lost every contract after the first in such a file (no bases, no
+/// members, no storage layout).
+///
+/// The `}` must be a genuine alternative rather than an optional prefix of the line-start
+/// branch: as `^[ \t]*(?:\}[ \t]*)?` it only admitted a brace that itself started a line,
+/// and `parse_contracts` resumes PAST that brace, so the prefix was unreachable for the
+/// very case it was added for. See `flattened_contracts_sharing_a_line_are_all_parsed`.
 static RE_CONTRACT_DECL: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?m)^[ \t]*(?:\}[ \t]*)?(abstract[ \t\r\n]+contract|contract|interface|library)[ \t\r\n]+([A-Za-z_$][A-Za-z0-9_$]*)")
+    Regex::new(r"(?m)(?:^[ \t]*|\}[ \t]*)(abstract[ \t\r\n]+contract|contract|interface|library)[ \t\r\n]+([A-Za-z_$][A-Za-z0-9_$]*)")
         .expect("invalid contract declaration regex")
 });
 
@@ -1515,7 +1521,10 @@ fn parse_contracts(text: &str, lines: &LineTable) -> Vec<ContractDecl> {
             continue;
         };
         let body = &text[brace + 1..body_end];
-        cursor = body_end + 1;
+        // Resume ON the closing brace, not after it: it is the only anchor a declaration
+        // sharing this line can match from (`} contract B is A {`). A match starting there
+        // always consumes the brace plus a keyword and a name, so the cursor still advances.
+        cursor = body_end;
 
         let mut decl = ContractDecl {
             name: name.to_string(),
@@ -2915,6 +2924,34 @@ mod tests {
             canonical_or_lexical(&root_for(&root.join("src/Vault.sol"))),
             canonical_or_lexical(&root)
         );
+    }
+
+    /// A flattened / minified source writes the next contract on the same line as the
+    /// previous one's closing brace. `parse_contracts` used to resume at `body_end + 1`,
+    /// i.e. PAST the `}`, and the declaration regex only admitted a leading `}` at a line
+    /// start -- so every contract after the first was lost: no bases, no members, no
+    /// storage layout.
+    #[test]
+    fn flattened_contracts_sharing_a_line_are_all_parsed() {
+        let text = "contract A { uint256 x; } contract B is A { uint256 y; }\n";
+        let lines = LineTable::new(text);
+        let parsed = parse_contracts(text, &lines);
+        let names: Vec<&str> = parsed.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["A", "B"], "{names:?}");
+        let b = &parsed[1];
+        assert_eq!(b.bases, vec!["A".to_string()], "{:?}", b.bases);
+        assert_eq!(b.state_vars.len(), 1, "{:?}", b.state_vars);
+    }
+
+    /// The same shape with the closing brace starting its own line, which is what a
+    /// flattener usually emits.
+    #[test]
+    fn contract_after_closing_brace_on_same_line_is_parsed() {
+        let text = "contract A {\n    uint256 x;\n} contract B is A {\n    uint256 y;\n}\n";
+        let lines = LineTable::new(text);
+        let parsed = parse_contracts(text, &lines);
+        let names: Vec<&str> = parsed.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["A", "B"], "{names:?}");
     }
 
     #[test]

@@ -438,12 +438,31 @@ impl SourceFetcher {
             {
                 Ok(h) => h,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // Refuse to write through whatever is already there (it may be a
-                    // symlink planted earlier); a stale bundle must be removed first.
-                    return Err(OnchainError::UnsafePath(format!(
-                        "{} already exists; remove the output directory and retry",
-                        dest.display()
-                    )));
+                    // Something is already at `dest`. A *regular file* is this tool's own
+                    // leftover (a fetch that failed part-way writes files but no manifest,
+                    // and a same-named file may simply already be there): unlink it and
+                    // create the destination fresh, so a partial fetch is recoverable
+                    // without the user deleting the directory by hand.
+                    //
+                    // Anything else — a symlink above all, but also a directory or a fifo
+                    // — is refused. `symlink_metadata` does not follow, the unlink removes
+                    // the name rather than the target, and the re-open still uses
+                    // `create_new`, so a symlink planted between the two calls fails the
+                    // open instead of being written through.
+                    let meta = std::fs::symlink_metadata(&dest)
+                        .map_err(|e| OnchainError::Io(e.to_string()))?;
+                    if !meta.file_type().is_file() {
+                        return Err(OnchainError::UnsafePath(format!(
+                            "{} already exists and is not a regular file; remove it and retry",
+                            dest.display()
+                        )));
+                    }
+                    std::fs::remove_file(&dest).map_err(|e| OnchainError::Io(e.to_string()))?;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&dest)
+                        .map_err(|e| OnchainError::Io(e.to_string()))?
                 }
                 Err(e) => return Err(OnchainError::Io(e.to_string())),
             };
@@ -818,11 +837,50 @@ mod tests {
         assert_eq!(written.len(), 1);
         assert!(written[0].starts_with(root.canonicalize().unwrap()));
         assert_eq!(std::fs::read_to_string(&written[0]).unwrap(), "// vault");
-        // A second write over an existing file is refused rather than followed.
-        assert!(matches!(
-            fetcher.write_sources(&root, &files),
-            Err(OnchainError::UnsafePath(_))
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A fetch that failed part-way leaves files behind and no manifest, so the next
+    /// `--fetch` into the same `--fetch-out` has to be able to replace them; but a
+    /// pre-existing *symlink* must still never be written through.
+    #[test]
+    fn write_sources_replaces_a_leftover_file_but_never_a_symlink() {
+        let root = std::env::temp_dir().join(format!(
+            "41swara-onchain-leftover-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
         ));
+        let _ = std::fs::remove_dir_all(&root);
+        let out = root.join("out");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let fetcher = SourceFetcher::default();
+        let files = vec![SourceFile {
+            path: "src/Vault.sol".to_string(),
+            content: "// new".to_string(),
+        }];
+
+        // A leftover from an interrupted fetch: replaced, not a permanent lockout.
+        std::fs::create_dir_all(out.join("src")).unwrap();
+        std::fs::write(out.join("src/Vault.sol"), "// stale partial fetch").unwrap();
+        let written = fetcher.write_sources(&out, &files).expect("recoverable");
+        assert_eq!(std::fs::read_to_string(&written[0]).unwrap(), "// new");
+
+        // A symlink in the same position is refused and its target left untouched.
+        #[cfg(unix)]
+        {
+            let target = elsewhere.join("Target.sol");
+            std::fs::write(&target, "// victim").unwrap();
+            std::fs::remove_file(out.join("src/Vault.sol")).unwrap();
+            std::os::unix::fs::symlink(&target, out.join("src/Vault.sol")).unwrap();
+            let result = fetcher.write_sources(&out, &files);
+            assert!(
+                matches!(result, Err(OnchainError::UnsafePath(_))),
+                "{result:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "// victim");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -137,6 +137,20 @@ fn run_in(cwd: &Path, args: &[&str]) -> Output {
     }
 }
 
+/// Like [`run_in`], but without `--no-color` and with `CLICOLOR_FORCE=1`, so `colored`
+/// behaves as it does on an interactive terminal even though the test captures pipes.
+fn run_in_colour(cwd: &Path, args: &[&str]) -> Output {
+    Command::new(scanner_bin())
+        .args(args)
+        .current_dir(cwd)
+        .env("CLICOLOR_FORCE", "1")
+        .env_remove("NO_COLOR")
+        .env_remove("SWARA_TEST_INJECT_PANIC")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run scanner")
+}
+
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).to_string()
 }
@@ -567,16 +581,16 @@ fn pocs_are_written_outside_the_scanned_tree() {
         .collect();
     assert!(!generated.is_empty(), "no PoC was written");
 
-    // Even if the default directory were inside the tree, the discovery default-excludes
-    // **/test/poc/**, so a generated PoC never becomes an input.
-    scratch.write("src/test/poc/PoC_01.t.sol", VULNERABLE);
+    // The generated PoC directory is default-excluded, so it never becomes an input even
+    // when it sits inside the scanned tree.
+    scratch.write("src/41swara-poc/PoC_01.t.sol", VULNERABLE);
     let json = parse_json(&stdout(&run_in(
         scratch.path(),
         &["src", "-f", "json", "-q"],
     )));
     for entry in json["results"].as_array().unwrap() {
         assert!(
-            !entry["file"].as_str().unwrap().contains("test/poc"),
+            !entry["file"].as_str().unwrap().contains("41swara-poc"),
             "generated PoC was scanned as a source file"
         );
     }
@@ -1407,4 +1421,261 @@ fn the_shipped_example_config_uses_patterns_that_actually_match() {
             "the shipped config's exclude list still matches nothing: {entry}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// 2026-09-20 follow-up audit — path matching, the PoC directory, coloured files
+// ---------------------------------------------------------------------------------------
+
+/// A Slither finding is attributed by whole path components, not by string suffix.
+///
+/// Slither reports `Vault.sol`; the scan contains `src/MyVault.sol` *and* `src/Vault.sol`.
+/// `"src/MyVault.sol".ends_with("Vault.sol")` is true, so the Slither-only finding (and
+/// the cross-tool confidence boost) used to land on `MyVault.sol` — the first file that
+/// happened to match.
+#[test]
+fn a_slither_finding_is_not_attributed_by_filename_suffix() {
+    let scratch = Scratch::new("slither-suffix");
+    // MyVault.sol sorts first, so a suffix match claims it before Vault.sol is reached.
+    scratch.write(
+        "src/MyVault.sol",
+        VULNERABLE.replace("contract Vault", "contract MyVault"),
+    );
+    scratch.write("src/Vault.sol", VULNERABLE);
+    scratch.write(
+        "slither.json",
+        r#"{
+          "success": true,
+          "error": null,
+          "results": {"detectors": [{
+            "check": "arbitrary-send-eth",
+            "impact": "High",
+            "confidence": "High",
+            "description": "Vault.sendTo sends eth to arbitrary user",
+            "elements": [{
+              "name": "sendTo",
+              "source_mapping": {"lines": [7], "filename_relative": "Vault.sol"}
+            }]
+          }]}
+        }"#,
+    );
+
+    let out = run_in(
+        scratch.path(),
+        &["src", "-f", "json", "-q", "--slither-json", "slither.json"],
+    );
+    let json = parse_json(&stdout(&out));
+    let mut landed = Vec::new();
+    for entry in json["results"].as_array().unwrap() {
+        for v in entry["vulnerabilities"].as_array().unwrap() {
+            if v["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("arbitrary user")
+            {
+                landed.push(entry["file"].as_str().unwrap().to_string());
+            }
+        }
+    }
+    assert_eq!(
+        landed.len(),
+        1,
+        "Slither-only finding duplicated: {landed:?}"
+    );
+    assert!(
+        landed[0].replace('\\', "/").ends_with("/Vault.sol"),
+        "the Slither finding landed in the wrong file: {}",
+        landed[0]
+    );
+}
+
+/// The default `--generate-poc` invocation works twice, and never pollutes the scan.
+///
+/// Run 1 used to write into the scanned tree (the guard fell open because the output
+/// directory did not exist yet and could not be canonicalised); run 2 of the identical
+/// command then aborted with EXIT_SCAN_ERROR because it *did* exist.
+#[test]
+fn the_default_poc_directory_survives_a_second_run_and_is_never_scanned() {
+    let scratch = Scratch::new("poc-default");
+    scratch.write("Vault.sol", VULNERABLE);
+
+    for run in 1..=2 {
+        let out = run_in(scratch.path(), &[".", "-q", "-f", "json", "--generate-poc"]);
+        assert!(
+            matches!(exit_code(&out), 0..=3),
+            "run {run} failed: {}",
+            stderr(&out)
+        );
+        assert!(
+            !stderr(&out).contains("Pick a directory outside it"),
+            "run {run} refused its own default output directory: {}",
+            stderr(&out)
+        );
+    }
+
+    let generated: Vec<PathBuf> = fs::read_dir(scratch.path().join("41swara-poc"))
+        .expect("default PoC directory")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().ends_with(".t.sol"))
+        .collect();
+    assert!(!generated.is_empty(), "no PoC was written");
+
+    // And the next scan of the same tree does not pick them up as sources.
+    let json = parse_json(&stdout(&run_in(scratch.path(), &[".", "-f", "json", "-q"])));
+    assert_eq!(
+        json["files_discovered"].as_u64().unwrap(),
+        1,
+        "generated PoCs were discovered as sources: {json}"
+    );
+    assert_eq!(
+        json["files_excluded"].as_u64().unwrap(),
+        generated.len() as u64,
+        "excluded PoCs were not reported: {json}"
+    );
+}
+
+/// An explicit `--poc-out` inside the scanned tree is still refused, existing or not.
+#[test]
+fn an_explicit_poc_out_inside_the_tree_is_refused_on_the_first_run() {
+    let scratch = Scratch::new("poc-inside");
+    scratch.write("Vault.sol", VULNERABLE);
+
+    let out = run_in(
+        scratch.path(),
+        &[
+            ".",
+            "-q",
+            "-f",
+            "json",
+            "--generate-poc",
+            "--poc-out",
+            "pocs",
+        ],
+    );
+    assert_eq!(exit_code(&out), 10, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("inside the scanned tree"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        !scratch.path().join("pocs").exists(),
+        "tests were written into the scanned tree anyway"
+    );
+}
+
+/// Hand-written `test/poc/` sources are scanned, and a fully excluded scan says so.
+///
+/// `**/test/poc/**` used to be excluded unconditionally, so a repo whose only source is
+/// `test/poc/Exploit.sol` reported `files_discovered: 0, scan_complete: true`, exit 0 — a
+/// silently empty scan indistinguishable from a clean one.
+#[test]
+fn hand_written_test_poc_sources_are_scanned_and_exclusions_are_visible() {
+    let scratch = Scratch::new("test-poc");
+    scratch.write("test/poc/Exploit.sol", VULNERABLE);
+
+    let out = run_in(scratch.path(), &[".", "-f", "json", "-q"]);
+    let json = parse_json(&stdout(&out));
+    assert_eq!(
+        json["files_discovered"].as_u64().unwrap(),
+        1,
+        "a hand-written test/poc source was silently excluded: {json}"
+    );
+    assert!(total(&json) > 0, "nothing was reported: {json}");
+
+    // When an exclude pattern *is* what emptied the scan, the run says so instead of
+    // looking clean.
+    let excluded = run_in(
+        scratch.path(),
+        &[".", "-f", "json", "-q", "--exclude-pattern", "**/poc/**"],
+    );
+    let json = parse_json(&stdout(&excluded));
+    assert_eq!(json["files_discovered"].as_u64().unwrap(), 0);
+    assert_eq!(
+        json["files_excluded"].as_u64().unwrap(),
+        1,
+        "an empty scan did not report why it was empty: {json}"
+    );
+}
+
+/// `--project-analysis` impact is a path-component match, not a string suffix.
+///
+/// `Other.sol` imports `./mocks/MyToken.sol`; it is not an importer of `src/Token.sol`,
+/// so it must not appear in `Token.sol`'s critical paths.
+#[test]
+fn project_analysis_impact_does_not_match_on_a_filename_suffix() {
+    let scratch = Scratch::new("project-impact");
+    scratch.write("src/Token.sol", VULNERABLE);
+    scratch.write(
+        "src/mocks/MyToken.sol",
+        "// SPDX-License-Identifier: MIT\npragma solidity 0.8.20;\ncontract MyToken { uint256 public z; }\n",
+    );
+    scratch.write(
+        "src/Other.sol",
+        "// SPDX-License-Identifier: MIT\npragma solidity 0.8.20;\nimport \"./mocks/MyToken.sol\";\ncontract Other { uint256 public w; }\n",
+    );
+    // The positive control: this one really does import the vulnerable file.
+    scratch.write(
+        "src/Real.sol",
+        "// SPDX-License-Identifier: MIT\npragma solidity 0.8.20;\nimport \"./Token.sol\";\ncontract Real { uint256 public v; }\n",
+    );
+
+    let out = run_in(
+        scratch.path(),
+        &[".", "--project-analysis", "-q", "-o", "report.txt"],
+    );
+    assert!(matches!(exit_code(&out), 0..=3), "{}", stderr(&out));
+    let report = scratch.read("report.txt");
+    // Only the "Critical Vulnerability Paths" section: every file is named in the
+    // hotspots list whether or not it imports anything.
+    let paths = report
+        .split("Critical Vulnerability Paths")
+        .nth(1)
+        .map(|tail| tail.split("Contract Dependencies").next().unwrap_or(tail))
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        paths.contains("Real.sol"),
+        "a real importer dropped out of the critical paths:\n{report}"
+    );
+    assert!(
+        !paths.contains("Other.sol"),
+        "a file importing ./mocks/MyToken.sol was counted as an importer of Token.sol:\n{report}"
+    );
+}
+
+/// A report written to `--output` is plain text even when the terminal wants colour.
+#[test]
+fn text_reports_written_to_a_file_are_never_ansi_coloured() {
+    let scratch = Scratch::new("colour-output");
+    scratch.write("src/Vault.sol", VULNERABLE);
+    scratch.write(
+        "abi.json",
+        r#"[{"type":"function","name":"withdrawAll","inputs":[],"outputs":[],"stateMutability":"nonpayable"},
+            {"type":"function","name":"selfdestruct","inputs":[],"outputs":[],"stateMutability":"nonpayable"}]"#,
+    );
+
+    for args in [
+        vec![".", "--project-analysis", "-q", "-o", "project.txt"],
+        vec!["--abi", "abi.json", "-q", "-o", "abi.txt"],
+    ] {
+        let name = args.last().unwrap().to_string();
+        let out = run_in_colour(scratch.path(), &args);
+        assert!(matches!(exit_code(&out), 0..=3), "{}", stderr(&out));
+        let written = scratch.read(&name);
+        assert!(!written.is_empty(), "{name} is empty");
+        assert!(
+            !written.contains('\u{1b}'),
+            "{name} contains ANSI escape sequences: {:?}",
+            &written[..written.len().min(120)]
+        );
+    }
+
+    // The terminal still gets its colour.
+    let terminal = run_in_colour(scratch.path(), &[".", "--project-analysis", "-q"]);
+    assert!(
+        stdout(&terminal).contains('\u{1b}'),
+        "terminal output lost its colour"
+    );
 }

@@ -703,3 +703,69 @@ fn item12_a_settings_key_does_not_reset_strict_mode() {
         "strict mode must survive an unrelated [settings] key"
     );
 }
+
+// ===========================================================================
+// Audit follow-up -- the `Unchecked Arithmetic` exemptions must rest on the
+// OPERANDS being validated, not on an unrelated conditional or a visibility
+// keyword. Both shapes below silently deleted genuine balance underflows.
+// ===========================================================================
+
+#[test]
+fn unchecked_underflow_survives_an_unrelated_guard_and_internal_visibility() {
+    let findings = scan("fix_unchecked_underflow_reported.sol");
+    let unchecked = titled(&findings, "Unchecked Arithmetic");
+    assert!(
+        unchecked.iter().any(|f| f.line == 12),
+        "`if (paused) revert();` constrains neither `balances[msg.sender]` nor `amount`, \
+         so the underflow below it must still be reported:\n{}",
+        summary(&findings)
+    );
+    assert!(
+        unchecked.iter().any(|f| f.line == 20),
+        "a contract's `internal` helper writes the contract's own storage and its callers \
+         are in this file; `internal` is not evidence that `amount` is bounded:\n{}",
+        summary(&findings)
+    );
+}
+
+#[test]
+fn unchecked_block_with_validated_operands_stays_suppressed() {
+    let findings = scan("fix_unchecked_operands_validated.sol");
+    assert!(
+        !has(&findings, "Unchecked Arithmetic"),
+        "`require(balance >= amount)` names both operands of `balance - amount`, and a \
+         `library`'s internal routine has no storage of its own -- neither is a finding:\n{}",
+        summary(&findings)
+    );
+}
+
+// ===========================================================================
+// Audit follow-up -- `authorize_upgrade_is_guarded`'s third argument names the
+// modifiers that are NEVER authorization. The layer-1 call site passed the
+// opposite set (`known_modifiers`), so every real guard name disqualified
+// itself and the suppression could never fire. Observable with --no-fp-filter.
+// ===========================================================================
+
+#[test]
+fn guarded_authorize_upgrade_is_credited_without_the_fp_filter() {
+    let raw = scan_raw(&fixture("fix_uups_guarded_hook.sol"), &["--no-fp-filter"]);
+    let findings = parse(&raw);
+    assert!(
+        !has(&findings, "Proxy Upgrade Function Detected"),
+        "`_authorizeUpgrade(address) internal override onlyOwner` is guarded by an \
+         inherited OZ modifier, so the upgrade path is not unprotected:\n{}",
+        summary(&findings)
+    );
+}
+
+#[test]
+fn empty_authorize_upgrade_is_still_reported_without_the_fp_filter() {
+    let raw = scan_raw(&fixture("fix_uups_open_hook.sol"), &["--no-fp-filter"]);
+    let findings = parse(&raw);
+    assert!(
+        has(&findings, "Proxy Upgrade Function Detected"),
+        "an EMPTY `_authorizeUpgrade` leaves the upgrade path open, however many \
+         `onlyOwner`s the rest of the file carries:\n{}",
+        summary(&findings)
+    );
+}

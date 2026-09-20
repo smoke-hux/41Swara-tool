@@ -2254,7 +2254,13 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
             // internal `_safeMint`/`_safeTransfer`. The former separate ERC-1155 rule was a
             // duplicate of this one (same category, same meaning, same lines), so its
             // `safeBatchTransferFrom` alternative is folded in here.
-            r"\.\s*safe(?:Transfer|BatchTransfer)From\s*\(|\b_safe(?:Mint|Transfer|BatchTransferFrom)\s*\(",
+            //
+            // `\s*\(` sitting directly after the alternation turned the intended
+            // `_safeTransfer` PREFIX into an exact name, so OpenZeppelin ERC1155's internal
+            // `_safeTransferFrom(...)` -- the very ERC-1155 vector folded in above -- never
+            // matched while `_safeBatchTransferFrom(` did. `From` is optional and `Batch` is
+            // a prefix of the same name, so spell the family out instead.
+            r"\.\s*safe(?:Transfer|BatchTransfer)From\s*\(|\b_safe(?:Mint|(?:Batch)?Transfer(?:From)?)\s*\(",
             "ERC721/ERC1155 Callback Reentrancy Risk".to_string(),
             "safeTransferFrom/_safeMint hand control to the recipient via onERC721Received / onERC1155Received before this function finishes - reentrancy vector ($1.43M Omni)".to_string(),
             "Use ReentrancyGuard or checks-effects-interactions pattern before safe transfers".to_string(),
@@ -2876,7 +2882,18 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
             // Top-level `|` made the second branch stand alone, matching any
             // `.balance == x` anywhere and rendering the first branch dead. Also
             // `[^)]*` could not reach past the `)` of `address(this).balance`.
-            r"(?:require|assert|if|while)\s*\([^;{}]*\.balance\s*==\s*\w+",
+            //
+            // Restricting the comparison to `require|assert|if|while(` then went too far.
+            // The two duplicate IncorrectEquality rules deleted above (see the comment by
+            // "State Variable Shadowing") also covered the bare forms
+            // `bool settled = address(this).balance == expectedTotal;` and
+            // `return address(this).balance == target;`, which are the same
+            // selfdestruct-forced-ETH bypass and were left reported by nothing. The second
+            // branch adds them: after a `return` or an assignment `=`, with no further `=`
+            // before the `.balance` so a comparison already covered by the first branch is
+            // not a separate start. Both branches live in ONE rule, so a line matching both
+            // is still reported once.
+            r"(?:require|assert|if|while)\s*\([^;{}]*\.balance\s*==\s*\w+|(?:\breturn\b|=)\s*[^;{}=]*\.balance\s*==\s*\w+",
             "Strict Balance Equality Check (SWC-132)".to_string(),
             "Using strict equality (==) for balance checks can be bypassed via selfdestruct"
                 .to_string(),
@@ -3948,11 +3965,28 @@ fn build_version_specific_rules(version: &CompilerVersion) -> Vec<VulnerabilityR
     // exactly ONE division -- and it is a mul-before-div, the recommended ordering. The real
     // compounding case is a second division AFTER the first (`a / b * c / d` or `a / b / c`),
     // where each truncation feeds the next.
+    //
+    // Two further corrections:
+    //   * `\w+/\w+/\w+` with no context also describes a PATH: the bare shape matched
+    //     `import "@openzeppelin/contracts/token/ERC20/IERC20.sol";` at
+    //     `contracts/token/ERC20` (strip_comments blanks comments but keeps string
+    //     literals, so import paths reach the rule). Every path segment is introduced by
+    //     `/`, `"`, `@` or `.`, never by an operator or whitespace, so requiring the first
+    //     operand to follow one of `= ( , + - *` or whitespace keeps arithmetic and drops
+    //     paths and URLs. Rust's regex crate has no lookbehind, so that leading character
+    //     is part of the match; only the line number is reported, so the wider span is
+    //     invisible in the output.
+    //   * the category was ArithmeticIssues, whose context filter drops every title that
+    //     does not mention "Unchecked Arithmetic"/"Fee-on-Transfer" on Solidity 0.8+ as an
+    //     overflow claim the compiler already checks. Truncation is not overflow and 0.8
+    //     does not check it, so this rule was silent on exactly the contracts it is for.
+    //     PrecisionLoss is the category that already carries the other integer-division
+    //     rules, and it dedups into the same math group.
     rules.push(
         VulnerabilityRule::new(
-            VulnerabilityCategory::ArithmeticIssues,
+            VulnerabilityCategory::PrecisionLoss,
             VulnerabilitySeverity::Medium,
-            r"\w+\s*/\s*\w+\s*(?:\*\s*\w+\s*)?/\s*\w+",
+            r"[=(,+\-*\s]\s*\w+\s*/\s*\w+\s*(?:\*\s*\w+\s*)?/\s*\w+",
             "Compounded Division Truncation".to_string(),
             "Two divisions in one expression: the first truncation is fed into the second, so the relative error compounds".to_string(),
             "Reorder so all multiplications happen first, or use a fixed-point library (mulDiv) that keeps the intermediate product at full width"
@@ -4135,31 +4169,23 @@ fn add_compiler_vulnerabilities(rules: &mut Vec<VulnerabilityRule>, version: &Co
 /// Add rules for attack patterns that span multiple Solidity versions
 /// (e.g., abi.encodePacked hash collisions, constructor confusion in 0.4.x).
 fn add_cross_version_attacks(rules: &mut Vec<VulnerabilityRule>, version: &CompilerVersion) {
-    // Hash collision attacks (all versions with abi.encodePacked).
+    // MOVED (regex could not express the shape): "Hash Collision Attack Risk".
     //
     // A packed encoding is ambiguous only where two ADJACENT DYNAMIC values meet:
     // `encodePacked("a","bc")` and `encodePacked("ab","c")` produce identical bytes. With
     // fixed-size operands (`address`, `uint256`, `bytes32`, ...) the field widths are known
-    // and no collision exists -- yet the old single-line pattern fired on any two-argument
-    // pack, including the canonical EIP-712 digest
-    // `keccak256(abi.encodePacked(bytes2(0x1901), domainSeparator, structHash))`.
+    // and no collision exists -- the canonical EIP-712 digest
+    // `keccak256(abi.encodePacked(bytes2(0x1901), domainSeparator, structHash))` is safe.
     //
-    // The evidence for "dynamic" lives in the enclosing function's parameter list, so this
-    // is now a bounded multiline rule: at least two `string`/`bytes`/array parameters,
-    // followed by the packed hash within the same function.
-    rules.push(
-        VulnerabilityRule::new(
-            VulnerabilityCategory::UnsafeExternalCalls,
-            VulnerabilitySeverity::Medium,
-            r"function\s+\w+\s*\([^)]*\b(?:string|bytes|\w+\[\])\s+(?:memory|calldata)\s+\w+[^)]*,[^)]*\b(?:string|bytes|\w+\[\])\s+(?:memory|calldata)\s+\w+[^)]*\)[\s\S]{0,400}?(?:keccak256|sha256)\s*\(\s*abi\.encodePacked\s*\(",
-            "Hash Collision Attack Risk".to_string(),
-            "This function takes two or more dynamically sized arguments and hashes them with abi.encodePacked: the packed bytes of (\"a\",\"bc\") and (\"ab\",\"c\") are identical, so one signature or commitment authorises both inputs"
-                .to_string(),
-            "Use abi.encode() (each field padded to 32 bytes), or hash each dynamic value separately before packing".to_string(),
-            true,
-        )
-        .unwrap(),
-    );
+    // The evidence for "dynamic" lives in the enclosing function's parameter list. As a
+    // `[\s\S]{0,400}?` multiline rule that binding was not enforced -- the two dynamic
+    // parameters and the `abi.encodePacked` were free to come from DIFFERENT functions --
+    // and a multiline finding is reported at the line its match STARTS on, i.e. the
+    // function signature instead of the hash. Both need brace matching and an argument
+    // walk, so the rule now lives in
+    // `AdvancedAnalyzer::detect_packed_hash_collision` (analyze_classic_patterns), which
+    // resolves the packed arguments against that same function's dynamic parameters and
+    // reports on the hash.
 
     // REMOVED: Duplicate and too broad - catches ANY mention of CREATE2 including
     // comments and imports. The specific create2 rule in main rules handles real issues.

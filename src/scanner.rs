@@ -336,8 +336,21 @@ static RE_SOLIDITY_08: Lazy<Regex> = Lazy::new(|| {
         .expect("invalid version regex")
 });
 static RE_STATE_MOD: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(\w+\s*=\s*[^=]|\w+\[[^\]]*\]\s*=|\+\+|--|\.\s*push\s*\(|delete\s+)")
-        .expect("invalid state mod regex")
+    // Compound assignment (`balances[msg.sender] += amount`) is the most common state
+    // write there is, and none of the other alternatives could match it: `\w+\s*=` stops
+    // at the `+`, and `\w+\[..\]\s*=` needs the `=` to follow the `]` directly. So a
+    // callback-capable call followed only by `credited[to] += amount;` counted as "no
+    // state change after the callback" and the finding was dropped -- the rule scored
+    // zero hits across the whole vulnerable corpus.
+    //
+    // The lvalue ends in either an identifier (`totalSupply`) or a `]`
+    // (`balances[msg.sender]`). Comparisons are not writes and stay out: the first
+    // character of `==`, `!=`, `<=` and `>=` is never one of these operators, and a lone
+    // `<`/`>` only qualifies as part of `<<=`/`>>=`.
+    Regex::new(
+        r"(\w+\s*=\s*[^=]|\w+\[[^\]]*\]\s*=|[\w\]]\s*(?:[+\-*/%|&^]|<<|>>)=|\+\+|--|\.\s*push\s*\(|delete\s+)",
+    )
+    .expect("invalid state mod regex")
 });
 static RE_NAMED_RETURN: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"returns\s*\([^)]*\b\w+\s+\w+[^)]*\)").expect("invalid named return regex")
@@ -2412,11 +2425,17 @@ impl ContractScanner {
                 // mere words "UUPSUpgradeable"/"TransparentUpgradeableProxy" anywhere --
                 // which excused an empty `_authorizeUpgrade(address) internal override {}`
                 // (the canonical UUPS bug) as long as the file was otherwise well guarded.
+                //
+                // The third argument is `non_authorizing`: the names that are NEVER
+                // evidence of authorization. Passing `known_modifiers` (the names that
+                // COUNT as access control) inverted it, so a resolved `onlyOwner` /
+                // `onlyRole` / `restricted` disqualified itself and a genuinely guarded
+                // hook was never credited.
                 if code_content.contains("_authorizeUpgrade")
                     && crate::false_positive_filter::authorize_upgrade_is_guarded(
                         local_index(scan_context, code_content),
                         line_idx + 1,
-                        &scan_context.known_modifiers,
+                        &scan_context.non_access_modifiers,
                     )
                 {
                     return false;

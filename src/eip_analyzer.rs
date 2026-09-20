@@ -589,12 +589,19 @@ impl EIPAnalyzer {
                 title: "Flash Loan Unchecked Callback Return".to_string(),
                 description: "Flash loan lender doesn't verify the callback return value, allowing attackers to abort repayment.".to_string(),
                 severity: VulnerabilitySeverity::High,
-                // The old pattern matched the CALL, so the ERC-3156 reference check itself --
+                // The pattern matches the CALL, so the ERC-3156 reference check itself --
                 // `require(receiver.onFlashLoan(...) == CALLBACK_SUCCESS)`, the very line this
-                // rule recommends -- was reported as "unchecked". Require the call to appear as
-                // a bare statement instead: no `require`/`if`/comparison and no assignment, the
-                // shape where the return value really is discarded.
-                pattern: Regex::new(r"(?m)^\s*(?:receiver|borrower)\.onFlashLoan\s*\(").unwrap(),
+                // rule recommends -- was reported as "unchecked". The call has to appear as a
+                // bare statement: no `require`/`if`/comparison, no assignment and no `return`,
+                // the shape where the return value really is discarded.
+                //
+                // An earlier attempt encoded that as `(?m)^\s*receiver\.onFlashLoan\s*\(`, but
+                // `(?m)^` re-anchors on every CONTINUATION line, so the canonical lender --
+                // which wraps `require(` across lines and starts the next one with the call --
+                // still matched. Whether the value is used is a property of the enclosing
+                // STATEMENT, not of the line, so it is decided in
+                // `flash_loan_callback_return_discarded` instead.
+                pattern: Regex::new(r"\b(?:receiver|borrower)\.onFlashLoan\s*\(").unwrap(),
                 recommendation: "Always verify onFlashLoan returns keccak256('ERC3156FlashBorrower.onFlashLoan').".to_string(),
                 cwe_id: Some("CWE-252".to_string()),
                 real_world_exploit: None,
@@ -808,6 +815,9 @@ impl EIPAnalyzer {
         if rule == "EIP1822-001" {
             return Self::authorize_upgrade_hook_is_unguarded(mat.as_str());
         }
+        if rule == "EIP3156-002" {
+            return Self::flash_loan_callback_return_discarded(code, mat);
+        }
         if !matches!(rule, "EIP4337-001" | "EIP4337-003" | "EIP1153-002") {
             return true;
         }
@@ -874,6 +884,31 @@ impl EIPAnalyzer {
             "EIP1153-002" => Self::has_uncleared_transient_lock(code, mat.start(), body),
             _ => true,
         }
+    }
+
+    /// Is the `onFlashLoan` return value actually thrown away?
+    ///
+    /// ERC-3156 requires the lender to compare the callback's return value with
+    /// `keccak256("ERC3156FlashBorrower.onFlashLoan")`, and the canonical lender writes that
+    /// check as a `require(...)` wrapped over several lines. Whether the value is used is a
+    /// property of the enclosing STATEMENT, so the statement is delimited here -- back to the
+    /// previous `;`/`{`/`}` and forward past the call's own parentheses to its terminating
+    /// `;` -- and the finding is kept only when nothing in it consumes the result.
+    fn flash_loan_callback_return_discarded(code: &str, mat: &regex::Match<'_>) -> bool {
+        let start = code[..mat.start()]
+            .rfind([';', '{', '}'])
+            .map_or(0, |idx| idx + 1);
+        let open = mat.end() - 1;
+        let Some(close) = closing_delimiter(code, open, b'(', b')') else {
+            return false;
+        };
+        let end = code[close..]
+            .find(';')
+            .map_or(code.len(), |idx| close + idx);
+        let statement = &code[start..end];
+        static CONSUMES_RESULT: Lazy<Regex> =
+            Lazy::new(|| Regex::new(r"\b(?:require|assert|if|while|return|revert)\b|=").unwrap());
+        !CONSUMES_RESULT.is_match(statement)
     }
 
     /// The UUPS rule matches `function _authorizeUpgrade(..) <anything> { .. }` over the

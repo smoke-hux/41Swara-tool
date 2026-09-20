@@ -489,13 +489,21 @@ impl AMMAnalyzer {
     /// a compound assignment, an `++`/`--`, a `delete`, or a single `=` that is not part of a
     /// comparison operator.
     fn has_state_changes(&self, body: &str) -> bool {
+        // `[^=]` after the single `=` also admits `>`, so a mapping arrow (`=>`) read as an
+        // assignment. It never is one, so the tail excludes it.
         static ASSIGN_RE: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"(?:\+=|-=|\*=|/=|\|=|&=|\^=|\+\+|--|\bdelete\s+\w|[^=!<>+\-*/|&^]=[^=])")
+            Regex::new(r"(?:\+=|-=|\*=|/=|\|=|&=|\^=|\+\+|--|\bdelete\s+\w|[^=!<>+\-*/|&^]=[^=>])")
                 .unwrap()
         });
         body.lines().any(|line| {
             let trimmed = line.trim_start();
             if trimmed.starts_with("//") || trimmed.starts_with('*') {
+                return false;
+            }
+            // A loop header's `uint256 i = 0` and `i++` are its counter, not state -- the
+            // same exclusion `scanner.rs` applies in its own state-write lookahead. Only the
+            // header is skipped, so a loop BODY that writes state still counts.
+            if trimmed.starts_with("for (") || trimmed.starts_with("for(") {
                 return false;
             }
             // A local declaration is not a state write.
