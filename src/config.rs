@@ -198,6 +198,9 @@ impl CustomRule {
         let severity = parse_severity(&self.severity).unwrap_or(VulnerabilitySeverity::Medium);
 
         Ok(VulnerabilityRule {
+            // No catalogue position: custom rules come from the user's TOML, not from
+            // `create_vulnerability_rules`, so the liveness sweep never asks about them.
+            id: None,
             category: VulnerabilityCategory::LogicError,
             severity,
             pattern,

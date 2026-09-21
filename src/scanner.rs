@@ -377,7 +377,6 @@ static RE_CALLER_VS_ZERO: Lazy<Regex> = Lazy::new(|| {
 const SECP256K1_HALF_ORDER: &str =
     "7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0";
 
-/// The declaration of a token's own callback-capable entrypoint, as opposed to a call.
 /// The three role mutators that ARE the OpenZeppelin AccessControl surface, as opposed to
 /// an application function that happens to assign a role.
 static RE_ACCESS_CONTROL_PRIMITIVE: Lazy<Regex> = Lazy::new(|| {
@@ -401,6 +400,7 @@ static RE_INDEXED_WRITE_TARGET: Lazy<Regex> = Lazy::new(|| {
 /// to prevent.
 const CALLBACK_NAMES: &str =
     r"(?:safeTransferFrom|safeBatchTransferFrom|_safe(?:Mint|(?:Batch)?Transfer(?:From)?))";
+/// The declaration of a token's own callback-capable entrypoint, as opposed to a call.
 static RE_CALLBACK_DECLARATION: Lazy<Regex> = Lazy::new(|| {
     Regex::new(&format!(r"\bfunction\s+{CALLBACK_NAMES}\s*\("))
         .expect("invalid callback declaration regex")
@@ -1941,7 +1941,7 @@ impl ContractScanner {
                     let (context_before, context_after) =
                         Vulnerability::extract_context(content, *line_number, 2);
 
-                    let vulnerability = Vulnerability::new(
+                    let mut vulnerability = Vulnerability::new(
                         rule.severity.clone(),
                         rule.category.clone(),
                         rule.title.clone(),
@@ -1951,6 +1951,9 @@ impl ContractScanner {
                         rule.recommendation.clone(),
                     )
                     .with_context(context_before, context_after);
+                    // Provenance for the rule-liveness sweep: which catalogue rule this
+                    // finding came from, which its title alone cannot say.
+                    vulnerability.rule_id = rule.id.clone();
 
                     vulnerabilities.push(vulnerability);
                 }
@@ -3135,6 +3138,10 @@ impl ContractScanner {
                 vulnerability = vulnerability.with_end_line(end_line_number);
             }
 
+            // Provenance for the rule-liveness sweep: which catalogue rule this finding
+            // came from, which its title alone cannot say.
+            vulnerability.rule_id = rule.id.clone();
+
             vulnerabilities.push(vulnerability);
         }
 
@@ -3356,9 +3363,11 @@ mod line_prefilter_tests {
 #[cfg(test)]
 mod rule_liveness_tests {
     use crate::parser::CompilerVersion;
-    use crate::vulnerabilities::{create_version_specific_rules, create_vulnerability_rules};
+    use crate::vulnerabilities::{
+        create_version_specific_rules, create_vulnerability_rules, RuleId,
+    };
     use rayon::prelude::*;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, HashSet};
     use std::path::PathBuf;
 
     /// Directories walked (recursively) for the liveness sweep. Everything Solidity that
@@ -3438,8 +3447,9 @@ mod rule_liveness_tests {
         ),
         (
             "Role Admin Hierarchy Setup",
-            "Medium presence-only note on a `_setRoleAdmin` line; role-definition lines are \
-             suppressed as false-positive noise by the RBAC filter",
+            "Medium presence-only note on a `_setRoleAdmin` line; the rule itself fires, but \
+             the one corpus file carrying the shape also reports `Constructor Role Assignment \
+             to Deployer`, which dedups this away",
         ),
         (
             "Single-Step Ownership Transfer",
@@ -3638,6 +3648,10 @@ mod rule_liveness_tests {
         /// Which rule sets declare this title: `base`, or the compiler versions whose
         /// version-specific set contains it.
         gates: Vec<&'static str>,
+        /// Every catalogue position declaring this title -- one per entry in `gates`. The
+        /// title is alive if ANY of them fired, which is what `gates` has always meant:
+        /// a rule gated to 0.4 is not dead because the 0.8 corpus cannot reach it.
+        ids: Vec<RuleId>,
         category: String,
         multiline: bool,
         pattern: String,
@@ -3683,60 +3697,129 @@ mod rule_liveness_tests {
                 Some(v) => create_version_specific_rules(&v),
             };
             for rule in rules {
-                declared
+                let entry = declared
                     .entry(rule.title.clone())
                     .or_insert_with(|| DeclaredRule {
                         gates: Vec::new(),
+                        ids: Vec::new(),
                         category: format!("{:?}", rule.category),
                         multiline: rule.multiline,
                         pattern: rule.pattern.as_str().to_string(),
-                    })
-                    .gates
-                    .push(gate);
+                    });
+                entry.gates.push(gate);
+                // Stamped by the catalogue builders; absent only for custom TOML rules,
+                // which no catalogue declares and this sweep therefore never asks about.
+                if let Some(id) = rule.id.clone() {
+                    entry.ids.push(id);
+                }
             }
         }
         declared
     }
 
-    /// A reported title is not always a rule title verbatim. An analyzer layer can prefix
-    /// a bracketed tag (`[EIP-3156] `, `[Threat Model] `, `[Slither] `), and some findings
-    /// append the contract or function they were found in after a colon
-    /// (`Unprotected Critical Function: withdraw`). Both forms are recorded so that a rule
-    /// is not reported dead over its own decoration — without this, the first run of this
-    /// sweep produced 18 phantom dead rules, all of them prefixes.
-    fn emitted_forms(title: &str) -> Vec<String> {
-        let body = match title.strip_prefix('[') {
-            Some(rest) => match rest.split_once("] ") {
-                Some((_, body)) => body,
-                None => title,
-            },
-            None => title,
+    /// The two properties the whole sweep now rests on, neither of which the sweep itself
+    /// can notice losing.
+    ///
+    /// **Distinct.** Every catalogue position must stamp a different id. A stamp that
+    /// collapsed positions together — a constant, a truncated key — would not fail
+    /// anything: the first rule that fires would mark every rule sharing its id alive, and
+    /// the sweep would go quietly green while guarding nothing.
+    ///
+    /// **Stable.** `declared_rules` builds the catalogue here; the scanner built its own
+    /// copy at process start. The ids only line up because both builders are documented to
+    /// produce the same rules in the same order. If one became order-dependent — a
+    /// conditionally included rule, a parallel build that collected out of order — the two
+    /// would stamp the same rule differently and the sweep would credit and condemn rules
+    /// at random.
+    #[test]
+    fn catalogue_ids_are_distinct_and_stable_across_builds() {
+        let sets = [
+            None,
+            Some(CompilerVersion::V04),
+            Some(CompilerVersion::V05),
+            Some(CompilerVersion::V06),
+            Some(CompilerVersion::V07),
+            Some(CompilerVersion::V08),
+        ];
+        let build = |version: &Option<CompilerVersion>| -> Vec<(RuleId, String)> {
+            let rules = match version {
+                None => create_vulnerability_rules(),
+                Some(v) => create_version_specific_rules(v),
+            };
+            rules
+                .into_iter()
+                .map(|rule| {
+                    let id = rule.id.clone().unwrap_or_else(|| {
+                        panic!(
+                            "catalogue rule {:?} came back unstamped -- \
+                             `stamp_catalogue_ids` no longer covers every rule it returns",
+                            rule.title,
+                        )
+                    });
+                    (id, rule.title)
+                })
+                .collect()
         };
-        let mut forms = vec![body.to_string()];
-        if let Some((head, _tail)) = body.split_once(": ") {
-            forms.push(head.to_string());
+
+        for version in &sets {
+            let first = build(version);
+            assert!(
+                !first.is_empty(),
+                "catalogue for {version:?} is empty -- this test is measuring nothing",
+            );
+
+            let unique: HashSet<&RuleId> = first.iter().map(|(id, _)| id).collect();
+            assert_eq!(
+                unique.len(),
+                first.len(),
+                "catalogue for {version:?} stamps {} rules with only {} distinct ids. \
+                 Rules sharing an id vouch for each other: one of them firing marks all of \
+                 them alive, and the liveness sweep stops guarding any of them.",
+                first.len(),
+                unique.len(),
+            );
+
+            let second = build(version);
+            assert_eq!(
+                first, second,
+                "catalogue for {version:?} built two different orders in one process. \
+                 The liveness sweep and the scanner each build their own copy and compare \
+                 ids across them, so an order that is not reproducible makes every \
+                 liveness verdict arbitrary.",
+            );
         }
-        forms
     }
 
-    /// Every finding title the scanner emits over the fixture corpus, in its default
-    /// configuration — the full pipeline, so a rule suppressed by a filter or merged away
-    /// by deduplication counts as not firing, which is the point.
-    fn emitted_titles(files: &[PathBuf]) -> BTreeSet<String> {
+    /// Every catalogue rule that produced a finding SURVIVING the whole pipeline, over the
+    /// fixture corpus, in the scanner's default configuration — so a rule whose match a
+    /// filter suppresses or a dedup group merges away does not count as firing, which is
+    /// the point: such a rule reaches no user.
+    ///
+    /// Keyed by `RuleId` rather than by title, because titles are not unique across
+    /// subsystems. `Unchecked Low-Level Call` and `Flash Loan Price Manipulation Vector`
+    /// are each declared in `vulnerabilities.rs` AND emitted independently by
+    /// `advanced_analysis.rs`; while this was keyed on the title string, either regex rule
+    /// could have been broken without the sweep noticing, because the analyzer's
+    /// same-named finding kept answering for it. Keying on the identity the finding
+    /// actually carries also makes title decoration irrelevant — a `[EIP-3156] ` prefix or
+    /// a `: withdraw` suffix applied downstream no longer has to be parsed back off.
+    fn fired_rule_ids(files: &[PathBuf]) -> HashSet<RuleId> {
         let scanner = super::ContractScanner::with_config(false, super::ScannerConfig::default());
         files
             .par_iter()
             .map(|path| {
-                let mut titles = BTreeSet::new();
+                let mut ids = HashSet::new();
                 if let Ok(result) = scanner.scan_file(path) {
                     for vuln in &result.vulnerabilities {
-                        titles.extend(emitted_forms(&vuln.title));
+                        if let Some(id) = vuln.rule_id.as_ref() {
+                            ids.insert(id.clone());
+                        }
                     }
                 }
-                titles
+                ids
             })
-            .reduce(BTreeSet::new, |mut acc, titles| {
-                acc.extend(titles);
+            .reduce(HashSet::new, |mut acc, ids| {
+                acc.extend(ids);
                 acc
             })
     }
@@ -3799,7 +3882,9 @@ mod rule_liveness_tests {
             declared.len(),
         );
 
-        let fired = emitted_titles(&files);
+        let fired = fired_rule_ids(&files);
+        // A title is alive if any catalogue position declaring it fired.
+        let is_alive = |rule: &DeclaredRule| rule.ids.iter().any(|id| fired.contains(id));
         let allowlisted: BTreeMap<&str, &str> = UNEXERCISED_RULES.iter().copied().collect();
         assert_eq!(
             allowlisted.len(),
@@ -3820,14 +3905,15 @@ mod rule_liveness_tests {
         let revived: Vec<&str> = allowlisted
             .keys()
             .copied()
-            .filter(|title| fired.contains(*title))
+            .filter(|title| declared.get(*title).is_some_and(&is_alive))
             .collect();
 
         // Direction 3: the one this test exists for -- a declared rule that fired on
         // nothing and nobody has signed off on it.
         let dead: Vec<&String> = declared
-            .keys()
-            .filter(|title| !fired.contains(*title) && !allowlisted.contains_key(title.as_str()))
+            .iter()
+            .filter(|(title, rule)| !is_alive(rule) && !allowlisted.contains_key(title.as_str()))
+            .map(|(title, _)| title)
             .collect();
 
         if stale.is_empty() && revived.is_empty() && dead.is_empty() {
@@ -3839,7 +3925,7 @@ mod rule_liveness_tests {
             "\nRule liveness sweep over {} Solidity fixtures: {} rules declared, {} fired.\n",
             files.len(),
             declared.len(),
-            declared.keys().filter(|t| fired.contains(*t)).count(),
+            declared.values().filter(|rule| is_alive(rule)).count(),
         ));
 
         if !dead.is_empty() {

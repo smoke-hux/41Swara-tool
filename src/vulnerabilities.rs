@@ -92,6 +92,22 @@ pub struct Vulnerability {
     /// Attack path narrative describing how this vulnerability could be exploited.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attack_path: Option<String>,
+    /// The catalogue rule that produced this finding, when a catalogue rule did.
+    ///
+    /// `None` for findings built by the analyzer layers -- `advanced_analysis`, the EIP
+    /// analyzer, `detections_2026`, the DeFi analyzers -- which do not come from the regex
+    /// catalogue at all. The rule-liveness sweep uses this to attribute a surviving finding
+    /// to the exact rule that produced it. Matching on the title string instead let an
+    /// analyzer finding keep an identically-titled catalogue rule looking alive: both
+    /// `Unchecked Low-Level Call` and `Flash Loan Price Manipulation Vector` are declared in
+    /// this file AND emitted independently by `advanced_analysis`, so either regex rule
+    /// could have died silently while the sweep stayed green.
+    ///
+    /// `#[serde(skip)]` deliberately: provenance is an in-process detail, and serializing it
+    /// would change both the JSON report format and the cache schema for what is only ever
+    /// read by a test.
+    #[serde(skip)]
+    pub rule_id: Option<RuleId>,
 }
 
 /// Qualitative confidence that a detected finding is a true positive.
@@ -161,6 +177,7 @@ impl Vulnerability {
             cvss_vector: None,
             exploit_references: Vec::new(),
             attack_path: None,
+            rule_id: None,
         }
     }
 
@@ -1376,6 +1393,46 @@ pub struct VulnerabilityRule {
     /// If `true`, the pattern is applied to the full file content (dotall mode).
     /// If `false`, the pattern is applied line-by-line.
     pub multiline: bool,
+    /// Where this rule sits in the catalogue that declared it, stamped by
+    /// [`create_vulnerability_rules`] / [`create_version_specific_rules`] once the set is
+    /// built. `None` for custom rules loaded from a TOML config, which are appended to the
+    /// scanner's rule list but are not part of any catalogue.
+    pub id: Option<RuleId>,
+}
+
+/// Which catalogue a rule was declared in.
+///
+/// The two sets are built separately and a title may appear in both, so a position is only
+/// meaningful together with the set it indexes into.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RuleGate {
+    /// The version-independent set from [`create_vulnerability_rules`].
+    Base,
+    /// The set [`create_version_specific_rules`] builds for one compiler generation.
+    Version(CompilerVersion),
+}
+
+/// A rule's identity: its index into the catalogue named by `gate`.
+///
+/// Stable for a given build because both catalogue builders are documented to produce the
+/// same rules in the same order on every call (`deferred_compile::build_rules` parallelises
+/// only the regex compilation, not the ordering).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RuleId {
+    /// The catalogue this index refers to.
+    pub gate: RuleGate,
+    /// Position within that catalogue.
+    pub index: usize,
+}
+
+/// Stamp each rule with its position in the catalogue being built.
+fn stamp_catalogue_ids(rules: &mut [VulnerabilityRule], gate: RuleGate) {
+    for (index, rule) in rules.iter_mut().enumerate() {
+        rule.id = Some(RuleId {
+            gate: gate.clone(),
+            index,
+        });
+    }
 }
 
 impl VulnerabilityRule {
@@ -1406,6 +1463,7 @@ impl VulnerabilityRule {
             description,
             recommendation,
             multiline,
+            id: None,
         })
     }
 }
@@ -1438,7 +1496,9 @@ impl VulnerabilityRule {
 /// `// REMOVED:` comments explaining why.
 pub fn create_vulnerability_rules() -> Vec<VulnerabilityRule> {
     // Same rules, same order; the regexes are compiled on several threads at once.
-    deferred_compile::build_rules(build_vulnerability_rules)
+    let mut rules = deferred_compile::build_rules(build_vulnerability_rules);
+    stamp_catalogue_ids(&mut rules, RuleGate::Base);
+    rules
 }
 
 /// Rule definitions for [`create_vulnerability_rules`].
@@ -1595,17 +1655,21 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
 
         // Typos in function/event names (common ones).
         //
-        // Word-boundaried. As a bare substring alternation the CORRECTLY spelled
-        // `Deposited` matched the `Deposite` entry, so `event Deposited(...)` and every
+        // Only `Deposite` carries a trailing `\b`. As a bare substring alternation it
+        // matched the CORRECTLY spelled `Deposited`, so `event Deposited(...)` and every
         // `emit Deposited(...)` beside it were reported as typos -- two Mediums for
-        // spelling a word right. `recieve`/`transfered`/`Withdrawl` are equally prefixes of
-        // nothing, but `Deposite` is a prefix of a word almost every token contract uses.
-        // `\b` on both ends keeps each entry matching the misspelling and not a longer
-        // identifier that merely contains it.
+        // spelling a word right. `Deposite` is the ONLY entry that is a prefix of a
+        // correctly spelled word, so it is the only one that needs the boundary.
+        //
+        // The other entries stay bare deliberately, and there is no leading `\b`. They are
+        // misspellings whatever surrounds them, and they are usually embedded:
+        // `recievedTotal`, `transferedAmount` and `recieveEther` are all typos a trailing
+        // `\b` would silently drop, and `_recieve` / `_transferedAmount` -- the ordinary
+        // spelling of a private Solidity member -- are what a leading one would drop.
         VulnerabilityRule::new(
             VulnerabilityCategory::NamingConventions,
             VulnerabilitySeverity::Medium,
-            r"\b(?:raffleStarttime|kaccak256|prizeZPool|totalFEees|tokenIdRarity|SetNet|recieve|occured|transfered|Withdrawl|Deposite)\b",
+            r"(?:raffleStarttime|kaccak256|prizeZPool|totalFEees|tokenIdRarity|SetNet|recieve|occured|transfered|Withdrawl|Deposite\b)",
             "Potential Typo in Code".to_string(),
             "Suspected typo in variable, event, or function name that could indicate a bug".to_string(),
             "Review for typos and correct any spelling mistakes that could cause bugs".to_string(),
@@ -3694,7 +3758,9 @@ impl VulnerabilityCategory {
 /// additional known compiler bug checks, and cross-version attack patterns are added.
 pub fn create_version_specific_rules(version: &CompilerVersion) -> Vec<VulnerabilityRule> {
     // Same rules, same order; the regexes are compiled on several threads at once.
-    deferred_compile::build_rules(|| build_version_specific_rules(version))
+    let mut rules = deferred_compile::build_rules(|| build_version_specific_rules(version));
+    stamp_catalogue_ids(&mut rules, RuleGate::Version(version.clone()));
+    rules
 }
 
 /// Rule definitions for [`create_version_specific_rules`].

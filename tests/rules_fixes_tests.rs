@@ -1498,7 +1498,7 @@ fn pre08_transfer_gas_rule_is_not_registered_on_0_7() {
 
 /// The typo list matched by bare substring, so the CORRECTLY spelled `Deposited` hit the
 /// `Deposite` entry: `event Deposited(..)` and every `emit Deposited(..)` beside it were
-/// reported as typos. Word boundaries keep each entry on its own misspelling.
+/// reported as typos. A trailing boundary on `Deposite` keeps it on its own misspelling.
 #[test]
 fn rev_typo_rule_spares_correctly_spelled_identifiers() {
     let rows = scan("rev_typo_correct_spelling.sol");
@@ -1511,6 +1511,30 @@ fn rev_typo_rule_spares_correctly_spelled_identifiers() {
         lines,
         vec![10],
         "only `recieve` is a typo; `Deposited` is the word spelled right:\n{}",
+        describe(&rows)
+    );
+}
+
+/// The other half of that fix. `Deposite` is the only entry that is a prefix of a
+/// correctly spelled word, so it is the only one that needed a boundary; putting one on
+/// BOTH ends of the whole alternation dropped every misspelling that sits inside a longer
+/// identifier. All six lines below matched before that change and must match again —
+/// `recievedTotal` and `recieveEther` are what a trailing boundary loses,
+/// `_transferedAmount` is what a leading one loses — while `Deposited` stays quiet.
+#[test]
+fn rev_typo_rule_still_reports_misspellings_inside_identifiers() {
+    let rows = scan("rev_typo_embedded_misspellings.sol");
+    let mut lines: Vec<u64> = rows
+        .iter()
+        .filter(|(_, _, title, _)| title.contains("Potential Typo in Code"))
+        .map(|(_, _, _, line)| *line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        vec![8, 9, 11, 13, 14, 18, 19],
+        "every misspelling must be reported wherever it sits in the identifier, and the \
+         correctly spelled `Deposited` on lines 22 and 25 must not be:\n{}",
         describe(&rows)
     );
 }

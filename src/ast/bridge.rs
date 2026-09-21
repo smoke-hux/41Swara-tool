@@ -65,6 +65,8 @@ impl ASTAnalysisBridge {
                 for (call_line, write_line) in reentrancy_patterns {
                     let snippet = get_line_content(&lines, call_line);
                     findings.push(Vulnerability {
+                        // Structural CFG analysis, not a catalogue regex rule.
+                        rule_id: None,
                         severity: VulnerabilitySeverity::High,
                         category: VulnerabilityCategory::Reentrancy,
                         title: "CFG-Confirmed: State Change After External Call".to_string(),
@@ -153,6 +155,8 @@ impl ASTAnalysisBridge {
         let snippet = get_line_content(lines, result.sink_line);
 
         Some(Vulnerability {
+            // Taint analysis, not a catalogue regex rule.
+            rule_id: None,
             severity,
             category,
             title,

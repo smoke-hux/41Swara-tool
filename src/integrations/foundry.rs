@@ -872,6 +872,7 @@ mod tests {
 
     fn vuln(category: VulnerabilityCategory, title: &str, snippet: &str) -> Vulnerability {
         Vulnerability {
+            rule_id: None,
             severity: VulnerabilitySeverity::High,
             category,
             title: title.to_string(),

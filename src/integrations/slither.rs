@@ -430,6 +430,8 @@ impl SlitherIntegration {
         let swc_id = category.get_swc_id();
         let confidence = self.score_to_confidence(confidence_score);
         Vulnerability {
+            // Imported from Slither, not produced by a catalogue rule.
+            rule_id: None,
             title: format!("[Slither] {}", slither.check),
             description: slither.description.clone(),
             severity,
@@ -494,6 +496,7 @@ mod tests {
 
     fn swara_reentrancy(line: usize) -> Vulnerability {
         Vulnerability {
+            rule_id: None,
             severity: VulnerabilitySeverity::High,
             category: VulnerabilityCategory::Reentrancy,
             title: "Reentrancy in withdraw".to_string(),
