@@ -1037,3 +1037,60 @@ fn rev_safemath_actually_used_still_suppresses_arithmetic() {
         summary(&findings)
     );
 }
+
+// ===========================================================================
+// Review of 5626228..3f8b273 -- exclusions that excused more than they proved.
+// ===========================================================================
+
+/// The StorageDoSAttacks memory-local exclusion accepted any `memory` line that MENTIONED
+/// the write target, so a storage-to-memory copy excused a write to the storage mapping it
+/// copied from. It also read `==` as a write, and ran on the category's two rules that do
+/// not key on an indexed write at all.
+#[test]
+fn rev_storage_dos_is_not_excused_by_a_memory_mention() {
+    let findings = scan("rev_storage_dos_memory_mention.sol");
+    let lines =
+        |title: &str| -> Vec<u64> { titled(&findings, title).iter().map(|f| f.line).collect() };
+    assert_eq!(
+        lines("Potential Storage DoS via Incremental Mapping"),
+        vec![28],
+        "`Proposal memory p = proposals[id];` copies FROM storage; it does not make \
+         `proposals` a memory local:\n{}",
+        summary(&findings)
+    );
+    let mut loops = lines("Storage Operations in Loops");
+    loops.sort_unstable();
+    assert_eq!(
+        loops,
+        vec![33, 43],
+        "`Info memory x = infos[..]` is a copy, and `seen[ids[i]] == 0` is a comparison, \
+         not the write -- both loops write a storage mapping:\n{}",
+        summary(&findings)
+    );
+    assert_eq!(
+        lines("Unbounded Array Push DoS"),
+        vec![51],
+        "a later memory scratch write says nothing about `players.push(msg.sender)`:\n{}",
+        summary(&findings)
+    );
+}
+
+/// Both `unchecked` shortcuts excused a whole block on the strength of one statement in
+/// it: a shared operand with ANY earlier checked addition, and a `+= 1` sitting beside a
+/// plain-assignment multiplication.
+#[test]
+fn rev_unchecked_shortcuts_do_not_excuse_a_multiplication() {
+    let findings = scan("rev_unchecked_excuse_scope.sol");
+    let mut lines: Vec<u64> = titled(&findings, "Unchecked Arithmetic")
+        .iter()
+        .map(|f| f.line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        vec![18, 25],
+        "`amount + FEE` does not bound `amount * multiplier`, and `count += 1` does not \
+         excuse `total = price * qty`:\n{}",
+        summary(&findings)
+    );
+}

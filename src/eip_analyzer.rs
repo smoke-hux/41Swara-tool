@@ -932,13 +932,14 @@ impl EIPAnalyzer {
             Lazy::new(|| Regex::new(r"\becrecover\s*\(|\brecover\s*\(|\btryRecover\s*\(").unwrap());
         // Any write that ADVANCES a nonce: `nonces[owner]++`, `++_nonces[owner]`, a bare
         // `nonce++` on a local copy that is written back, `nonces[owner] += 1`,
-        // `nonces[owner] = current + 1`, or OpenZeppelin's `_useNonce(owner)`. A plain
+        // `nonces[owner] = current + 1`, OpenZeppelin's `_useNonce(owner)`, or the OZ 3.x
+        // `Counters` form `_nonces[owner].increment()` (draft-ERC20Permit). A plain
         // assignment is only accepted when the target is INDEXED (`nonces[owner] = ..`):
         // `uint256 nonce = nonces[owner];` merely reads the value into the digest, which
         // is exactly the replayable shape this rule is looking for.
         static CONSUMES_NONCE: Lazy<Regex> = Lazy::new(|| {
             Regex::new(
-                r"(?i)_?use_?nonce\s*\(|\+\+\s*_?nonces?\b|\b_?nonces?\s*(?:\[[^\]]*\])?\s*\+\+|\b_?nonces?\s*\[[^\]]*\]\s*(?:\+=|=[^=])",
+                r"(?i)_?use_?nonce\s*\(|\+\+\s*_?nonces?\b|\b_?nonces?\s*(?:\[[^\]]*\])?\s*\+\+|\b_?nonces?\s*\[[^\]]*\]\s*(?:\+=|=[^=])|\b_?nonces?\s*(?:\[[^\]]*\])?\s*\.\s*increment\s*\(",
             )
             .unwrap()
         });

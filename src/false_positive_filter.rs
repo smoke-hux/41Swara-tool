@@ -1804,42 +1804,62 @@ impl FalsePositiveFilter {
         // widenings below are both arguments about addition only.
         let subtracts = re!(r"-=|--|\w\s*-\s*\w").is_match(&block);
 
-        // (1) Every compound assignment in the block adds a bare integer literal, and none
+        // Both widenings below excuse SPECIFIC statements. Whatever arithmetic is left in
+        // the block once those are cut out must be none at all, or the excuse covers
+        // less than the block does: `unchecked { total = price * qty; count += 1; }` has a
+        // harmless `+= 1` and a genuine multiplication overflow beside it.
+        let code: String = block
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let arithmetic_left = |excused: &Regex| {
+            let rest = excused.replace_all(&code, ";");
+            re!(r"\+\+")
+                .replace_all(&rest, "")
+                .contains(['+', '-', '*', '/', '%'])
+                || rest.contains("<<")
+        };
+
+        // (1) Every piece of arithmetic in the block adds a bare integer literal, and none
         // subtracts: `unchecked { _balances[to] += 1; }` (OpenZeppelin ERC721 `_mint`)
         // needs 2**256 executions to wrap, so no reachable input overflows it. There is no
         // guard to find because none is needed.
-        let assign = re!(r"(\+=|-=|\*=|/=)\s*([^;]+);");
-        let mut saw_assignment = false;
-        let adds_literals_only = assign.captures_iter(&block).all(|c| {
-            saw_assignment = true;
-            c.get(1).map(|m| m.as_str()) == Some("+=")
-                && c.get(2)
-                    .is_some_and(|m| m.as_str().trim().chars().all(|ch| ch.is_ascii_digit()))
-        });
-        if saw_assignment && adds_literals_only && !subtracts {
+        let literal_add = re!(r"\+=\s*\d+\s*;");
+        if !subtracts && literal_add.is_match(&code) && !arithmetic_left(literal_add) {
             return true;
         }
 
-        // (2) The "checked above" invariant: a CHECKED arithmetic statement earlier in the
-        // same function that shares an operand with the block. OpenZeppelin writes
-        // `_totalSupply += amount;` and then `unchecked { _balances[account] += amount; }`
-        // -- if the total did not overflow, the part cannot either. This argument holds for
-        // ADDITION ONLY: a preceding checked add proves nothing about an unchecked
-        // subtraction, so `total += amount;` before `unchecked { bal[u] -= amount; }` stays
-        // reported.
-        let checked_arithmetic = re!(r"\+=|\w\s*\+\s*\w");
+        // (2) The "checked above" invariant: OpenZeppelin writes `_totalSupply += amount;`
+        // and then `unchecked { _balances[account] += amount; }` -- if the accumulator did
+        // not overflow on `amount`, a part of it cannot either. That argument is about an
+        // ACCUMULATION of the same quantity, so it is accepted only when every statement
+        // in the block is `x += <rhs>;` and each `<rhs>` was itself added, checked, by an
+        // earlier `+= <rhs>` in the function. A merely shared operand -- `fee = amount +
+        // FEE;` ahead of `unchecked { s += amount * multiplier; }` -- proves nothing, and
+        // a preceding checked add proves nothing about an unchecked subtraction either.
+        let compound_add = re!(r"\+=\s*([^;]+?)\s*;");
+        let earlier: Vec<&str> = ctx
+            .index
+            .lines
+            .iter()
+            .take(line.saturating_sub(1))
+            .skip(callable.start.saturating_sub(1))
+            .map(String::as_str)
+            .filter(|text| !text.contains("unchecked"))
+            .collect();
+        let rhs_accumulated_above = |rhs: &str| {
+            let pattern = format!(r"\+=\s*{}\s*;", regex::escape(rhs));
+            Regex::new(&pattern).is_ok_and(|re| earlier.iter().any(|text| re.is_match(text)))
+        };
+        let mut adds = compound_add
+            .captures_iter(&code)
+            .filter_map(|c| c.get(1).map(|m| m.as_str()))
+            .peekable();
         if !subtracts
-            && ctx
-                .index
-                .lines
-                .iter()
-                .take(line.saturating_sub(1))
-                .skip(callable.start.saturating_sub(1))
-                .any(|text| {
-                    !text.contains("unchecked")
-                        && checked_arithmetic.is_match(text)
-                        && Self::operand_names(text).intersection(&operands).count() >= 1
-                })
+            && adds.peek().is_some()
+            && adds.all(rhs_accumulated_above)
+            && !arithmetic_left(compound_add)
         {
             return true;
         }

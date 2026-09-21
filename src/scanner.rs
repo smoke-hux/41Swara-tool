@@ -388,7 +388,7 @@ static RE_ACCESS_CONTROL_PRIMITIVE: Lazy<Regex> = Lazy::new(|| {
 /// same target they matched, rather than the first bracket on the line (a loop header's
 /// `i < a[0]` would otherwise win).
 static RE_INDEXED_WRITE_TARGET: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(\w+)\s*\[\s*(?:\+\+\w+|\w+\s*\[[^\]]*\])\s*\]\s*[+-]?=")
+    Regex::new(r"(\w+)\s*\[\s*(?:\+\+\w+|\w+\s*\[[^\]]*\])\s*\]\s*[+-]?=\s*[^=\s]")
         .expect("invalid indexed write target regex")
 });
 /// The callback-capable names, spelled EXACTLY as the "ERC721/ERC1155 Callback Reentrancy
@@ -2032,6 +2032,18 @@ impl ContractScanner {
             }
 
             VulnerabilityCategory::StorageDoSAttacks => {
+                // Only the two indexed-write rules are argued below. "Unbounded Array Push
+                // DoS" and "Submission Function Without Rate Limiting" share the category
+                // but key on `.push(msg.sender)` / a `submit*` counter, so the first
+                // indexed write further down the function says nothing about them -- an
+                // unrelated `tmp[ids[i]] = ..` into a memory scratch array must not drop a
+                // finding about a storage `players.push(msg.sender)`.
+                let title = rule_title.unwrap_or("");
+                if !title.contains("Incremental Mapping")
+                    && !title.contains("Storage Operations in Loops")
+                {
+                    return true;
+                }
                 // Both rules in this category key on an INDEXED WRITE -- `a[++n] = v` and
                 // `a[b[i]] = v` -- and a local `memory` array satisfies either exactly as
                 // well as a storage mapping does. Neither pattern can carry that evidence
@@ -2070,11 +2082,15 @@ impl ContractScanner {
                     // A `memory` declaration of that same name anywhere in the function --
                     // a local OR a parameter, since `f(uint256[] memory ids)` makes
                     // `ids[i] = v` a memory write just the same.
-                    let is_memory_local = lines[fn_start..fn_end].iter().any(|(_, l)| {
-                        l.contains("memory")
-                            && l.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-                                .any(|tok| tok == target)
-                    });
+                    // It has to be a DECLARATION -- `memory` immediately followed by the
+                    // name. A line that merely mentions both, such as the storage-to-memory
+                    // copy `Proposal memory p = proposals[id];`, says nothing about
+                    // `proposals` itself and used to excuse a genuine storage write to it.
+                    let declared = Regex::new(&format!(r"\bmemory\s+{}\b", regex::escape(target)))
+                        .expect("escaped identifier is a valid regex");
+                    let is_memory_local = lines[fn_start..fn_end]
+                        .iter()
+                        .any(|(_, l)| declared.is_match(l));
                     if is_memory_local {
                         return false;
                     }
