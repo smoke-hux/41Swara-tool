@@ -52,4 +52,15 @@ contract Registry {
         uint256[] memory tmp = new uint256[](ids.length);
         tmp[ids[0]] = 1;
     }
+
+    /// The loop rule matched `balances[ids[i]] = v`. A memory `tmp[++k] = x;` ahead of it
+    /// is the OTHER rule's shape and must not stand in for the write this rule found.
+    function stash(uint256[] calldata ids) external {
+        uint256[] memory tmp = new uint256[](ids.length + 1);
+        uint256 k = 0;
+        for (uint256 i = 0; i < ids.length; i++) {
+            tmp[++k] = ids[i];
+            balances[ids[i]] = k;
+        }
+    }
 }

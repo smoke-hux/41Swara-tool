@@ -383,13 +383,18 @@ static RE_ACCESS_CONTROL_PRIMITIVE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"\bfunction\s+(?:grantRole|revokeRole|renounceRole)\s*\(")
         .expect("invalid access control primitive regex")
 });
-/// The name written by the two `StorageDoSAttacks` rules, i.e. the identifier before the
-/// index in `a[++n] = v` and `a[b[i]] = v`. Mirrors those two patterns so the arm reads the
-/// same target they matched, rather than the first bracket on the line (a loop header's
-/// `i < a[0]` would otherwise win).
-static RE_INDEXED_WRITE_TARGET: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(\w+)\s*\[\s*(?:\+\+\w+|\w+\s*\[[^\]]*\])\s*\]\s*[+-]?=\s*[^=\s]")
-        .expect("invalid indexed write target regex")
+/// The name written by each of the two `StorageDoSAttacks` indexed-write rules: the
+/// identifier before the index in `a[++n] = v` ("Incremental Mapping") and in `a[b[i]] = v`
+/// ("Storage Operations in Loops"). Each mirrors ITS rule's pattern, so the arm reads the
+/// same target that rule matched -- one combined pattern let a memory `tmp[++k] = x;` ahead
+/// of a storage `stor[ids[i]] = v;` in a loop stand in for the write the loop rule found.
+static RE_INCREMENTAL_WRITE_TARGET: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(\w+)\s*\[\s*\+\+\w+\s*\]\s*[+-]?=\s*[^=\s]")
+        .expect("invalid incremental write target regex")
+});
+static RE_NESTED_INDEX_WRITE_TARGET: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(\w+)\s*\[\s*\w+\s*\[[^\]]*\]\s*\]\s*[+-]?=\s*[^=\s]")
+        .expect("invalid nested index write target regex")
 });
 /// The callback-capable names, spelled EXACTLY as the "ERC721/ERC1155 Callback Reentrancy
 /// Risk" rule spells them. The two must stay in step: the rule's alternation was widened to
@@ -2074,7 +2079,12 @@ impl ContractScanner {
                     .map(|(_, l)| *l)
                     .collect::<Vec<_>>()
                     .join("\n");
-                if let Some(target) = RE_INDEXED_WRITE_TARGET
+                let write_target = if title.contains("Incremental Mapping") {
+                    &*RE_INCREMENTAL_WRITE_TARGET
+                } else {
+                    &*RE_NESTED_INDEX_WRITE_TARGET
+                };
+                if let Some(target) = write_target
                     .captures(&span)
                     .and_then(|c| c.get(1))
                     .map(|m| m.as_str())

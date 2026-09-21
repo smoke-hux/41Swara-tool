@@ -842,6 +842,45 @@ impl SourceIndex {
         }
     }
 
+    /// First and last line (1-based, inclusive) of the innermost `unchecked { ... }` block
+    /// containing `line`, bounded by its own braces -- two back-to-back blocks are two
+    /// spans, not one.
+    pub fn unchecked_block_span(&self, line: usize) -> Option<(usize, usize)> {
+        let origin = self.callable_at(line)?;
+        let opener = re!(r"\bunchecked\s*\{");
+        let mut depth: i32 = 0;
+        // (depth of the block's `{`, line it opened on)
+        let mut open: Vec<(i32, usize)> = Vec::new();
+        let mut best: Option<(usize, usize)> = None;
+        for number in origin.start..=origin.end {
+            let text = self.lines.get(number - 1)?;
+            let starts: Vec<usize> = opener.find_iter(text).map(|m| m.end() - 1).collect();
+            for (at, ch) in text.char_indices() {
+                match ch {
+                    '{' => {
+                        depth += 1;
+                        if starts.contains(&at) {
+                            open.push((depth, number));
+                        }
+                    }
+                    '}' => {
+                        if open.last().map(|(d, _)| *d) == Some(depth) {
+                            let (_, from) = open.pop().expect("checked non-empty");
+                            let contains = from <= line && line <= number;
+                            let tighter = best.is_none_or(|(s, e)| number - from < e - s);
+                            if contains && tighter {
+                                best = Some((from, number));
+                            }
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        best
+    }
+
     /// Is `line` inside an `unchecked { ... }` block of its enclosing function?
     pub fn in_unchecked_block(&self, line: usize) -> bool {
         let Some(origin) = self.callable_at(line) else {
@@ -1753,6 +1792,25 @@ impl FalsePositiveFilter {
         !RESERVED.contains(&token) && !re!(r"^(?:u?int\d*|bytes\d*|fixed\d*x?\d*)$").is_match(token)
     }
 
+    /// The condition of a guard line: the balanced contents of the parenthesis that
+    /// follows `require` / `assert` / `if`, cut at `require`'s top-level `,` (the message).
+    fn guard_condition(text: &str) -> Option<String> {
+        let kw = re!(r"\b(?:require|assert|if)\s*\(").find(text)?;
+        let mut depth = 0usize;
+        let mut out = String::new();
+        for ch in text[kw.end()..].chars() {
+            match ch {
+                '(' | '[' => depth += 1,
+                ')' | ']' if depth == 0 => return Some(out),
+                ')' | ']' => depth -= 1,
+                ',' if depth == 0 => return Some(out),
+                _ => {}
+            }
+            out.push(ch);
+        }
+        Some(out)
+    }
+
     /// The identifiers appearing in `text`, with `msg.sender` / `block.timestamp` and the
     /// like folded into one token each so that a `require(msg.sender == owner)` cannot pass
     /// for two operand mentions.
@@ -1765,151 +1823,158 @@ impl FalsePositiveFilter {
             .collect()
     }
 
-    /// Does the enclosing function constrain the OPERANDS of this `unchecked` block before
-    /// entering it?
+    /// Is every piece of arithmetic in this `unchecked` block shown, by the enclosing
+    /// function, to be unable to wrap?
     ///
-    /// The evidence required is a comparison guard -- `require` / `if` / `assert` / a
-    /// reverting branch carrying a relational operator -- that names at least two of the
-    /// identifiers the block does arithmetic on. That is exactly the OpenZeppelin shape
-    /// (`if (fromBalance < value) revert ...;` ahead of `unchecked { _balances[from] =
-    /// fromBalance - value; }`), and it is what makes the wrap impossible.
+    /// The block is taken statement by statement, and EACH arithmetic statement needs an
+    /// excuse of its own; one excuse never covers its neighbours. A statement is excused
+    /// when it:
     ///
-    /// The predecessor of this check accepted a bare `if (` anywhere earlier in the
-    /// function, so `if (paused) revert();` in front of `unchecked { balances[msg.sender]
-    /// -= amount; }` silently deleted a genuine balance underflow.
+    /// 1. only adds a bare integer literal -- `_balances[to] += 1;` or `count++;`
+    ///    (OpenZeppelin ERC721 `_mint`) needs 2**256 executions to wrap;
+    /// 2. is `x += <rhs>;` and the same `<rhs>` was added, CHECKED, earlier in the function
+    ///    -- OpenZeppelin's `_totalSupply += amount;` ahead of `unchecked {
+    ///    _balances[account] += amount; }`: if the accumulator did not overflow, a part of
+    ///    it cannot either; or
+    /// 3. is covered by a comparison guard -- `require` / `if` / `assert` / a reverting
+    ///    branch carrying a relational operator -- that names at least two of the
+    ///    statement's own identifiers: `if (fromBalance < value) revert ...;` ahead of
+    ///    `_balances[from] = fromBalance - value;`.
+    ///
+    /// 4. is `whole -= <name>;` and a guarded subtraction of the same `<name>` from a
+    ///    part sits in the same block -- the part-to-whole mirror of (2).
+    ///
+    /// (1) and (2) are arguments about addition and never excuse a subtraction. The
+    /// predecessors of this check accepted a bare `if (` anywhere in the function, then
+    /// any shared operand with any earlier addition, then a single excused statement for
+    /// the whole block -- each of which let `total = price * qty;` or an unguarded
+    /// `balances[msg.sender] -= amount;` ride along with something harmless.
     fn unchecked_operands_validated(vuln: &Vulnerability, ctx: &ContractContext) -> bool {
         let line = vuln.line_number;
         let Some(callable) = ctx.index.callable_at(line) else {
             return false;
         };
-        // The whole `unchecked { ... }` span, not just its opening line: a multiline rule
-        // reports the block's first line, whose text is only `unchecked {`.
-        let block_end = vuln
-            .end_line_number
-            .unwrap_or(line)
-            .max(line)
-            .min(callable.end);
-        let block: String = ctx
-            .index
-            .lines
-            .iter()
-            .take(block_end)
-            .skip(line.saturating_sub(1))
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join("\n");
-        let operands = Self::operand_names(&block);
-
-        // The two shortcuts below excuse the WHOLE block, so they must see all of it. The
-        // reported span above ends where the rule's regex stopped matching -- at the last
-        // arithmetic it recognises, or at the first inner `}` -- so a statement past that
-        // point (`total = order.price * qty;` after a `count += 1;`) was never inspected.
-        // Widen to the real extent of the enclosing `unchecked { }`. The guard test (3)
-        // keeps the reported span's operands: more names would only make a guard easier
-        // to find.
-        let mut block_start = line;
-        while block_start > callable.start && ctx.index.in_unchecked_block(block_start - 1) {
-            block_start -= 1;
-        }
-        let mut whole_end = block_end;
-        while whole_end < callable.end && ctx.index.in_unchecked_block(whole_end + 1) {
-            whole_end += 1;
-        }
-        let block: String = ctx
-            .index
-            .lines
-            .iter()
-            .take(whole_end)
-            .skip(block_start.saturating_sub(1))
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // Does the block SUBTRACT? Underflow is the dangerous direction, and the two
-        // widenings below are both arguments about addition only.
-        let subtracts = re!(r"-=|--|\w\s*-\s*\w").is_match(&block);
-
-        // Both widenings below excuse SPECIFIC statements. Whatever arithmetic is left in
-        // the block once those are cut out must be none at all, or the excuse covers
-        // less than the block does: `unchecked { total = price * qty; count += 1; }` has a
-        // harmless `+= 1` and a genuine multiplication overflow beside it.
-        let code: String = block
-            .lines()
-            .map(|l| l.split("//").next().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let arithmetic_left = |excused: &Regex| {
-            let rest = excused.replace_all(&code, ";");
-            re!(r"\+\+")
-                .replace_all(&rest, "")
-                .contains(['+', '-', '*', '/', '%'])
-                || rest.contains("<<")
+        // The whole enclosing `unchecked { }` block, bounded by its own braces. The rule's
+        // reported span ends where its regex stopped matching, which can be short of the
+        // block's last statement.
+        let Some((block_start, block_end)) = ctx.index.unchecked_block_span(line) else {
+            return false;
         };
+        let code: String = (block_start..=block_end)
+            .filter_map(|n| ctx.index.lines.get(n - 1))
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
 
-        // (1) Every piece of arithmetic in the block adds a bare integer literal, and none
-        // subtracts: `unchecked { _balances[to] += 1; }` (OpenZeppelin ERC721 `_mint`)
-        // needs 2**256 executions to wrap, so no reachable input overflows it. There is no
-        // guard to find because none is needed.
-        let literal_add = re!(r"\+=\s*\d+\s*;");
-        if !subtracts && literal_add.is_match(&code) && !arithmetic_left(literal_add) {
-            return true;
-        }
-
-        // (2) The "checked above" invariant: OpenZeppelin writes `_totalSupply += amount;`
-        // and then `unchecked { _balances[account] += amount; }` -- if the accumulator did
-        // not overflow on `amount`, a part of it cannot either. That argument is about an
-        // ACCUMULATION of the same quantity, so it is accepted only when every statement
-        // in the block is `x += <rhs>;` and each `<rhs>` was itself added, checked, by an
-        // earlier `+= <rhs>` in the function. A merely shared operand -- `fee = amount +
-        // FEE;` ahead of `unchecked { s += amount * multiplier; }` -- proves nothing, and
-        // a preceding checked add proves nothing about an unchecked subtraction either.
-        let compound_add = re!(r"\+=\s*([^;]+?)\s*;");
-        // Only CHECKED statements count: every line inside an earlier `unchecked { }` is
-        // dropped, not just its header, or `unchecked { a[u] += amount; }` would vouch
-        // for a second `unchecked { b[u] += amount; }`.
+        // Only CHECKED statements before the block are evidence: every line inside an
+        // earlier `unchecked { }` is dropped, not just its header.
         let earlier: Vec<&str> = (callable.start..block_start)
             .filter(|&n| !ctx.index.in_unchecked_block(n))
             .filter_map(|n| ctx.index.lines.get(n - 1))
             .map(String::as_str)
             .filter(|text| !text.contains("unchecked"))
             .collect();
-        let rhs_accumulated_above = |rhs: &str| {
-            let pattern = format!(r"\+=\s*{}\s*;", regex::escape(rhs));
-            Regex::new(&pattern).is_ok_and(|re| earlier.iter().any(|text| re.is_match(text)))
-        };
-        let mut adds = compound_add
-            .captures_iter(&code)
-            .filter_map(|c| c.get(1).map(|m| m.as_str()))
-            .peekable();
-        if !subtracts
-            && adds.peek().is_some()
-            && adds.all(rhs_accumulated_above)
-            && !arithmetic_left(compound_add)
-        {
-            return true;
-        }
 
-        // (3) An explicit guard relating the operands. One shared name is a coincidence
-        // (`require(amount > 0)`); two are a relation.
-        if operands.len() < 2 {
-            return false;
-        }
         let guard = re!(r"\brequire\s*\(|\brevert\b|\bassert\s*\(|\bif\s*\(");
         let comparison = re!(r"<=|>=|<|>|==|!=");
-        ctx.index
-            .lines
+        // Every single comparison inside an earlier guard's CONDITION, as (left names,
+        // right names, left side adds, right side adds). The condition is cut at its own
+        // parenthesis -- the error arguments of `if (a < b) revert E(user, a, b);` are
+        // not part of it -- and split on `&&` / `||`, so each relation is judged alone.
+        // `!=` is left out: `user != address(0)` bounds nothing.
+        type Names = std::collections::BTreeSet<String>;
+        let relation = re!(r"<=|>=|==|<|>");
+        let comparisons: Vec<(Names, Names, bool, bool)> = earlier
             .iter()
-            .take(line.saturating_sub(1))
-            .skip(callable.start.saturating_sub(1))
-            .any(|text| {
-                guard.is_match(text)
-                    && comparison.is_match(text)
-                    && Self::operand_names(text)
-                        .intersection(&operands)
-                        .take(2)
-                        .count()
-                        == 2
+            .filter(|text| guard.is_match(text) && comparison.is_match(text))
+            .filter_map(|text| Self::guard_condition(text))
+            .flat_map(|condition| {
+                condition
+                    .split("&&")
+                    .flat_map(|p| p.split("||"))
+                    .filter_map(|piece| {
+                        let m = relation.find(piece)?;
+                        let (left, right) = (&piece[..m.start()], &piece[m.end()..]);
+                        Some((
+                            Self::operand_names(left),
+                            Self::operand_names(right),
+                            left.contains('+'),
+                            right.contains('+'),
+                        ))
+                    })
+                    .collect::<Vec<_>>()
             })
+            .collect();
+        let subtracts = re!(r"-=|--|\w\s*-\s*\w");
+        let literal_add = re!(r"^[\w\[\]\.\s]+(?:\+=\s*\d+|\+\+)$|^\+\+[\w\[\]\.\s]+$");
+        let compound_add = re!(r"^[\w\[\]\.\s]+\+=\s*(.+)$");
+
+        let guarded = |stmt: &str| -> bool {
+            // A guard must RELATE two of the statement's names: one on each side of a
+            // single comparison. Merely naming both -- `require(user != address(0) &&
+            // amount > 0)` ahead of `balances[user] -= amount` -- proves nothing.
+            let operands = Self::operand_names(stmt);
+            let adds_only = !subtracts.is_match(stmt);
+            comparisons
+                .iter()
+                .any(|(left, right, left_adds, right_adds)| {
+                    let l: Vec<_> = left.intersection(&operands).collect();
+                    let r: Vec<_> = right.intersection(&operands).collect();
+                    let related = l.iter().any(|a| r.iter().any(|b| a != b));
+                    // `require(total + amount <= cap)` computes the same sum CHECKED, so it
+                    // proves an unchecked `total += amount` cannot wrap.
+                    let checked_sum = adds_only
+                        && ((*left_adds && l.len() >= 2) || (*right_adds && r.len() >= 2));
+                    related || checked_sum
+                })
+        };
+        // The subtrahends of the block's GUARDED subtractions: `balance - amount` behind
+        // `require(balance >= amount)` contributes `amount`.
+        let subtrahend = re!(r"(?:-=|\w\s*-)\s*([A-Za-z_]\w*)\s*$");
+        let body_for_parts = re!(r"\bunchecked\s*\{").replace_all(&code, " ");
+        let guarded_subtrahends: Vec<String> = body_for_parts
+            .split([';', '{', '}'])
+            .map(str::trim)
+            .filter(|stmt| subtracts.is_match(stmt) && guarded(stmt))
+            .filter_map(|stmt| subtrahend.captures(stmt).and_then(|c| c.get(1)))
+            .map(|m| m.as_str().to_string())
+            .collect();
+        let whole_minus = re!(r"^[\w\[\]\.\s]+-=\s*([A-Za-z_]\w*)$");
+
+        let excused = |stmt: &str| -> bool {
+            // (4) The mirror of (2): `totalShares -= amount;` beside a GUARDED
+            // `shares[u] = balance - amount;` in the same block. The guard proves the part
+            // holds `amount`, and the whole is at least the part -- OpenZeppelin's "value
+            // <= fromBalance <= totalSupply". Only a bare `whole -= <name>` qualifies, and
+            // only for a name some guarded subtraction in THIS block already took.
+            if let Some(rhs) = whole_minus.captures(stmt).and_then(|c| c.get(1)) {
+                if guarded_subtrahends.iter().any(|g| g == rhs.as_str()) {
+                    return true;
+                }
+            }
+            if !subtracts.is_match(stmt) {
+                if literal_add.is_match(stmt) {
+                    return true;
+                }
+                if let Some(rhs) = compound_add.captures(stmt).and_then(|c| c.get(1)) {
+                    let pattern = format!(r"\+=\s*{}\s*;", regex::escape(rhs.as_str().trim()));
+                    if Regex::new(&pattern)
+                        .is_ok_and(|re| earlier.iter().any(|text| re.is_match(text)))
+                    {
+                        return true;
+                    }
+                }
+            }
+            guarded(stmt)
+        };
+
+        let body = re!(r"\bunchecked\s*\{").replace_all(&code, " ");
+        let mut arithmetic = body
+            .split([';', '{', '}'])
+            .map(str::trim)
+            .filter(|stmt| stmt.contains(['+', '-', '*', '/', '%']) || stmt.contains("<<"))
+            .peekable();
+        arithmetic.peek().is_some() && arithmetic.all(excused)
     }
 
     /// The statement a finding points at: its line, extended to the terminating `;`.

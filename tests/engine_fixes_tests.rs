@@ -1062,9 +1062,10 @@ fn rev_storage_dos_is_not_excused_by_a_memory_mention() {
     loops.sort_unstable();
     assert_eq!(
         loops,
-        vec![33, 43],
+        vec![33, 43, 61],
         "`Info memory x = infos[..]` is a copy, and `seen[ids[i]] == 0` is a comparison, \
-         not the write -- both loops write a storage mapping:\n{}",
+         not the write, and a memory `tmp[++k] = ..` is not the write the loop rule \
+         matched -- all three loops write a storage mapping:\n{}",
         summary(&findings)
     );
     assert_eq!(
@@ -1088,10 +1089,54 @@ fn rev_unchecked_shortcuts_do_not_excuse_a_multiplication() {
     lines.sort_unstable();
     assert_eq!(
         lines,
-        vec![18, 25, 41, 55],
+        vec![18, 25, 41, 56, 65, 75],
         "`amount + FEE` does not bound `amount * multiplier`; `count += 1` excuses neither \
          `total = price * qty` nor a later `order.price * qty` the rule's match stopped \
-         short of; and an UNCHECKED `+= amount` is no checked accumulation:\n{}",
+         short of; an UNCHECKED `+= amount` is no checked accumulation; and a guard on \
+         the subtraction says nothing about `price * qty` beside it, nor about taking a \
+         DIFFERENT amount from the total:\n{}",
+        summary(&findings)
+    );
+}
+
+/// Two back-to-back `unchecked` blocks are two blocks. Merging them let the guarded `-=`
+/// of the first disqualify the literal-add excuse of the second, `nonce += 1`.
+#[test]
+fn fix_adjacent_unchecked_blocks_are_judged_separately() {
+    let findings = scan("fix_unchecked_adjacent_blocks.sol");
+    assert!(
+        !has(&findings, "Unchecked Arithmetic"),
+        "the subtraction is guarded and the counter adds a literal:\n{}",
+        summary(&findings)
+    );
+}
+
+/// A guard has to RELATE two of a statement's operands -- one on each side of a single
+/// comparison -- not merely name them. `require(user != address(0) && amount > 0)` names
+/// both `user` and `amount` and hid the underflow in `balances[user] -= amount`.
+#[test]
+fn rev_unrelated_guard_does_not_excuse_an_unchecked_underflow() {
+    let findings = scan("rev_unchecked_guard_unrelated.sol");
+    let lines: Vec<u64> = titled(&findings, "Unchecked Arithmetic")
+        .iter()
+        .map(|f| f.line)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![11],
+        "two unrelated non-zero checks bound nothing:\n{}",
+        summary(&findings)
+    );
+}
+
+/// The twin: a guard that relates the operands (`balance < amount`) or computes the same
+/// sum checked (`total + amount <= CAP`) still excuses its block.
+#[test]
+fn fix_relating_guard_still_excuses_an_unchecked_block() {
+    let findings = scan("fix_unchecked_guard_checked_sum.sol");
+    assert!(
+        !has(&findings, "Unchecked Arithmetic"),
+        "both blocks are bounded by the guard in front of them:\n{}",
         summary(&findings)
     );
 }

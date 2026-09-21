@@ -52,8 +52,29 @@ contract Vault {
         unchecked {
             a[msg.sender] += amount;
         }
+        fees = amount;
         unchecked {
             b[owner] += amount;
+        }
+    }
+
+    /// A guard names both operands of the subtraction; it says nothing about
+    /// `price * qty` in the same block.
+    function settle(uint256 amt, uint256 price, uint256 qty) external {
+        if (a[msg.sender] < amt) revert();
+        unchecked {
+            a[msg.sender] -= amt;
+            total = price * qty;
+        }
+    }
+
+    /// The part-to-whole excuse covers the SAME amount only: the guard proves the part
+    /// holds `amt`, and says nothing about taking `extra` from the total.
+    function burnMore(uint256 amt, uint256 extra) external {
+        if (a[msg.sender] < amt) revert();
+        unchecked {
+            a[msg.sender] -= amt;
+            total -= extra;
         }
     }
 }
