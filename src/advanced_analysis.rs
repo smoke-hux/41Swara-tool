@@ -1240,12 +1240,14 @@ impl AdvancedAnalyzer {
             || content.contains("IERC20")
             || content.contains("allowance")
             || (content.contains("balanceOf") && content.contains("totalSupply"));
+        // `mint` and `burn` are NOT here: neither is part of ERC-20, and a public `mint`
+        // excused by name was a free mint on the most common token shape. A genuinely
+        // self-service burn (`_burn(msg.sender, ..)`) or an ERC-4626 `mint` that pulls the
+        // caller's assets is recognised from its BODY below.
         let erc_standard_functions = [
             "transfer",
             "transferfrom",
             "approve",
-            "mint",
-            "burn",
             "deposit",
             "withdraw",
             "redeem",
@@ -1276,15 +1278,22 @@ impl AdvancedAnalyzer {
                     }
                 }
 
-                // Skip if function body uses msg.sender balance deduction or
-                // safeTransferFrom from the caller (ERC-4626 deposit pattern)
-                let fn_body: String = lines
+                // The fixed 20-line window used to stand in for the body here; it ran on
+                // into the next function -- or the next contract -- so a neighbour's
+                // `_burn(msg.sender, ..)` excused an unguarded `mint`. Keep the window only
+                // for the prototype test below, and judge the body on its own braces.
+                let window: String = lines
                     .iter()
                     .skip(idx)
                     .take(20)
                     .copied()
                     .collect::<Vec<_>>()
                     .join("\n");
+                let fn_body =
+                    crate::false_positive_filter::function_text(lines.iter().skip(idx).copied());
+
+                // Skip if function body uses msg.sender balance deduction or
+                // safeTransferFrom from the caller (ERC-4626 deposit pattern)
                 if fn_body.contains("balanceOf[msg.sender]")
                     || fn_body.contains("balances[msg.sender]")
                     || fn_body.contains("safeTransferFrom(msg.sender")
@@ -1310,10 +1319,8 @@ impl AdvancedAnalyzer {
                 // (`_update(address(0), tokenId, _msgSender())`, the auth slot). The shared
                 // helper reads the brace-matched body and accepts only the caller as the
                 // debited principal or the authority being checked.
-                let exact_fn_text =
-                    crate::false_positive_filter::function_text(lines.iter().skip(idx).copied());
                 if crate::false_positive_filter::caller_scoped_authorization(
-                    &exact_fn_text,
+                    &fn_body,
                     function_name,
                     content,
                     idx + 1,
@@ -1323,17 +1330,24 @@ impl AdvancedAnalyzer {
 
                 // Interface/abstract declarations end with `;` before any body opens —
                 // nothing to protect (e.g. ITransparentUpgradeableProxy.upgradeToAndCall).
-                let semi = fn_body.find(';');
-                let brace = fn_body.find('{');
+                let semi = window.find(';');
+                let brace = window.find('{');
                 if matches!((semi, brace), (Some(s), Some(b)) if s < b) || brace.is_none() {
                     continue;
                 }
 
-                // Thin overload wrappers forward to a same-name overload or an
-                // underscore-prefixed variant that carries the real authorization
-                // check (possibly beyond this 20-line window).
+                // Thin overload wrappers forward to a same-name OVERLOAD that carries the
+                // real authorization check (possibly beyond this 20-line window). This was
+                // a substring test, so `mint` calling `_mint(` -- ERC-20's unguarded
+                // internal mint -- "forwarded" too, and every free mint was excused. Only a
+                // call to the exact same name counts now, not `_name(` or `x.name(`.
                 let body_after_sig = fn_body.split_once('{').map_or("", |(_, b)| b);
-                if body_after_sig.contains(&format!("{function_name}(")) {
+                let same_name_call = Regex::new(&format!(
+                    r"(?:^|[^\w.$]){}\s*\(",
+                    regex::escape(function_name)
+                ))
+                .is_ok_and(|re| re.is_match(body_after_sig));
+                if same_name_call {
                     continue;
                 }
 
@@ -1377,14 +1391,6 @@ impl AdvancedAnalyzer {
                 let is_private_or_internal =
                     full_sig.contains("private") || full_sig.contains("internal");
 
-                let fn_body: String = lines
-                    .iter()
-                    .skip(idx)
-                    .take(20)
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .join("\n");
-
                 // Check if the function body uses msg.sender balance (user withdrawal, not admin)
                 let is_user_facing = fn_body.contains("msg.sender")
                     && (fn_body.contains("balances[") || fn_body.contains("balance["));
@@ -1392,7 +1398,7 @@ impl AdvancedAnalyzer {
                 // A tx.origin-based guard IS an (unsafe) authorization check — the
                 // dedicated TxOriginAuth detector reports the real problem, so don't
                 // double-report this as a missing-access-control finding.
-                let has_tx_origin_guard = fn_body.contains("tx.origin");
+                let has_tx_origin_guard = !tx_origin_auth_lines(&fn_body).is_empty();
 
                 // An inline sender/role guard also counts as access control.
                 let has_inline_guard = fn_body.contains("require(msg.sender ==")
@@ -2142,40 +2148,100 @@ impl AdvancedAnalyzer {
 
     // Detect low-level calls (.call, .delegatecall, .staticcall) whose return
     // value is not captured into (bool ...) or immediately checked via require/if.
+    /// A low-level call or `.send()` whose success flag is never checked.
+    ///
+    /// Judged per STATEMENT, so a call whose arguments span lines counts, and on the whole
+    /// call surface: `.call(`, `.call{value: v}(`, pre-0.7 `.call.value(v)(`,
+    /// `.delegatecall(`, `.staticcall(` and a one-argument `.send(`. The flag is unchecked
+    /// when the statement discards it outright, or captures it (`(bool ok, ) = ..`,
+    /// `bool sent = ..`) and the rest of the function never tests it -- emitting it in an
+    /// event is not a test. The old line-based detector knew only the literal `.call(` and
+    /// took any `(bool` on the line as proof of a check, so `.send()` and
+    /// `.call{value: ..}` results could be dropped without a word.
     fn detect_unchecked_call_pattern(&self, content: &str) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
+        let call_re = re!(
+            r"\.(?:call|delegatecall|staticcall)\s*(?:\{[^}]*\})?\s*\(|\.call\.value\s*\(|\.send\s*\("
+        );
+        let captured_re =
+            re!(r"^\s*(?:\(\s*bool\s+([A-Za-z_]\w*)[^)]*\)|bool\s+([A-Za-z_]\w*))\s*=");
+        let consumer_re = re!(r"^\s*(?:require|assert|if|return|emit|while)\b|[=!&|?]");
+        let stmts = code_statements(content);
 
-        for (idx, line) in content.lines().enumerate() {
-            if line.contains(".call(")
-                || line.contains(".delegatecall(")
-                || line.contains(".staticcall(")
-            {
-                // Check if return value is checked
-                let is_checked = line.contains("(bool")
-                    || line.contains("require(")
-                    || line.contains("if (")
-                    || line.contains("if(");
-
-                // Check next line too
-                let lines_vec: Vec<&str> = content.lines().collect();
-                let next_line_checked = if idx + 1 < lines_vec.len() {
-                    lines_vec[idx + 1].contains("require(") || lines_vec[idx + 1].contains("if (")
-                } else {
-                    false
-                };
-
-                if !is_checked && !next_line_checked {
-                    vulnerabilities.push(Vulnerability::new(
-                        VulnerabilitySeverity::High,
-                        VulnerabilityCategory::UncheckedReturnValues,
-                        "Unchecked Low-Level Call".to_string(),
-                        "Low-level call return value not checked - silent failures possible".to_string(),
-                        idx + 1,
-                        line.to_string(),
-                        "Check return value: (bool success, ) = target.call(...); require(success);".to_string(),
-                    ));
+        for (i, (line, stmt)) in stmts.iter().enumerate() {
+            let Some(call) = call_re.find(stmt) else {
+                continue;
+            };
+            let is_send = call.as_str().contains("send");
+            if is_send {
+                // ERC-777 `send(to, amount, data)` reverts on failure; only the one-argument
+                // ETH `send` returns a flag.
+                let args_open = call.end() - 1;
+                let args = crate::eip_analyzer::closing_delimiter(stmt, args_open, b'(', b')')
+                    .map_or("", |close| &stmt[args_open + 1..close]);
+                let mut depth = 0i32;
+                if args.chars().any(|c| {
+                    match c {
+                        '(' | '[' => depth += 1,
+                        ')' | ']' => depth -= 1,
+                        _ => {}
+                    }
+                    c == ',' && depth == 0
+                }) {
+                    continue;
                 }
             }
+            let prefix = &stmt[..call.start()];
+            let unchecked = if let Some(caps) = captured_re.captures(prefix) {
+                let flag = caps.get(1).or(caps.get(2)).map_or("", |m| m.as_str());
+                let tested = Regex::new(&format!(
+                    r"\b(?:require|assert)\s*\(\s*!?\s*{f}\b|\bif\s*\(\s*!?\s*{f}\b|\breturn\b[^;]*\b{f}\b|\b{f}\s*(?:&&|\|\||==|!=|\?)|(?:&&|\|\||==|!=)\s*!?\s*{f}\b|\w\s*\([^;]*\b{f}\s*[,)]",
+                    f = regex::escape(flag)
+                ))
+                .ok();
+                let rest_of_function = stmts[i + 1..]
+                    .iter()
+                    .take_while(|(_, s)| !re!(r"\b(?:function|modifier)\s").is_match(s));
+                let mut rest = rest_of_function;
+                // Passing the flag on -- `Address.verifyCallResult(success, ret)` -- hands
+                // it to a checker; emitting it in an event does not.
+                !tested.is_some_and(|re| {
+                    rest.any(|(_, s)| re.is_match(s) && !s.trim_start().starts_with("emit"))
+                })
+            } else {
+                // Discarded outright: nothing before the call consumes its result -- no
+                // guard/return keyword, no assignment or operator, and no parenthesis
+                // opened before the call and still open at it (`require(`, `if (`).
+                // `payable(to).send(1)` opens and closes its own parenthesis first.
+                let still_open = prefix.matches('(').count() > prefix.matches(')').count();
+                !(consumer_re.is_match(prefix) || still_open)
+            };
+            if !unchecked {
+                continue;
+            }
+            let (title, fix) = if is_send {
+                (
+                    "Unchecked Send Return Value",
+                    "Check the flag: `if (!payable(to).send(v)) revert();` -- or use `call` \
+                     with a checked result, or a pull-payment pattern.",
+                )
+            } else {
+                (
+                    "Unchecked Low-Level Call",
+                    "Check return value: (bool success, ) = target.call(...); require(success);",
+                )
+            };
+            vulnerabilities.push(Vulnerability::new(
+                VulnerabilitySeverity::High,
+                VulnerabilityCategory::UncheckedReturnValues,
+                title.to_string(),
+                "Low-level call / send return value not checked - a failed transfer or \
+                 call is silently ignored and execution continues as if it succeeded"
+                    .to_string(),
+                *line + 1,
+                stmt.trim().to_string(),
+                fix.to_string(),
+            ));
         }
 
         vulnerabilities
@@ -5363,61 +5429,66 @@ impl AdvancedAnalyzer {
         vulnerabilities
     }
 
-    /// Detect initialize() functions without proper protection against re-initialization.
-    /// Implementation contracts behind proxies must prevent direct initialization.
+    /// Detect initializer functions without protection against re-initialization.
+    ///
+    /// Judged on the whole SIGNATURE (joined from `function` to its `{`), for every
+    /// initializer name in use -- `initialize*`, `initialise*`, `init`, `__X_init*` --
+    /// not just `initialize(` on one line. The guard is `initializer` /
+    /// `reinitializer(..)` / `onlyInitializing` as a whole token in MODIFIER position: a
+    /// comment (`external /* initializer */`) or a parameter named `initializerKeeper` is
+    /// not one. `_disableInitializers()` in the constructor is NOT a fix for this: it
+    /// locks only the implementation's own storage, and the proxy's `initialize` stays
+    /// callable again and again.
     fn detect_unprotected_initialize(&self, content: &str) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
+        let init_name = re!(r"^\s*function\s+(?:initiali[sz]e\w*|init|__\w+_init\w*)\s*\(");
+        let externally_callable = re!(r"\b(?:external|public)\b");
+        let access = re!(r"\bonly\w+|\bauth\b|\brequiresAuth\b");
+        let reinit_guard = re!(
+            r"require\s*\(\s*!\s*_?initiali[sz]ed\b|if\s*\(\s*_?initiali[sz]ed\b[^)]*\)\s*revert|require\s*\([^;]*==\s*0"
+        );
+        let stmts = code_statements(content);
 
-        // Check for initialize function
-        let init_pattern = re!(r"function\s+initialize\s*\([^)]*\)\s+(?:external|public)");
-
-        let lines: Vec<&str> = content.lines().collect();
-        for (idx, line) in lines.iter().enumerate() {
-            if init_pattern.is_match(line) {
-                // Check if initializer modifier is present
-                if !line.contains("initializer") && !line.contains("reinitializer") {
-                    // Check if _disableInitializers is in constructor
-                    if !content.contains("_disableInitializers") {
-                        // Check the full function signature (may span multiple lines)
-                        let full_sig: String = lines[idx..(idx + 5).min(lines.len())]
-                            .iter()
-                            .take_while(|l| !l.contains('{') || l == &line)
-                            .copied()
-                            .chain(std::iter::once(*line))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-
-                        // Skip if function has access control modifier AND re-init guards
-                        let has_access_control = full_sig.contains("onlyOwner")
-                            || full_sig.contains("onlyGov")
-                            || full_sig.contains("onlyAdmin")
-                            || full_sig.contains("onlyRole")
-                            || full_sig.contains("auth")
-                            || re!(r"\bonly\w+").is_match(&full_sig);
-
-                        // Check function body for re-init guard (require(x == 0))
-                        let func_end = (idx + 15).min(lines.len());
-                        let func_body: String = lines[idx..func_end].join("\n");
-                        let has_reinit_guard = func_body.contains("require(")
-                            && func_body.contains("== 0")
-                            || func_body.contains("initialized");
-
-                        if has_access_control && has_reinit_guard {
-                            continue; // Protected by access control + re-init guard
-                        }
-
-                        vulnerabilities.push(Vulnerability::high_confidence(
-                            VulnerabilitySeverity::Critical,
-                            VulnerabilityCategory::DoubleInitialization,
-                            "Unprotected Initializer Function".to_string(),
-                            "initialize() function lacks the `initializer` modifier and no _disableInitializers() in constructor. This allows re-initialization which can reset contract state and potentially steal funds.".to_string(),
-                            idx + 1,
-                            line.trim().to_string(),
-                            "Add the `initializer` modifier from OpenZeppelin's Initializable contract, and call `_disableInitializers()` in the constructor.".to_string(),
-                        ));
-                    }
-                }
+        for (i, (line, sig)) in stmts.iter().enumerate() {
+            if !init_name.is_match(sig) || !sig.trim_end().ends_with('{') {
+                continue;
             }
+            let modifiers =
+                crate::false_positive_filter::modifier_position(&strip_block_comments(sig));
+            if !externally_callable.is_match(&modifiers) || initializer_guard_in_signature(sig) {
+                continue;
+            }
+            // An access-controlled initializer that also refuses a second run is guarded
+            // by hand. Judge the body up to the function's closing brace.
+            let mut depth = 1i32;
+            let body: String = stmts[i + 1..]
+                .iter()
+                .take_while(|(_, s)| {
+                    let before = depth;
+                    depth += s.matches('{').count() as i32 - s.matches('}').count() as i32;
+                    before > 0
+                })
+                .map(|(_, s)| s.as_str())
+                .collect();
+            if access.is_match(&modifiers) && reinit_guard.is_match(&body) {
+                continue;
+            }
+            vulnerabilities.push(Vulnerability::high_confidence(
+                VulnerabilitySeverity::Critical,
+                VulnerabilityCategory::DoubleInitialization,
+                "Unprotected Initializer Function".to_string(),
+                "This initializer lacks the `initializer` modifier (or an equivalent \
+                 access-controlled re-initialization guard), so it can be called again \
+                 through the proxy to reset state -- owner, roles, oracle -- and take over \
+                 the contract. `_disableInitializers()` in the constructor protects only the \
+                 implementation's own storage, not the proxy's."
+                    .to_string(),
+                *line + 1,
+                sig.trim().lines().next().unwrap_or("").trim().to_string(),
+                "Add the `initializer` modifier from OpenZeppelin's Initializable contract, \
+                 and call `_disableInitializers()` in the constructor."
+                    .to_string(),
+            ));
         }
 
         vulnerabilities
@@ -5619,22 +5690,14 @@ impl AdvancedAnalyzer {
     /// SWC-115: `tx.origin` used for authorization. `tx.origin == owner` (or `!=`) lets a
     /// malicious intermediary contract phish an authorized user into calling it, which
     /// then calls the victim contract with the user still as `tx.origin`. Only the auth
-    /// comparison is flagged; the `tx.origin == msg.sender` EOA-check is a different
+    /// decision is flagged; the `tx.origin == msg.sender` EOA-check is a different
     /// (EIP-7702) issue handled by detect_eip7702_txorigin_bypass.
     fn detect_tx_origin_auth(&self, content: &str) -> Vec<Vulnerability> {
-        let mut vulns = Vec::new();
-        // tx.origin compared to something OTHER than msg.sender inside a guard.
-        let auth_re = re!(r"(require|assert|if)\s*\(.*tx\.origin\s*(==|!=)");
-        for (idx, line) in content.lines().enumerate() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with("/*") {
-                continue;
-            }
-            if auth_re.is_match(line)
-                && !line.contains("tx.origin == msg.sender")
-                && !line.contains("tx.origin != msg.sender")
-            {
-                vulns.push(Vulnerability::high_confidence(
+        let lines: Vec<&str> = content.lines().collect();
+        tx_origin_auth_lines(content)
+            .into_iter()
+            .map(|idx| {
+                Vulnerability::high_confidence(
                     VulnerabilitySeverity::High,
                     VulnerabilityCategory::TxOriginAuth,
                     // Title kept aligned with the (now deleted) regex rules so downstream
@@ -5647,12 +5710,13 @@ impl AdvancedAnalyzer {
                      tx.origin still resolves to the victim, bypassing the check (phishing)."
                         .to_string(),
                     idx + 1,
-                    line.trim().to_string(),
+                    lines
+                        .get(idx)
+                        .map_or(String::new(), |l| l.trim().to_string()),
                     "Use msg.sender for authorization instead of tx.origin.".to_string(),
-                ));
-            }
-        }
-        vulns
+                )
+            })
+            .collect()
     }
 
     /// SWC-113: an unbounded loop that performs a value transfer or external call to a
@@ -7278,4 +7342,152 @@ contract A {
         }
         assert!(!v.is_empty());
     }
+}
+
+/// 0-based indices of the lines of `text` on which `tx.origin` decides authorization.
+///
+/// Judged per STATEMENT (lines joined up to `;`, `{` or `}`), so a `require(` whose
+/// comparison sits on the next line counts. A statement qualifies when it is a guard or a
+/// boolean return -- `require` / `assert` / `if` / `return` -- and in it `tx.origin`, or a
+/// local copy of it (`address caller = tx.origin;`), is
+///   * compared with `==` / `!=`, on EITHER side, to anything but `msg.sender` /
+///     `_msgSender()` (that is the EIP-7702 EOA check, a different rule) or `address(0)`;
+///   * or used as a mapping key: `require(isAdmin[tx.origin])`.
+///
+/// The detector and the access-control stand-downs both use this, so "the function has a
+/// tx.origin guard" means the same thing everywhere. The stand-downs used to test for the
+/// bare substring, which silenced the missing-access-control finding on functions whose
+/// only mention of `tx.origin` was an EOA check or an event argument.
+pub(crate) fn tx_origin_auth_lines(text: &str) -> Vec<usize> {
+    let alias_re = re!(r"\b(?:address(?:\s+payable)?\s+)?([A-Za-z_]\w*)\s*=\s*tx\.origin\s*;");
+    let mut origins = vec![r"tx\.origin".to_string()];
+    for caps in alias_re.captures_iter(text) {
+        let name = regex::escape(&caps[1]);
+        if !origins.contains(&name) {
+            origins.push(name);
+        }
+    }
+    let side = r"[\w.\[\]()]+";
+    let checks: Vec<(Regex, Regex, Regex)> = origins
+        .iter()
+        .filter_map(|o| {
+            Some((
+                Regex::new(&format!(r"\b{o}\s*(?:==|!=)\s*({side})")).ok()?,
+                Regex::new(&format!(r"({side})\s*(?:==|!=)\s*{o}\b")).ok()?,
+                Regex::new(&format!(r"\[\s*{o}\s*\]")).ok()?,
+            ))
+        })
+        .collect();
+    let guard_re = re!(r"\b(?:require|assert|if|return)\b");
+    let not_authority = |other: &str| {
+        // The operand pattern also swallows an enclosing `require(` / `if (` on the left
+        // or a closing `)` on the right; trim unbalanced parentheses off first.
+        let mut o = other.trim();
+        while o.matches('(').count() > o.matches(')').count() {
+            o = o.find('(').map_or("", |at| &o[at + 1..]).trim_start();
+        }
+        while o.matches(')').count() > o.matches('(').count() {
+            o = o.rfind(')').map_or("", |at| &o[..at]).trim_end();
+        }
+        matches!(o, "msg.sender" | "_msgSender()" | "address(0)")
+    };
+
+    let mut found = Vec::new();
+    let mut statement = String::new();
+    let mut first_line = 0usize;
+    let mut origin_line: Option<usize> = None;
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.split("//").next().unwrap_or("");
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('*') || trimmed.starts_with("/*") {
+            continue;
+        }
+        if statement.trim().is_empty() {
+            first_line = idx;
+        }
+        if origin_line.is_none()
+            && origins
+                .iter()
+                .any(|o| Regex::new(&format!(r"\b{o}\b")).is_ok_and(|re| re.is_match(line)))
+        {
+            origin_line = Some(idx);
+        }
+        for ch in line.chars() {
+            statement.push(ch);
+            if matches!(ch, ';' | '{' | '}') {
+                let stmt = std::mem::take(&mut statement);
+                if guard_re.is_match(&stmt)
+                    && checks.iter().any(|(left, right, key)| {
+                        left.captures_iter(&stmt).any(|c| !not_authority(&c[1]))
+                            || right.captures_iter(&stmt).any(|c| !not_authority(&c[1]))
+                            || key.is_match(&stmt)
+                    })
+                {
+                    let at = origin_line.unwrap_or(first_line);
+                    if !found.contains(&at) {
+                        found.push(at);
+                    }
+                }
+                origin_line = None;
+                first_line = idx;
+            }
+        }
+        statement.push('\n');
+    }
+    found
+}
+
+/// The source split into statements: each is (0-based line of the line holding the
+/// statement's first code character, text up to and including its `;`, `{` or `}`).
+/// Line comments and `*`-continuation / `/*` lines are skipped, so a statement spanning
+/// several lines is judged as one.
+pub(crate) fn code_statements(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut statement = String::new();
+    let mut first_line = 0usize;
+    let mut options_depth = 0usize;
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.split("//").next().unwrap_or("");
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('*') || trimmed.starts_with("/*") {
+            continue;
+        }
+        for ch in line.chars() {
+            if statement.trim().is_empty() && !ch.is_whitespace() {
+                first_line = idx;
+            }
+            // `{` that opens call options -- `.call{value: v}(`, `new C{salt: s}(` -- is
+            // part of the expression, not a block; so is its closing `}`.
+            if ch == '{' && re!(r"(?:\.\s*\w+|\bnew\s+\w+)\s*$").is_match(&statement) {
+                options_depth += 1;
+                statement.push(ch);
+                continue;
+            }
+            if ch == '}' && options_depth > 0 {
+                options_depth -= 1;
+                statement.push(ch);
+                continue;
+            }
+            statement.push(ch);
+            if matches!(ch, ';' | '{' | '}') {
+                out.push((first_line, std::mem::take(&mut statement)));
+            }
+        }
+        statement.push('\n');
+    }
+    out
+}
+
+/// `text` with every `/* ... */` comment removed.
+pub(crate) fn strip_block_comments(text: &str) -> String {
+    re!(r"(?s)/\*.*?\*/").replace_all(text, " ").into_owned()
+}
+
+/// Does this function signature carry an initializer guard -- `initializer`,
+/// `reinitializer(..)` or `onlyInitializing` as a whole token in MODIFIER position?
+/// A comment or a parameter whose name merely contains "initializer" does not count.
+pub(crate) fn initializer_guard_in_signature(signature: &str) -> bool {
+    let modifiers =
+        crate::false_positive_filter::modifier_position(&strip_block_comments(signature));
+    re!(r"\b(?:initializer|reinitializer|onlyInitializing)\b").is_match(&modifiers)
 }

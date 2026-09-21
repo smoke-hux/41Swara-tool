@@ -1551,3 +1551,101 @@ fn rev_counters_nonce_increment_is_nonce_consumption() {
         "Signed Action Missing Replay Protection",
     );
 }
+
+// =====================================================================================
+// Accuracy sweep 2026-09-21 -- missed detections
+//
+// Realistic variants of each planted-bug class, written the way real code spells them.
+// Each fixture keeps the bug and changes only its surface form; the scanner has to see
+// through that form.
+// =====================================================================================
+
+/// `tx.origin` authorization was only recognised as `require/if(… tx.origin ==|!= …)` on
+/// one line with `tx.origin` on the LEFT. Reversed operands, a mapping keyed by
+/// `tx.origin`, a local copy, a multi-line `require(` and a boolean helper all went
+/// unreported -- and the access-control detectors stood down on the bare substring, so
+/// nothing reported those functions at all. The EOA check and a non-auth use stay silent.
+#[test]
+fn fn_tx_origin_auth_is_recognised_in_every_spelling() {
+    let rows = scan("fn_tx_origin_variants.sol");
+    let mut lines: Vec<u64> = rows
+        .iter()
+        .filter(|(_, _, title, _)| title.starts_with("tx.origin Authentication"))
+        .map(|(_, _, _, line)| *line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        vec![17, 22, 28, 34, 41],
+        "reversed, keyed, aliased, multi-line and helper shapes are all tx.origin auth; \
+         `msg.sender == tx.origin` and `emit Paid(tx.origin)` are not:\n{}",
+        describe(&rows)
+    );
+}
+
+/// The unchecked-call detector knew only the literal `.call(` on one line and took any
+/// `(bool` as proof of a check; there was no `.send()` rule at all. A discarded `.send`,
+/// a captured-but-unread `ok`, a multi-line `.call{value: v}(` and a flag that is only
+/// emitted all went unreported. A tested flag, a returned flag and ERC-777's reverting
+/// three-argument `send` stay silent.
+#[test]
+fn fn_unchecked_send_and_call_results_are_reported() {
+    let rows = scan("fn_unchecked_calls.sol");
+    let mut lines: Vec<u64> = rows
+        .iter()
+        .filter(|(_, cat, _, _)| cat == "UncheckedReturnValues")
+        .map(|(_, _, _, line)| *line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        vec![14, 18, 22, 28],
+        "every discarded or untested success flag is a finding; the checked shapes are \
+         not:\n{}",
+        describe(&rows)
+    );
+}
+
+/// The initializer checks matched only `initialize(` on one line, accepted the substring
+/// "initializer" anywhere in the line as the guard, and treated `_disableInitializers()`
+/// as a fix. `init`, a multi-line `initialize(`, a comment `/* initializer */`, a
+/// parameter named `initializerKeeper` and a public `__X_init` were all unreported --
+/// `_disableInitializers()` locks only the implementation's storage, never the proxy's.
+/// Real `reinitializer(n)` / `onlyInitializing` guards, multi-line or not, stay silent.
+#[test]
+fn fn_unguarded_initializers_are_reported_in_every_spelling() {
+    let rows = scan("fn_initializer_variants.sol");
+    let mut lines: Vec<u64> = rows
+        .iter()
+        .filter(|(_, _, title, _)| title == "Unprotected Initializer Function")
+        .map(|(_, _, _, line)| *line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        vec![22, 26, 34, 38, 42],
+        "each unguarded initializer is a finding; the guarded ones are not:\n{}",
+        describe(&rows)
+    );
+}
+
+/// A public `mint` on an ERC-20 child was excused by name (as if `mint` were part of
+/// ERC-20), by its body calling `_mint(` (as if that were a same-name overload), and by a
+/// 20-line window that ran into a neighbouring contract's `_burn(msg.sender, ..)`. The
+/// free mint below produced no finding at all. The guarded mint and the self-service
+/// burn stay silent.
+#[test]
+fn fn_free_mint_on_an_erc20_child_is_reported() {
+    let rows = scan("fn_erc20_free_mint.sol");
+    let access: Vec<(String, u64)> = rows
+        .iter()
+        .filter(|(_, cat, _, _)| cat == "AccessControl")
+        .map(|(_, _, title, line)| (title.clone(), *line))
+        .collect();
+    assert_eq!(
+        access,
+        vec![("Unprotected Critical Function: mint".to_string(), 28)],
+        "only FreeMint.mint is unguarded:\n{}",
+        describe(&rows)
+    );
+}

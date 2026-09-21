@@ -3086,12 +3086,23 @@ impl FalsePositiveFilter {
             }
             VulnerabilityCategory::UninitializedImplementation
             | VulnerabilityCategory::DoubleInitialization => {
-                // Don't report if _disableInitializers is present
-                if scope.contains("_disableInitializers") {
+                // `_disableInitializers()` fixes an uninitialized IMPLEMENTATION only; the
+                // proxy's `initialize` stays callable, so it does not answer double
+                // initialization.
+                if vuln.category == VulnerabilityCategory::UninitializedImplementation
+                    && scope.contains("_disableInitializers")
+                {
                     return false;
                 }
-                // Don't report if initializer modifier is on the function
-                if vuln.code_snippet.contains("initializer") {
+                // Don't report if an initializer guard is on the function, as a modifier
+                // on its whole header -- not a comment or a parameter name in the snippet.
+                let header = ctx.index.local_evidence(vuln.line_number).header;
+                let header = if header.is_empty() {
+                    vuln.code_snippet.clone()
+                } else {
+                    header
+                };
+                if crate::advanced_analysis::initializer_guard_in_signature(&header) {
                     return false;
                 }
                 true

@@ -908,13 +908,23 @@ impl ContractScanner {
             "_checkOwner()",
             "_checkRole(",
             "_checkCanCall(",
-            // tx.origin-based guards ARE authorization attempts (unsafe ones). The
-            // dedicated TxOriginAuth detector reports the real defect, so treat this
-            // as "has a check" here to avoid a redundant missing-access-control finding.
-            "tx.origin ==",
-            "tx.origin!=",
-            "tx.origin !=",
         ];
+
+        // tx.origin-based guards ARE authorization attempts (unsafe ones). The dedicated
+        // TxOriginAuth detector reports the real defect, so treat one as "has a check"
+        // here to avoid a redundant missing-access-control finding -- but only a real
+        // tx.origin AUTH decision, judged by the same statement-level test the detector
+        // uses. `require(tx.origin == msg.sender)` is an EOA check, not authorization.
+        let body: String = lines
+            .iter()
+            .take(function_end.min(lines.len()))
+            .skip(function_start)
+            .map(|(_, l)| *l)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !crate::advanced_analysis::tx_origin_auth_lines(&body).is_empty() {
+            return true;
+        }
 
         for (_, line) in lines
             .iter()
@@ -2830,15 +2840,34 @@ impl ContractScanner {
             VulnerabilityCategory::UninitializedImplementation
             | VulnerabilityCategory::DoubleInitialization => {
                 // `_disableInitializers()` must be called by THIS contract (in code), not
-                // merely named somewhere in the file or in a comment.
-                if local_index(scan_context, code_content)
-                    .contract_scope(line_idx + 1)
-                    .contains("_disableInitializers()")
+                // merely named somewhere in the file or in a comment. It fixes an
+                // UNINITIALIZED IMPLEMENTATION only: it locks the implementation's own
+                // storage, while the proxy's `initialize` stays callable, so it is no
+                // answer to double initialization.
+                if matches!(category, VulnerabilityCategory::UninitializedImplementation)
+                    && local_index(scan_context, code_content)
+                        .contract_scope(line_idx + 1)
+                        .contains("_disableInitializers()")
                 {
                     return false;
                 }
-                // Don't report if initializer modifier is present on the function
-                if line.contains("initializer") {
+                // Don't report if an initializer guard is on the function -- as a
+                // modifier, judged on the whole signature. The raw line test accepted
+                // `external /* initializer */` and a parameter named `initializerKeeper`.
+                let signature: String = lines[line_idx..]
+                    .iter()
+                    .take(12)
+                    .map(|(_, l)| *l)
+                    .scan(false, |done, l| {
+                        if *done {
+                            return None;
+                        }
+                        *done = l.contains('{') || l.contains(';');
+                        Some(l)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if crate::advanced_analysis::initializer_guard_in_signature(&signature) {
                     // For DoubleInitialization, the modifier IS the fix
                     if matches!(category, VulnerabilityCategory::DoubleInitialization) {
                         return false;

@@ -76,7 +76,7 @@ fn mask_non_code(content: &str) -> String {
     String::from_utf8(bytes).expect("masking preserves UTF-8")
 }
 
-fn closing_delimiter(code: &str, open: usize, left: u8, right: u8) -> Option<usize> {
+pub(crate) fn closing_delimiter(code: &str, open: usize, left: u8, right: u8) -> Option<usize> {
     let mut depth = 0usize;
     for (offset, &byte) in code.as_bytes().get(open..)?.iter().enumerate() {
         if byte == left {

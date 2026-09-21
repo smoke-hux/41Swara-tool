@@ -297,7 +297,10 @@ fn item4_real_guard_still_suppresses_the_finding() {
 #[test]
 fn item7_next_functions_guard_does_not_excuse_this_one() {
     let findings = scan("forward_window.sol");
-    let found = titled(&findings, "Missing Access Control");
+    // Either access-control detector may carry it: the advanced detector had the same
+    // flat-window defect and, fixed, now reports this function itself.
+    let mut found = titled(&findings, "Missing Access Control");
+    found.extend(titled(&findings, "Unprotected Critical Function"));
     assert!(
         found.iter().any(|f| f.line == 9),
         "`withdrawFees` must keep its finding although the NEXT function writes \
