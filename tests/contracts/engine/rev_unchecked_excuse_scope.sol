@@ -27,4 +27,33 @@ contract Vault {
             count += 1;
         }
     }
+
+    struct Order {
+        uint256 price;
+    }
+
+    mapping(address => uint256) public a;
+    mapping(address => uint256) public b;
+
+    /// The rule's match stops at `count += 1`, because its regex does not recognise
+    /// `order.price * qty`; the shortcut must still see the rest of the block.
+    function fill(Order calldata order, uint256 qty) external {
+        unchecked {
+            count += 1;
+            total = order.price * qty;
+        }
+    }
+
+    /// The first block is excused by its own guard. Its add is itself UNCHECKED, though,
+    /// so it bounds nothing for the second block, which only shares `amount` with that
+    /// guard.
+    function credit(address owner, uint256 amount) external {
+        if (a[msg.sender] > type(uint256).max - amount) revert();
+        unchecked {
+            a[msg.sender] += amount;
+        }
+        unchecked {
+            b[owner] += amount;
+        }
+    }
 }

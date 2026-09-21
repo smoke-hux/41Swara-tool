@@ -254,9 +254,12 @@ impl AdvancedAnalyzer {
         // `_useUnorderedNonce(...)`, `consumeNonce(...)`, `invalidateNonce(...)`. The old
         // pairing of `replay_guard` (a standalone word `nonce`) with `replay_write` missed
         // these: in ERC20Permit the only nonce token is `_useNonce`, which is not the *word*
-        // `nonce`, so a correctly replay-protected permit() was reported Critical.
-        let nonce_consume_call =
-            re!(r"(?i)\b_?(?:use|consume|spend|invalidate|increment|burn)\w*nonce\w*\s*\(");
+        // `nonce`, so a correctly replay-protected permit() was reported Critical. The same
+        // holds for the OZ 3.x `Counters` form `_nonces[owner].increment()`
+        // (draft-ERC20Permit), where the verb is a method call ON the nonce.
+        let nonce_consume_call = re!(
+            r"(?i)\b_?(?:use|consume|spend|invalidate|increment|burn)\w*nonce\w*\s*\(|\b_?nonces?\s*(?:\[[^\]]*\])?\s*\.\s*increment\s*\("
+        );
         // An EXTERNAL allowance spend: `token.transferFrom(src, ..)`, `IERC20(t).safeTransferFrom(src, ..)`.
         // Group 1 = receiver, 2 = first argument, 3 = second argument. A receiver is
         // required on purpose: a bare `transferFrom(from, to, id)` / `_safeTransferFrom(from, ..)`

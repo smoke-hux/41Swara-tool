@@ -1541,8 +1541,13 @@ fn rev_typo_rule_still_reports_misspellings_inside_identifiers() {
 
 /// OpenZeppelin 3.x `draft-ERC20Permit` advances the nonce with the `Counters` library,
 /// `_nonces[owner].increment()`. The `block.chainid` suppression this branch removed used
-/// to hide the fact that the nonce check did not recognise it.
+/// to hide the fact that the nonce check did not recognise it. The function-scoped
+/// "Signed Action Missing Replay Protection" check had the same blind spot.
 #[test]
 fn rev_counters_nonce_increment_is_nonce_consumption() {
     assert_absent("rev_permit_counters_nonce.sol", "Permit Signature Replay");
+    assert_absent(
+        "rev_permit_counters_nonce.sol",
+        "Signed Action Missing Replay Protection",
+    );
 }

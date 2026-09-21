@@ -1088,9 +1088,10 @@ fn rev_unchecked_shortcuts_do_not_excuse_a_multiplication() {
     lines.sort_unstable();
     assert_eq!(
         lines,
-        vec![18, 25],
-        "`amount + FEE` does not bound `amount * multiplier`, and `count += 1` does not \
-         excuse `total = price * qty`:\n{}",
+        vec![18, 25, 41, 55],
+        "`amount + FEE` does not bound `amount * multiplier`; `count += 1` excuses neither \
+         `total = price * qty` nor a later `order.price * qty` the rule's match stopped \
+         short of; and an UNCHECKED `+= amount` is no checked accumulation:\n{}",
         summary(&findings)
     );
 }

@@ -1800,6 +1800,31 @@ impl FalsePositiveFilter {
             .join("\n");
         let operands = Self::operand_names(&block);
 
+        // The two shortcuts below excuse the WHOLE block, so they must see all of it. The
+        // reported span above ends where the rule's regex stopped matching -- at the last
+        // arithmetic it recognises, or at the first inner `}` -- so a statement past that
+        // point (`total = order.price * qty;` after a `count += 1;`) was never inspected.
+        // Widen to the real extent of the enclosing `unchecked { }`. The guard test (3)
+        // keeps the reported span's operands: more names would only make a guard easier
+        // to find.
+        let mut block_start = line;
+        while block_start > callable.start && ctx.index.in_unchecked_block(block_start - 1) {
+            block_start -= 1;
+        }
+        let mut whole_end = block_end;
+        while whole_end < callable.end && ctx.index.in_unchecked_block(whole_end + 1) {
+            whole_end += 1;
+        }
+        let block: String = ctx
+            .index
+            .lines
+            .iter()
+            .take(whole_end)
+            .skip(block_start.saturating_sub(1))
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+
         // Does the block SUBTRACT? Underflow is the dangerous direction, and the two
         // widenings below are both arguments about addition only.
         let subtracts = re!(r"-=|--|\w\s*-\s*\w").is_match(&block);
@@ -1839,12 +1864,12 @@ impl FalsePositiveFilter {
         // FEE;` ahead of `unchecked { s += amount * multiplier; }` -- proves nothing, and
         // a preceding checked add proves nothing about an unchecked subtraction either.
         let compound_add = re!(r"\+=\s*([^;]+?)\s*;");
-        let earlier: Vec<&str> = ctx
-            .index
-            .lines
-            .iter()
-            .take(line.saturating_sub(1))
-            .skip(callable.start.saturating_sub(1))
+        // Only CHECKED statements count: every line inside an earlier `unchecked { }` is
+        // dropped, not just its header, or `unchecked { a[u] += amount; }` would vouch
+        // for a second `unchecked { b[u] += amount; }`.
+        let earlier: Vec<&str> = (callable.start..block_start)
+            .filter(|&n| !ctx.index.in_unchecked_block(n))
+            .filter_map(|n| ctx.index.lines.get(n - 1))
             .map(String::as_str)
             .filter(|text| !text.contains("unchecked"))
             .collect();
