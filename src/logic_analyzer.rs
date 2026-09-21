@@ -750,16 +750,35 @@ impl LogicAnalyzer {
         for func in functions {
             // Check for division without zero check
             if func.body.contains(" / ") || func.body.contains("/=") {
+                // The declarations visible to this function, computed once (never per
+                // divisor): the index itself is memoised, but the scope text is not.
+                let scope = crate::false_positive_filter::SourceIndex::for_source(content)
+                    .contract_scope(func.line_start);
+                let constant_declarations: Vec<&str> = scope
+                    .lines()
+                    .filter(|l| l.contains(" constant ") || l.contains(" immutable "))
+                    .collect();
                 for caps in divisor_pattern.captures_iter(&func.body) {
                     if let Some(divisor) = caps.get(1) {
                         let divisor_name = divisor.as_str();
-                        // Skip constants and literals
+                        // Skip literals ...
                         if divisor_name
                             .chars()
                             .next()
                             .map(|c| c.is_numeric())
                             .unwrap_or(false)
                         {
+                            continue;
+                        }
+                        // ... and named compile-time constants. `(amount * bps) /
+                        // DENOMINATOR` with `uint256 internal constant DENOMINATOR = 10_000`
+                        // cannot divide by zero, and no `require` can be written for it: a
+                        // constant zero divisor does not compile. The declaration is looked
+                        // up in the finding's own contract/library, in code.
+                        let is_constant = constant_declarations
+                            .iter()
+                            .any(|l| l.contains(divisor_name));
+                        if is_constant {
                             continue;
                         }
 
@@ -1242,14 +1261,19 @@ impl LogicAnalyzer {
         // First depositor inflation attack
         for func in functions {
             if func.name.to_lowercase() == "deposit" {
+                // Evidence must belong to the vault's OWN contract. Read from the whole
+                // file, an unrelated contract's `MIN_SHARES` constant -- or the words in a
+                // comment -- removed the finding from a vault that has no such protection.
+                let scope = crate::false_positive_filter::SourceIndex::for_source(content)
+                    .contract_scope(func.line_start);
                 let has_minimum_shares = func.body.contains("minShares")
                     || func.body.contains("MIN_DEPOSIT")
-                    || content.contains("_initialConvertToShares")
-                    || content.contains("MIN_SHARES")
-                    || content.contains("MIN_ASSETS")
-                    || content.contains("INITIAL_DEPOSIT")
-                    || content.contains("_decimalsOffset")
-                    || content.contains("VIRTUAL_OFFSET");
+                    || scope.contains("_initialConvertToShares")
+                    || scope.contains("MIN_SHARES")
+                    || scope.contains("MIN_ASSETS")
+                    || scope.contains("INITIAL_DEPOSIT")
+                    || scope.contains("_decimalsOffset")
+                    || scope.contains("VIRTUAL_OFFSET");
 
                 if !has_minimum_shares {
                     vulnerabilities.push(Vulnerability::high_confidence(

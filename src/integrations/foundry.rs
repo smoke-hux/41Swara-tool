@@ -44,7 +44,19 @@ pub struct CorrelationResult {
     pub finding_title: String,
     pub test_exists: bool,
     pub test_passes: bool,
+    /// A generated PoC that skipped because `POC_TARGET` is unset is neither a pass nor a
+    /// failure; it used to be reported as "fail".
+    pub test_skipped: bool,
     pub test_name: Option<String>,
+}
+
+/// What `generate_poc_tests` produced, including what it could not write. Write failures
+/// used to be swallowed by `if fs::write(..).is_ok()`, so `--generate-poc` could report
+/// nothing at all and exit 0.
+#[derive(Debug, Default)]
+pub struct PocGeneration {
+    pub files: Vec<String>,
+    pub errors: Vec<String>,
 }
 
 /// Foundry test result from `forge test --json`.
@@ -105,6 +117,36 @@ fn extract_function_name(code: &str) -> Option<String> {
         .map(|m| m.as_str().to_string())
 }
 
+/// The enclosing function named by a finding title, e.g. "Reentrancy in `withdraw`" or
+/// "Missing Access Control in Vault::setOwner" -> `withdraw` / `setOwner`.
+///
+/// Only the matched *line* is searched for a `function` keyword, so a finding inside a
+/// function body produced the placeholder `target` in the PoC header even though the
+/// enclosing function is right there in the title.
+fn function_from_title(title: &str) -> Option<String> {
+    static IN_FN: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\bin\s+`?(?:[A-Za-z_]\w*\s*(?:::|\.))?([A-Za-z_]\w*)\s*(?:\(\))?`?\s*$")
+            .expect("valid title fn regex")
+    });
+    IN_FN
+        .captures(title.trim())
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+        .filter(|name| name.len() > 1)
+}
+
+/// Only Critical/High findings get a generated PoC.
+fn is_poc_candidate(vuln: &Vulnerability) -> bool {
+    vuln.severity == VulnerabilitySeverity::Critical || vuln.severity == VulnerabilitySeverity::High
+}
+
+/// The function a PoC header should name for this finding.
+fn poc_function(vuln: &Vulnerability) -> String {
+    extract_function_name(&vuln.code_snippet)
+        .or_else(|| function_from_title(&vuln.title))
+        .unwrap_or_else(|| "target".to_string())
+}
+
 /// Extract a `contract <Name>` identifier from surrounding context, if present.
 fn extract_contract_name(code: &str) -> Option<String> {
     static CONTRACT_RE: Lazy<Regex> = Lazy::new(|| {
@@ -125,20 +167,37 @@ impl FoundryIntegration {
         }
     }
 
-    /// Generate PoC Foundry tests for all Critical/High findings.
-    pub fn generate_poc_tests(&self, vulnerabilities: &[Vulnerability]) -> Vec<String> {
-        let mut generated_files = Vec::new();
+    /// Same, but writing PoCs to an explicit directory (`--poc-out`) instead of
+    /// `<project>/test/poc`, which is inside the tree the scanner just walked.
+    pub fn with_output_dir(project_path: &str, out_dir: std::path::PathBuf) -> Self {
+        Self {
+            project_path: project_path.to_string(),
+            test_output_dir: out_dir.to_string_lossy().to_string(),
+        }
+    }
 
-        let _ = fs::create_dir_all(&self.test_output_dir);
-
-        for (idx, vuln) in vulnerabilities
+    /// Which findings get a PoC. Shared with the correlator so the `poc_NN` tag a test
+    /// carries is the same number the correlation looks for.
+    pub fn poc_candidates(vulnerabilities: &[Vulnerability]) -> Vec<&Vulnerability> {
+        vulnerabilities
             .iter()
-            .filter(|v| {
-                v.severity == VulnerabilitySeverity::Critical
-                    || v.severity == VulnerabilitySeverity::High
-            })
-            .enumerate()
-        {
+            .filter(|v| is_poc_candidate(v))
+            .collect()
+    }
+
+    /// Generate PoC Foundry tests for all Critical/High findings.
+    pub fn generate_poc_tests(&self, vulnerabilities: &[Vulnerability]) -> PocGeneration {
+        let mut generated = PocGeneration::default();
+
+        if let Err(e) = fs::create_dir_all(&self.test_output_dir) {
+            generated.errors.push(format!(
+                "cannot create PoC output directory '{}': {e}",
+                self.test_output_dir
+            ));
+            return generated;
+        }
+
+        for (idx, vuln) in Self::poc_candidates(vulnerabilities).iter().enumerate() {
             let test_content = self.generate_test_for_vulnerability(vuln, idx + 1);
             let file_name = format!(
                 "{}/PoC_{:02}_{}.t.sol",
@@ -147,12 +206,15 @@ impl FoundryIntegration {
                 self.sanitize_name(&vuln.title)
             );
 
-            if fs::write(&file_name, &test_content).is_ok() {
-                generated_files.push(file_name);
+            match fs::write(&file_name, &test_content) {
+                Ok(()) => generated.files.push(file_name),
+                Err(e) => generated
+                    .errors
+                    .push(format!("cannot write PoC '{file_name}': {e}")),
             }
         }
 
-        generated_files
+        generated
     }
 
     /// Generate a PoC test string for a specific vulnerability (public for testing/reuse).
@@ -185,8 +247,7 @@ impl FoundryIntegration {
         let contract =
             extract_contract_name(vuln.context_before.as_deref().unwrap_or(&vuln.code_snippet))
                 .unwrap_or_else(|| "Victim".to_string());
-        let func =
-            extract_function_name(&vuln.code_snippet).unwrap_or_else(|| "target".to_string());
+        let func = poc_function(vuln);
         format!(
             r#"// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.0;
@@ -219,8 +280,9 @@ import "forge-std/Test.sol";
     }
 
     fn generate_reentrancy_test(&self, vuln: &Vulnerability, test_name: &str) -> String {
-        let func =
-            extract_function_name(&vuln.code_snippet).unwrap_or_else(|| "withdraw".to_string());
+        let func = extract_function_name(&vuln.code_snippet)
+            .or_else(|| function_from_title(&vuln.title))
+            .unwrap_or_else(|| "withdraw".to_string());
         let contract_name = self.sanitize_name(&vuln.title);
         format!(
             r#"{header}
@@ -308,8 +370,9 @@ contract ReentrancyAttacker {{
     }
 
     fn generate_oracle_test(&self, vuln: &Vulnerability, test_name: &str) -> String {
-        let func =
-            extract_function_name(&vuln.code_snippet).unwrap_or_else(|| "getPrice".to_string());
+        let func = extract_function_name(&vuln.code_snippet)
+            .or_else(|| function_from_title(&vuln.title))
+            .unwrap_or_else(|| "getPrice".to_string());
         let contract_name = self.sanitize_name(&vuln.title);
         format!(
             r#"{header}
@@ -413,7 +476,9 @@ contract {contract} is Test {{
     }
 
     fn generate_mev_test(&self, vuln: &Vulnerability, test_name: &str) -> String {
-        let func = extract_function_name(&vuln.code_snippet).unwrap_or_else(|| "swap".to_string());
+        let func = extract_function_name(&vuln.code_snippet)
+            .or_else(|| function_from_title(&vuln.title))
+            .unwrap_or_else(|| "swap".to_string());
         let contract_name = self.sanitize_name(&vuln.title);
         format!(
             r#"{header}
@@ -463,8 +528,9 @@ contract {contract} is Test {{
     }
 
     fn generate_flash_loan_test(&self, vuln: &Vulnerability, test_name: &str) -> String {
-        let func =
-            extract_function_name(&vuln.code_snippet).unwrap_or_else(|| "execute".to_string());
+        let func = extract_function_name(&vuln.code_snippet)
+            .or_else(|| function_from_title(&vuln.title))
+            .unwrap_or_else(|| "execute".to_string());
         let contract_name = self.sanitize_name(&vuln.title);
         format!(
             r#"{header}
@@ -541,8 +607,7 @@ contract FlashLoanExploiter {{
     }
 
     fn generate_generic_test(&self, vuln: &Vulnerability, test_name: &str) -> String {
-        let func =
-            extract_function_name(&vuln.code_snippet).unwrap_or_else(|| "target".to_string());
+        let func = poc_function(vuln);
         let contract_name = self.sanitize_name(&vuln.title);
         format!(
             r#"{header}
@@ -614,8 +679,16 @@ contract {contract} is Test {{
             Err(e) => return Err(ForgeRunError::Io(e.to_string())),
         };
 
+        // Drain both pipes on their own threads *while* polling. Polling `try_wait()`
+        // without reading meant a forge run whose output exceeded the OS pipe buffer
+        // (64 KiB on Linux — an ordinary `forge test --json` on a real project) blocked
+        // on write forever and was then reported as a 300 s timeout.
+        let stdout_reader = super::spawn_reader(child.stdout.take());
+        let stderr_reader = super::spawn_reader(child.stderr.take());
+
         // Poll for completion so we can enforce a wall-clock timeout without extra deps.
         let start = Instant::now();
+        let mut timed_out = false;
         loop {
             match child.try_wait() {
                 Ok(Some(_status)) => break,
@@ -623,21 +696,28 @@ contract {contract} is Test {{
                     if start.elapsed() >= FORGE_TEST_TIMEOUT {
                         let _ = child.kill();
                         let _ = child.wait();
-                        return Err(ForgeRunError::TimedOut(FORGE_TEST_TIMEOUT));
+                        timed_out = true;
+                        break;
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                Err(e) => return Err(ForgeRunError::Io(e.to_string())),
+                Err(e) => {
+                    let _ = child.kill();
+                    return Err(ForgeRunError::Io(e.to_string()));
+                }
             }
         }
 
-        let output = child
-            .wait_with_output()
-            .map_err(|e| ForgeRunError::Io(e.to_string()))?;
+        if timed_out {
+            // Do not block on the drain: a killed `forge` can leave `solc` holding the
+            // pipe, and waiting for it would defeat the timeout.
+            return Err(ForgeRunError::TimedOut(FORGE_TEST_TIMEOUT));
+        }
+        let stdout = super::collect_reader_completed(&stdout_reader);
+        drop(stderr_reader);
 
         // `forge test` exits non-zero when tests fail; that is still valid, parseable
         // output for correlation. We parse stdout regardless of exit status.
-        let stdout = String::from_utf8_lossy(&output.stdout);
         let results = Self::parse_forge_json(&stdout);
         if results.is_empty() {
             return Err(ForgeRunError::NoParseableOutput);
@@ -688,23 +768,41 @@ contract {contract} is Test {{
     ) -> Vec<CorrelationResult> {
         let mut correlations = Vec::new();
 
+        // `generate_poc_tests` numbers PoCs over the Critical/High subset only, so the
+        // enumeration index of the full finding list is a different number: finding #7
+        // was matched against `poc_07`, which belongs to a different finding entirely,
+        // and low-severity findings "corroborated" someone else's test.
+        let mut poc_number: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
+        let mut poc_seen = 0usize;
+        for (idx, vuln) in vulnerabilities.iter().enumerate() {
+            if is_poc_candidate(vuln) {
+                poc_seen += 1;
+                poc_number.insert(idx, poc_seen);
+            }
+        }
+
         for (idx, vuln) in vulnerabilities.iter().enumerate() {
             let finding_id = format!("F-{:03}", idx + 1);
             let sanitized_title = self.sanitize_name(&vuln.title).to_lowercase();
-            let poc_tag = format!("poc_{:02}", idx + 1);
+            let poc_tag = poc_number.get(&idx).map(|n| format!("poc_{n:02}"));
 
             let matching_test = test_results.iter().find(|t| {
                 let n = t.name.to_lowercase();
-                n.contains(&sanitized_title) || n.contains(&poc_tag)
+                (!sanitized_title.is_empty() && n.contains(&sanitized_title))
+                    || poc_tag.as_ref().is_some_and(|tag| n.contains(tag))
             });
 
-            let (test_exists, test_passes, test_name) = match matching_test {
+            let (test_exists, test_passes, test_skipped, test_name) = match matching_test {
                 Some(test) => {
                     let status = test.status.to_lowercase();
                     let passes = status == "pass" || status == "success";
-                    (true, passes, Some(test.name.clone()))
+                    // A generated PoC skips until the auditor supplies POC_TARGET; that
+                    // is "not run", not "the finding was disproved".
+                    let skipped = status == "skipped" || status == "skip";
+                    (true, passes, skipped, Some(test.name.clone()))
                 }
-                None => (false, false, None),
+                None => (false, false, false, None),
             };
 
             correlations.push(CorrelationResult {
@@ -712,6 +810,7 @@ contract {contract} is Test {{
                 finding_title: vuln.title.clone(),
                 test_exists,
                 test_passes,
+                test_skipped,
                 test_name,
             });
         }
@@ -773,6 +872,7 @@ mod tests {
 
     fn vuln(category: VulnerabilityCategory, title: &str, snippet: &str) -> Vulnerability {
         Vulnerability {
+            rule_id: None,
             severity: VulnerabilitySeverity::High,
             category,
             title: title.to_string(),
@@ -945,6 +1045,66 @@ mod tests {
         assert_eq!(parsed2.len(), 1);
         assert_eq!(parsed2[0].name, "test_bar()");
         assert_eq!(parsed2[0].status, "Failure");
+    }
+
+    #[test]
+    fn poc_numbering_matches_the_correlation_index() {
+        let out_dir = std::env::temp_dir().join(format!("41swara-poc-idx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out_dir);
+        let fi = FoundryIntegration::with_output_dir("/tmp/proj", out_dir.clone());
+        // A Low finding first: PoCs are generated for Critical/High only, so the High
+        // finding is `poc_01` even though it is the second finding. The correlator used to
+        // look for `poc_02` and "corroborate" whatever test happened to carry that tag.
+        let mut low = vuln(
+            VulnerabilityCategory::GasOptimization,
+            "Gas waste",
+            "uint256 x;",
+        );
+        low.severity = VulnerabilitySeverity::Low;
+        let high = vuln(
+            VulnerabilityCategory::Reentrancy,
+            "Reentrancy in claim",
+            "function claim()",
+        );
+        let findings = vec![low, high];
+
+        let generated = fi.generate_poc_tests(&findings);
+        assert_eq!(generated.files.len(), 1, "{:?}", generated);
+        assert!(generated.files[0].contains("PoC_01"));
+
+        let results = vec![ForgeTestResult {
+            name: "test_PoC_01_Reentrancy_in_claim()".to_string(),
+            status: "skipped".to_string(),
+        }];
+        let corr = fi.correlate_findings(&findings, &results);
+        assert!(!corr[0].test_exists, "the Low finding has no PoC");
+        assert!(corr[1].test_exists, "poc_01 belongs to the High finding");
+        // A generated PoC skips until POC_TARGET is set: not a pass, not a failure.
+        assert!(!corr[1].test_passes);
+        assert!(corr[1].test_skipped);
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn a_finding_title_supplies_the_enclosing_function() {
+        assert_eq!(
+            function_from_title("Reentrancy in withdraw").as_deref(),
+            Some("withdraw")
+        );
+        assert_eq!(
+            function_from_title("Missing Access Control in Vault::setOwner").as_deref(),
+            Some("setOwner")
+        );
+        assert_eq!(function_from_title("Floating Pragma").as_deref(), None);
+        // The snippet wins when it names a function; otherwise the title does.
+        let mut v = vuln(
+            VulnerabilityCategory::Reentrancy,
+            "Reentrancy in claim",
+            "balances[msg.sender] = 0;",
+        );
+        assert_eq!(poc_function(&v), "claim");
+        v.title = "Floating Pragma".to_string();
+        assert_eq!(poc_function(&v), "target");
     }
 
     #[test]

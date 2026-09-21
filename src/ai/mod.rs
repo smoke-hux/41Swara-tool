@@ -146,7 +146,8 @@ impl Default for AiConfig {
             max_requests: 200,
             concurrency: 4,
             cache: true,
-            cache_dir: Some(PathBuf::from(".")),
+            // NOT the working directory: see verdict_cache::default_cache_dir.
+            cache_dir: Some(crate::ai::verdict_cache::default_cache_dir()),
             // Downgrade by default: a scanner that silently deletes findings on a
             // model's say-so is worse than one that mislabels a few.
             fp_policy: FpPolicy::Downgrade,

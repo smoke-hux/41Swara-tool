@@ -204,6 +204,150 @@ A change in the scanner's own version is a warning, not a failure.
 
 ---
 
+## What the count harness cannot see: rule liveness
+
+Everything above compares **counts** against a committed baseline. That makes
+regressions in what the scanner already detects visible, and it is structurally
+blind to what the scanner *never* detected.
+
+Consider a rule whose regex cannot match Solidity, or whose category is always
+suppressed by a filter, or which a better sibling finding always dedups away.
+It reports nothing, on any file, ever:
+
+- the **clean corpus** total does not move — the rule adds no false positive;
+- the **vuln corpus** total does not move either, because the corpus contains no
+  instance of the shape;
+- the **`// EXPECT:` markers** do not help. They assert that a *category* is
+  reported on a file, and a dead rule's category is almost always still produced
+  by some other rule, so the marker stays green.
+
+A rule that never fires is indistinguishable from a clean codebase. Eleven of
+them reached v0.14.0 in exactly that state — a regex that could never match, a
+category whose filter always suppressed it, a guard that treated the rule's own
+premise as its excuse — and not one of them moved a single number in this
+harness.
+
+### The liveness test
+
+`src/scanner.rs`, test module `rule_liveness_tests`, test
+`every_declared_rule_fires_on_something`. It runs on every `cargo test`.
+
+It lives in-crate rather than under `tests/` because the catalogue is built by a
+private function; only an in-crate test can enumerate it alongside the scanner
+that consumes it. It sits next to `line_prefilter_tests`, which walks the same
+fixtures for a different invariant.
+
+What it does:
+
+1. **Enumerates the catalogue** — `create_vulnerability_rules()` plus
+   `create_version_specific_rules()` for all five compiler generations. Rules are
+   grouped by title for the report and the allowlist, and each also carries its
+   `RuleId`: the catalogue it came from and its index within it. 144 rules at the
+   time of writing.
+2. **Scans every `.sol` file** under `tests/corpus/vuln/`, `tests/corpus/clean/`,
+   `tests/contracts/` (recursively) and `test_contracts/` — close to 300 files —
+   with the scanner in its **default configuration**. The full pipeline, not the
+   raw regexes: a rule that matches and is then filtered, reachability-dropped or
+   merged away has not fired, and that is the point.
+3. **Records the `RuleId` carried by every finding that survived**, and requires
+   each declared title to have at least one of its positions among them. A title
+   declared in several rule sets is alive if any of them fired — a rule gated to
+   0.4 is not dead merely because the 0.8 corpus cannot reach it.
+
+Liveness is keyed on that `RuleId`, not on the finding's title, because titles are
+not unique across subsystems. `Unchecked Low-Level Call` and `Flash Loan Price
+Manipulation Vector` are each declared by a regex rule in `src/vulnerabilities.rs`
+**and** emitted independently by `src/advanced_analysis.rs`. For as long as the
+sweep matched on the title string, either regex rule could have been broken
+without the sweep noticing, because the analyzer's same-named finding kept
+answering for it — the exact failure this module exists to catch, occurring inside
+the module itself.
+
+Keying on the identity the finding carries also removed a step. Reported titles
+are not always the rule's title verbatim: an analyzer layer can prefix a bracketed
+tag (`[EIP-3156] `, `[Threat Model] `, `[Slither] `) and some findings append the
+contract or function they were found in after a colon
+(`Unprotected Critical Function: withdraw`). The sweep used to strip both forms
+back off before comparing, and skipping that was not a small error — its first run
+reported 18 dead rules, all 18 of them prefixes. A `RuleId` is unaffected by
+decoration, so that normalisation is gone.
+
+Two properties hold the scheme up, and the sweep cannot notice losing either, so
+`catalogue_ids_are_distinct_and_stable_across_builds` asserts them directly.
+**Distinct**: every catalogue position must stamp a different id, because ids
+shared between rules would let one rule's firing mark every rule sharing it alive
+— green while guarding nothing. **Stable**: both builders must produce the same
+rules in the same order on every call, because the sweep and the scanner each
+build their own copy and compare ids across them.
+
+### The allowlist
+
+Some rules are legitimately unexercised — the corpus simply has no instance of
+the shape. `UNEXERCISED_RULES` in the same module lists them, **each with a
+one-line reason**, and it is as much the deliverable as the test is. It converts
+an invisible hole into a reviewed list: every entry is a rule that nothing in the
+suite guards, stated out loud, with a standing invitation to write the fixture
+and delete the line.
+
+The test asserts the list in **both directions**, so it cannot rot:
+
+| Failure | Meaning | What to do |
+| --- | --- | --- |
+| A declared rule fired on nothing and is not listed | The rule is dead, or the corpus lacks its shape | Fix the rule, add a fixture, or add an entry with a reason |
+| A listed rule fired | The rule is alive again | Delete the entry — while it is listed, the test does not guard that rule |
+| A listed title is not in the catalogue | The rule was renamed or deleted | Drop the entry, or correct the title |
+
+Entries marked `// pending: pre-0.8 corpus` are gated to compiler generations the
+corpus barely contains; they are expected to disappear as pre-0.8 fixtures land.
+
+### Reading a failure
+
+Each dead rule is reported with its category, whether it is single-line or
+multiline, which rule sets declare it, and a diagnosis that separates the two
+causes you must tell apart:
+
+```
+  * Withdrawal Balance Update Logic
+      category LogicError | multiline | applies to: base
+      pattern matches NOTHING in the corpus -> the corpus lacks the shape, or the
+      pattern cannot match Solidity at all
+
+  * Unprotected Selfdestruct
+      category AccessControl | single-line | applies to: 0.6, 0.7, 0.8
+      pattern matches 4 file(s) but no finding survived -> a filter, a dedup group,
+      or a version gate removed it; first match at
+      tests/contracts/modern/phase6_modern_vulnerabilities.sol:38 selfdestruct(payable(msg.sender));
+```
+
+The first form means **write a fixture** (or the pattern is broken — check it
+against real Solidity). The second means the shape *is* in the corpus and
+something downstream removed the finding: usually a false-positive filter or a
+deduplication group, occasionally a rule that can never outrank its sibling. The
+second form is the more interesting failure; it is where the eleven dead rules of
+v0.14.0 were hiding.
+
+The diagnosis pass only runs when the test is failing, so a green run pays
+nothing for it.
+
+### Cost and scope
+
+The sweep scans the whole fixture set in parallel and takes roughly 10–13 seconds
+in a debug build. That is the price of the guarantee — a subset would leave the
+un-sampled fixtures unable to keep any rule alive — and it is paid once per
+`cargo test`, not per test.
+
+The sweep covers the regex rule catalogue in `src/vulnerabilities.rs`. The EIP
+analyzer keeps its own catalogue of titled patterns in `src/eip_analyzer.rs`
+(`EIPAnalyzer::create_eip_vulnerabilities`), which is private to that module and
+therefore out of reach; extending the sweep to it needs that constructor, or the
+`eip_vulnerabilities` field, made `pub(crate)`. The same applies to the titled
+detections in `advanced_analysis.rs`, `detections_2026.rs` and the DeFi
+analyzers, which build findings inline rather than from an enumerable list. Their
+findings carry no `RuleId`, which is also what stops them vouching for a catalogue
+rule that happens to share their title.
+
+---
+
 ## Updating the baseline
 
 **Updating the baseline is a deliberate, reviewed act. It is not a way to
@@ -364,4 +508,5 @@ Important properties of this mode:
 | `tests/corpus/clean/` | False-positive corpus. |
 | `tests/corpus/vuln/` | False-negative corpus, with `// EXPECT:` declarations. |
 | `tests/corpus/baseline.json` | Committed baseline, generated by a real run. |
+| `src/scanner.rs` | `rule_liveness_tests` — the dead-rule sweep, its allowlist, and the catalogue-id invariants the sweep rests on. |
 | `.github/workflows/ci.yml` | The `benchmark` job that gates merges. |

@@ -258,7 +258,16 @@ jobs:
           set -euo pipefail
           results="${{ join(needs.*.result, ',') }}"
           echo "gating job results: ${results}"
-          case "${results}" in
-            *failure*|*cancelled*) echo "::error::a required job did not succeed"; exit 1 ;;
-          esac
+          # `skipped` used to pass this gate: a job that never ran (a `if:` condition that
+          # stopped matching, a cancelled dependency) silently satisfied the required
+          # check. Only `success` is acceptable for a gating job.
+          IFS=',' read -r -a statuses <<<"${results}"
+          failed=0
+          for status in "${statuses[@]}"; do
+            if [ "${status}" != "success" ]; then
+              echo "::error::a required job did not succeed (result: ${status})"
+              failed=1
+            fi
+          done
+          [ "${failed}" -eq 0 ] || exit 1
           echo "all gating jobs succeeded"

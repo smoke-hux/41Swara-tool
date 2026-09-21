@@ -48,7 +48,11 @@ recommendation = "Resolve all TODO/FIXME comments before deployment"
 # =============================================================================
 # Built-in Rule Overrides
 # =============================================================================
-# Override severity or disable built-in rules by their SWC/41S ID.
+# Override severity or disable rules by the ID the finding reports (`swc_id.id`):
+# an SWC-1xx / 41S-0xx id, or the `id` of one of the [[rules]] above. Applied to the
+# finished finding list, so analyzer and compiler-version findings are covered too; a
+# severity override also recomputes the CVSS score and the P1/P2/P3 priority.
+# IDs that match nothing in a scan are reported on stderr.
 
 # Example: Upgrade AVS slashing risk to Critical for EigenLayer projects
 # [[overrides]]

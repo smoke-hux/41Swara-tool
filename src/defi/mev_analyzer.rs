@@ -31,7 +31,14 @@ pub struct MEVAnalyzer {
 impl MEVAnalyzer {
     pub fn new() -> Self {
         Self {
-            swap_pattern: Regex::new(r"function\s+swap\w*\s*\([^)]*\)").unwrap(),
+            // `function swap\w*` also matched Gnosis Safe's `swapOwner(address,address,address)`
+            // -- an owner rotation, not a trade -- which then drew a Critical and a High from
+            // the branches below. A trade moves an AMOUNT, so require a numeric/array
+            // parameter; `swapOwner`'s three `address` parameters do not qualify.
+            swap_pattern: Regex::new(
+                r"function\s+swap\w*\s*\([^)]*\b(?:uint\d*|int\d*|address\[\]|uint\d*\[\])\s",
+            )
+            .unwrap(),
             liquidate_pattern: Regex::new(r"function\s+liquidate\w*\s*\([^)]*\)").unwrap(),
             auction_pattern: Regex::new(r"function\s+(bid|auction|mint)\w*\s*\([^)]*\)").unwrap(),
             commit_reveal_pattern: Regex::new(r"commit|reveal|hash|Commit|Reveal").unwrap(),
@@ -72,51 +79,21 @@ impl MEVAnalyzer {
 
         for (idx, line) in content.lines().enumerate() {
             if self.swap_pattern.is_match(line) {
-                // Check for slippage protection
-                let has_slippage = line.contains("minAmount")
-                    || line.contains("amountOutMin")
-                    || line.contains("minReturn")
-                    || line.contains("slippage");
-
-                // Check for deadline
-                let has_deadline = line.contains("deadline")
-                    || line.contains("expiry")
-                    || line.contains("validUntil");
-
-                if !has_slippage && !has_deadline {
-                    vulnerabilities.push(Vulnerability::high_confidence(
-                        VulnerabilitySeverity::Critical,
-                        VulnerabilityCategory::MEVExploitable,
-                        "Sandwich Attack Vulnerable Swap".to_string(),
-                        "Swap function without slippage AND deadline protection".to_string(),
-                        idx + 1,
-                        line.to_string(),
-                        "Add BOTH minAmountOut AND deadline parameters to prevent sandwich attacks"
-                            .to_string(),
-                    ));
-                } else if !has_slippage {
-                    vulnerabilities.push(Vulnerability::new(
-                        VulnerabilitySeverity::High,
-                        VulnerabilityCategory::MEVExploitable,
-                        "Missing Slippage Protection".to_string(),
-                        "Swap function without minimum output protection".to_string(),
-                        idx + 1,
-                        line.to_string(),
-                        "Add minAmountOut parameter to protect against price manipulation"
-                            .to_string(),
-                    ));
-                } else if !has_deadline {
-                    vulnerabilities.push(Vulnerability::new(
-                        VulnerabilitySeverity::High,
-                        VulnerabilityCategory::MEVExploitable,
-                        "Missing Transaction Deadline".to_string(),
-                        "Swap function without deadline - can be held for unfavorable execution"
-                            .to_string(),
-                        idx + 1,
-                        line.to_string(),
-                        "Add deadline parameter: require(block.timestamp <= deadline)".to_string(),
-                    ));
+                // A `view`/`pure` quote helper changes no state and cannot be sandwiched.
+                if line.contains(" view") || line.contains(" pure") {
+                    continue;
                 }
+                // REMOVED (duplicate): three declaration-based branches here reported
+                // "Sandwich Attack Vulnerable Swap" (MEVExploitable/Critical), "Missing
+                // Slippage Protection" and "Missing Transaction Deadline" for the same swap
+                // declaration that `AMMAnalyzer::check_slippage_protection` /
+                // `check_deadline_protection` already report -- and those two look inside the
+                // function BODY for the guard instead of only at the signature, so they are
+                // the precise ones. One unprotected swap used to draw a Critical plus a High
+                // from here on top of theirs.
+                //
+                // The body-level "Zero Slippage Tolerance" check below is a different claim
+                // (an explicit `minAmountOut = 0`) and is kept.
 
                 // Check for zero slippage in the function body
                 let func_body = self.extract_function_body(content, idx);
@@ -233,11 +210,20 @@ impl MEVAnalyzer {
             if oracle_update_pattern.is_match(line) {
                 let func_body = self.extract_function_body(content, idx);
 
-                // Check for access control
+                // Check for access control. `onlyRole(..)` (OpenZeppelin AccessControl) and an
+                // explicit `msg.sender ==` comparison are access control too; without them
+                // every role-gated price reporter was reported Critical.
                 let has_access_control = func_body.contains("onlyOwner")
                     || func_body.contains("onlyOracle")
                     || func_body.contains("onlyReporter")
-                    || func_body.contains("hasRole");
+                    || func_body.contains("onlyKeeper")
+                    || func_body.contains("onlyRole")
+                    || func_body.contains("hasRole")
+                    || func_body.contains("_checkRole")
+                    || func_body.contains("_checkOwner")
+                    || func_body.contains("require(msg.sender")
+                    || func_body.contains("msg.sender ==")
+                    || func_body.contains("msg.sender !=");
 
                 if !has_access_control {
                     vulnerabilities.push(Vulnerability::high_confidence(

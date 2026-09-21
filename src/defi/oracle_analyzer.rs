@@ -95,18 +95,12 @@ impl OracleAnalyzer {
                     ));
                 }
 
-                // Check for roundId validation
-                if !func_context.contains("roundId") || !func_context.contains("answeredInRound") {
-                    vulnerabilities.push(Vulnerability::new(
-                        VulnerabilitySeverity::High,
-                        VulnerabilityCategory::OracleManipulation,
-                        "Chainlink Round Validation Missing".to_string(),
-                        "latestRoundData() doesn't validate answeredInRound >= roundId".to_string(),
-                        idx + 1,
-                        line.to_string(),
-                        "Add: require(answeredInRound >= roundId, 'Stale round')".to_string(),
-                    ));
-                }
+                // REMOVED: "Chainlink Round Validation Missing" demanded
+                // `require(answeredInRound >= roundId)`. Chainlink deprecated that check --
+                // with OCR aggregators `answeredInRound` always equals `roundId`, and the
+                // official integration guide no longer recommends it. The check that does
+                // matter (`updatedAt` freshness) is reported above, so this rule only ever
+                // asked correct consumers to add dead code.
 
                 // Check for price > 0 validation
                 if !func_context.contains("> 0")
@@ -378,31 +372,40 @@ impl OracleAnalyzer {
     fn check_decimal_handling(&self, content: &str) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
 
-        // Check for mixed decimal handling
-        let has_1e18 = content.contains("1e18") || content.contains("10**18");
-        let has_1e8 = content.contains("1e8") || content.contains("10**8");
-        let has_1e6 = content.contains("1e6") || content.contains("10**6");
-
-        let decimal_count = [has_1e18, has_1e8, has_1e6].iter().filter(|&&x| x).count();
-
-        if decimal_count > 1 {
-            // Check for explicit decimal normalization
-            if !content.contains("decimals()")
-                && !content.contains("_decimals")
-                && !content.contains("normaliz")
-                && !content.contains("scale")
-            {
-                vulnerabilities.push(Vulnerability::high_confidence(
-                    VulnerabilitySeverity::Critical,
-                    VulnerabilityCategory::DecimalPrecisionMismatch,
-                    "Mixed Decimals Without Normalization".to_string(),
-                    "Contract mixes different decimal precisions without explicit normalization"
-                        .to_string(),
-                    1,
-                    "Multiple decimal standards detected".to_string(),
-                    "Normalize all prices to same decimal precision before arithmetic operations"
-                        .to_string(),
-                ));
+        // Mixed decimal handling.
+        //
+        // The old check reported a Critical at LINE 1 whenever two different scale literals
+        // appeared anywhere in the file -- `1e18` in one contract and `1e6` in another, or a
+        // perfectly correct `answer * 1e18 / 1e8` conversion. Co-presence of two scales is
+        // the norm in any multi-token protocol and says nothing about a mismatch.
+        //
+        // Report the actual defect instead: two different scales ADDED or SUBTRACTED in one
+        // expression (a conversion uses `*` and `/`, never `+`), and on the offending line.
+        let mixed_add_re = re!(
+            r"(?:1e18\b|10\s*\*\*\s*18\b)[^;]*[+\-][^;]*(?:1e8\b|1e6\b|10\s*\*\*\s*8\b|10\s*\*\*\s*6\b)|(?:1e8\b|1e6\b|10\s*\*\*\s*8\b|10\s*\*\*\s*6\b)[^;]*[+\-][^;]*(?:1e18\b|10\s*\*\*\s*18\b)"
+        );
+        let normalizes = content.contains("decimals()")
+            || content.contains("_decimals")
+            || content.contains("normaliz")
+            || content.contains("scale");
+        if !normalizes {
+            for (idx, line) in content.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                if mixed_add_re.is_match(line) {
+                    vulnerabilities.push(Vulnerability::high_confidence(
+                        VulnerabilitySeverity::High,
+                        VulnerabilityCategory::DecimalPrecisionMismatch,
+                        "Mixed Decimals Without Normalization".to_string(),
+                        "Two different decimal scales are combined additively in one expression, so the smaller-scale value is off by orders of magnitude"
+                            .to_string(),
+                        idx + 1,
+                        line.trim().to_string(),
+                        "Normalize both operands to the same precision (multiply the lower-precision value by 10**(d1-d2)) before adding or subtracting"
+                            .to_string(),
+                    ));
+                }
             }
         }
 

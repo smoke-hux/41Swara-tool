@@ -68,6 +68,11 @@ pub struct Parameter {
 #[derive(Debug, Clone)]
 pub struct FunctionBody {
     pub statements: Vec<Statement>,
+    /// Names DECLARED inside this body, including the components of a tuple declaration
+    /// (`(bool ok, bytes memory data) = target.call(...)`). Assigning to one of these is
+    /// never a state write, so the CFG must not read `ok = false` after a low-level call as
+    /// a checks-effects-interactions violation.
+    pub declared_locals: std::collections::HashSet<String>,
 }
 
 /// Statement kinds recognised by `parse_statements`.
@@ -80,6 +85,10 @@ pub enum Statement {
     Assignment {
         target: String,
         value: String,
+        /// `uint256 x = f()` declares a LOCAL: it can never be a state write, and treating
+        /// it as one made every `(bool ok, ) = ...; uint256 amt = ...` line after an
+        /// external call a CEI violation.
+        declares_local: bool,
         line: usize,
     },
     ExternalCall {
@@ -124,6 +133,9 @@ pub struct ASTParser {
     require_pattern: Regex,
     emit_pattern: Regex,
     assignment_pattern: Regex,
+    /// `delete x`, `x++`, `--x`, `a.push(..)`, `a.pop()`: state mutations that are not
+    /// assignments and were therefore invisible as writes.
+    mutation_pattern: Regex,
 }
 
 impl ASTParser {
@@ -138,8 +150,12 @@ impl ASTParser {
             state_var_pattern: Regex::new(
                 r"(?P<type>mapping\([^)]+\)|\w+(?:\[\])?)(?:\s+(?P<visibility>public|private|internal|external))?(?:\s+(?P<mutability>immutable|constant))?\s+(?P<name>\w+)(?:\s*=\s*(?P<value>[^;]+))?;"
             ).unwrap(),
+            // The target may be a cast rather than a plain identifier:
+            // `payable(msg.sender).call{value: v}("")` and `address(t).call(data)` have no
+            // `\w` immediately before the `.`, so requiring one made the two most common
+            // shapes of a low-level call invisible to the CFG and the taint analysis.
             external_call_pattern: Regex::new(
-                r"(?P<target>\w+)\.(?P<method>call|delegatecall|staticcall|transfer|send)\s*(?:\{[^}]*\})?\s*\("
+                r"(?P<target>[A-Za-z_][\w.\[\]]*\s*\([^()]*\)|[A-Za-z_][\w.\[\]]*)\s*\.\s*(?P<method>call|delegatecall|staticcall|transfer|send)\s*(?:\{[^}]*\})?\s*\("
             ).unwrap(),
             require_pattern: Regex::new(
                 r"require\s*\(\s*(?P<condition>[^,)]+)(?:,\s*(?P<message>[^)]+))?\s*\)"
@@ -147,8 +163,13 @@ impl ASTParser {
             emit_pattern: Regex::new(
                 r"emit\s+(?P<event>\w+)\s*\((?P<args>[^)]*)\)"
             ).unwrap(),
+            // Struct fields and nested indexes are state writes too:
+            // `s.balance = x`, `m[a][b] += y`.
             assignment_pattern: Regex::new(
-                r"(?P<target>\w+(?:\[[^\]]+\])?)\s*(?P<op>[+\-*/]?=)\s*(?P<value>[^;]+)"
+                r"(?P<target>[A-Za-z_]\w*(?:\.\w+|\[[^\]]*\])*)\s*(?P<op>[+\-*/%|&^]?=)\s*(?P<value>[^;]+)"
+            ).unwrap(),
+            mutation_pattern: Regex::new(
+                r"(?:\bdelete\s+(?P<deleted>[A-Za-z_]\w*(?:\.\w+|\[[^\]]*\])*)|(?P<pre>[A-Za-z_]\w*(?:\.\w+|\[[^\]]*\])*)\s*(?:\+\+|--)|(?:\+\+|--)\s*(?P<post>[A-Za-z_]\w*(?:\.\w+|\[[^\]]*\])*)|(?P<pushed>[A-Za-z_]\w*(?:\.\w+|\[[^\]]*\])*)\s*\.\s*(?:push|pop)\s*\()"
             ).unwrap(),
         }
     }
@@ -234,6 +255,9 @@ impl ASTParser {
         content_offset: usize,
     ) -> Vec<FunctionDefinition> {
         let mut functions = Vec::new();
+        // Masked once per contract and shared by every body extraction below: masking per
+        // function would be quadratic in the size of the contract.
+        let masked = mask_comments_and_strings(content);
 
         // Also check for constructor, fallback, and receive
         let special_patterns: [(&Regex, &str); 3] = [
@@ -253,6 +277,7 @@ impl ASTParser {
 
                 let body = self.extract_function_body(
                     content,
+                    &masked,
                     match_start,
                     base_line,
                     line_index,
@@ -280,6 +305,7 @@ impl ASTParser {
             let parameters = self.parse_parameters(params_str);
             let body = self.extract_function_body(
                 content,
+                &masked,
                 match_start,
                 base_line,
                 line_index,
@@ -324,23 +350,27 @@ impl ASTParser {
     fn extract_function_body(
         &self,
         content: &str,
+        masked: &[u8],
         start: usize,
         base_line: usize,
         line_index: &LineIndex,
         content_offset: usize,
     ) -> Option<FunctionBody> {
-        // Find opening brace
-        let brace_start = content[start..].find('{')?;
+        // Braces are matched on the MASKED text (comments and string contents blanked, byte
+        // offsets preserved). On the raw text a single `}` in a comment -- `// ends here }`
+        // -- closed the body early, and every statement after it, including the state write
+        // that makes a CEI violation, vanished from the CFG.
+        let brace_start = masked[start..].iter().position(|&b| b == b'{')?;
         let body_start = start + brace_start + 1;
 
         // Find matching closing brace
         let mut brace_count = 1;
         let mut body_end = body_start;
 
-        for (i, c) in content[body_start..].char_indices() {
+        for (i, c) in masked[body_start..].iter().enumerate() {
             match c {
-                '{' => brace_count += 1,
-                '}' => {
+                b'{' => brace_count += 1,
+                b'}' => {
                     brace_count -= 1;
                     if brace_count == 0 {
                         body_end = body_start + i;
@@ -361,6 +391,7 @@ impl ASTParser {
                 - line_index.newlines_before(content_offset));
 
         Some(FunctionBody {
+            declared_locals: collect_declared_locals(raw_content),
             statements: self.parse_statements(raw_content, body_base_line),
         })
     }
@@ -440,6 +471,20 @@ impl ASTParser {
                     line: line_num,
                 });
             }
+            // Mutations that are not assignments: `delete x;`, `x++;`, `a.push(v);`.
+            else if let Some(captures) = self.mutation_pattern.captures(trimmed) {
+                let target = ["deleted", "pre", "post", "pushed"]
+                    .iter()
+                    .find_map(|n| captures.name(n))
+                    .map(|m| m.as_str().to_string())
+                    .unwrap_or_default();
+                statements.push(Statement::Assignment {
+                    target,
+                    value: String::new(),
+                    declares_local: false,
+                    line: line_num,
+                });
+            }
             // Assignments
             else if let Some(captures) = self.assignment_pattern.captures(trimmed) {
                 let target = captures
@@ -454,6 +499,7 @@ impl ASTParser {
                 statements.push(Statement::Assignment {
                     target,
                     value,
+                    declares_local: declares_local(trimmed),
                     line: line_num,
                 });
             }
@@ -465,6 +511,76 @@ impl ASTParser {
 
         statements
     }
+}
+
+/// Every name declared in a function body (see [`FunctionBody::declared_locals`]).
+fn collect_declared_locals(body: &str) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for line in body.lines() {
+        let stmt = line.trim();
+        // Tuple declaration: each component that names a type declares a local.
+        if stmt.starts_with('(') {
+            if let Some(close) = stmt.find(')') {
+                for part in stmt[1..close].split(',') {
+                    let words: Vec<&str> = part.split_whitespace().collect();
+                    if words.len() >= 2 {
+                        out.insert(words[words.len() - 1].to_string());
+                    }
+                }
+            }
+            continue;
+        }
+        if !declares_local(stmt) {
+            continue;
+        }
+        // `<type> <name>` possibly followed by a location keyword: the name is the last
+        // word before the `=` or the `;`.
+        let head = &stmt[..stmt.find('=').unwrap_or(stmt.len())];
+        if let Some(name) = head.trim_end_matches(';').split_whitespace().next_back() {
+            out.insert(name.to_string());
+        }
+    }
+    out
+}
+
+/// Does this statement DECLARE its target rather than assign to existing state?
+///
+/// A declaration begins with a type: an elementary type, a `mapping`, a user-defined name
+/// followed by a location keyword, or a tuple destructuring (`(bool ok, bytes memory d) =`).
+fn declares_local(stmt: &str) -> bool {
+    let head = stmt.trim_start();
+    if head.starts_with('(') {
+        // `(bool ok, ) = target.call(...)` declares locals; `(a, b) = (b, a)` does not, but
+        // a tuple swap of state is rare enough that the safe direction is "declaration".
+        return head[..head.find('=').unwrap_or(head.len())].contains(' ');
+    }
+    let first: String = head
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '[' || *c == ']')
+        .collect();
+    let rest = head[first.len()..].trim_start();
+    // A second identifier before the `=` means `<type> <name> =`.
+    let declares_named = rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_');
+    if !declares_named {
+        return false;
+    }
+    let base = first.trim_end_matches("[]");
+    base == "mapping"
+        || base == "bool"
+        || base == "address"
+        || base == "string"
+        || base == "bytes"
+        || base.starts_with("uint")
+        || base.starts_with("int")
+        || base.starts_with("bytes")
+        || rest.starts_with("memory")
+        || rest.starts_with("storage")
+        || rest.starts_with("calldata")
+        // `MyStruct s = ...` / `IERC20 token = ...`: a capitalised type name.
+        || base.chars().next().is_some_and(|c| c.is_uppercase())
 }
 
 /// Copy of `content` as bytes with every comment and string literal replaced by spaces

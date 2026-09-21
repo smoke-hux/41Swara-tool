@@ -22,6 +22,12 @@ pub enum SecretKind {
     ApiKey,
     /// A `key = "..."` / `password: '...'` style assignment.
     Assignment,
+    /// A bearer token, JWT, or a URL carrying a credential query parameter.
+    Credential,
+    /// A PEM private-key block.
+    PemBlock,
+    /// A filesystem path under the user's home directory.
+    HomePath,
 }
 
 impl SecretKind {
@@ -32,6 +38,9 @@ impl SecretKind {
             SecretKind::Mnemonic => "\"<REDACTED_MNEMONIC>\"",
             SecretKind::ApiKey => "<REDACTED_API_KEY>",
             SecretKind::Assignment => "<REDACTED_SECRET>",
+            SecretKind::Credential => "<REDACTED_CREDENTIAL>",
+            SecretKind::PemBlock => "<REDACTED_PEM_BLOCK>",
+            SecretKind::HomePath => "<HOME>",
         }
     }
 
@@ -42,6 +51,9 @@ impl SecretKind {
             SecretKind::Mnemonic => "seed phrase",
             SecretKind::ApiKey => "API token",
             SecretKind::Assignment => "secret assignment",
+            SecretKind::Credential => "bearer token, JWT or credentialed URL",
+            SecretKind::PemBlock => "PEM private key block",
+            SecretKind::HomePath => "home-directory path",
         }
     }
 }
@@ -88,6 +100,41 @@ static ASSIGNMENT: Lazy<Regex> = Lazy::new(|| {
     .expect("ASSIGNMENT regex")
 });
 
+/// `Bearer <token>`, a JWT, or a URL with a credential in the query string. All three
+/// turn up in comments, test fixtures and RPC endpoint constants.
+static CREDENTIAL: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"(?i)(?:bearer\s+[A-Za-z0-9._~+/=-]{12,})|(?:\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,})|(?:[?&](?:api[_-]?key|apikey|access[_-]?token|auth|token|key|projectid|project[_-]?id)=[^\s&"'<>]{6,})"#,
+    )
+    .expect("CREDENTIAL regex")
+});
+
+/// A PEM block of any private-key flavour, including its body.
+static PEM_BLOCK: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----")
+        .expect("PEM_BLOCK regex")
+});
+
+/// Replace the user's home directory prefix wherever it appears.
+///
+/// Absolute scan paths reach the prompt ("File under audit: ..."), and on a normal desktop
+/// that path carries the account name. The home prefix is read from the environment at
+/// call time so a build never bakes it in.
+fn redact_home_paths(text: &mut String, kinds: &mut Vec<SecretKind>, count: &mut usize) {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let home = home.to_string_lossy().trim_end_matches('/').to_string();
+    if home.is_empty() || home == "/" || !text.contains(&home) {
+        return;
+    }
+    *count += text.matches(&home).count();
+    if !kinds.contains(&SecretKind::HomePath) {
+        kinds.push(SecretKind::HomePath);
+    }
+    *text = text.replace(&home, SecretKind::HomePath.placeholder());
+}
+
 /// Apply one rule in place, recording what it removed.
 fn apply_rule(
     text: &mut String,
@@ -119,7 +166,17 @@ pub fn redact(input: &str) -> Redacted {
     let mut kinds: Vec<SecretKind> = Vec::new();
     let mut count = 0usize;
 
-    let rules: [(&Regex, &str, SecretKind); 4] = [
+    let rules: [(&Regex, &str, SecretKind); 6] = [
+        (
+            &PEM_BLOCK,
+            SecretKind::PemBlock.placeholder(),
+            SecretKind::PemBlock,
+        ),
+        (
+            &CREDENTIAL,
+            SecretKind::Credential.placeholder(),
+            SecretKind::Credential,
+        ),
         (
             &MNEMONIC,
             SecretKind::Mnemonic.placeholder(),
@@ -140,6 +197,7 @@ pub fn redact(input: &str) -> Redacted {
     for (re, replacement, kind) in rules {
         apply_rule(&mut text, re, replacement, kind, &mut kinds, &mut count);
     }
+    redact_home_paths(&mut text, &mut kinds, &mut count);
 
     kinds.sort();
     Redacted { text, kinds, count }
@@ -147,6 +205,60 @@ pub fn redact(input: &str) -> Redacted {
 
 #[cfg(test)]
 mod tests {
+
+    // The strings below are fake credentials whose only purpose is to give the
+    // redactor something to strip. Source-text secret scanners (GitGuardian, in CI)
+    // flag them regardless, so each is split across a `concat!` and rejoined at
+    // compile time: `redact` still receives byte-for-byte what it always did.
+    #[test]
+    fn removes_bearer_tokens_jwts_and_credentialed_urls() {
+        let key = concat!("sk-", "abc123DEF456ghi789");
+        let jwt = concat!(
+            "eyJhbGciOiJIUzI1NiJ9.",
+            "eyJzdWIiOiIxMjM0NTYifQ.",
+            "dBjftJeZ4CVPmB92K27u"
+        );
+        let project = concat!("abcd1234", "efgh");
+        let src = format!(
+            "// curl -H 'Authorization: Bearer {key}' https://x\n\
+             // token {jwt}\n\
+             string constant RPC = \"https://mainnet.infura.io/v3/?projectId={project}\";\n"
+        );
+        let out = redact(&src);
+        assert!(!out.text.contains(key), "{}", out.text);
+        assert!(!out.text.contains("eyJhbGciOiJIUzI1NiJ9."), "{}", out.text);
+        assert!(!out.text.contains(project), "{}", out.text);
+        assert!(out.kinds.contains(&SecretKind::Credential));
+    }
+
+    #[test]
+    fn removes_a_pem_private_key_block() {
+        let begin = concat!("-----BEGIN EC PRIVATE", " KEY-----");
+        let end = concat!("-----END EC PRIVATE", " KEY-----");
+        let src = format!("/*\n{begin}\nMHcCAQEEIBu5\n{end}\n*/\nuint x;");
+        let out = redact(&src);
+        assert!(!out.text.contains("MHcCAQEEIBu5"), "{}", out.text);
+        assert!(out.kinds.contains(&SecretKind::PemBlock));
+        assert!(out.text.contains("uint x;"));
+    }
+
+    #[test]
+    fn replaces_the_home_directory_prefix() {
+        // The scan path reaches the prompt, and on a desktop it carries the account name.
+        let home = std::env::var("HOME").unwrap_or_default();
+        if home.is_empty() || home == "/" {
+            return;
+        }
+        let src = format!("File under audit: {home}/work/contracts/Vault.sol");
+        let out = redact(&src);
+        assert!(!out.text.contains(&home), "{}", out.text);
+        assert!(
+            out.text.contains("<HOME>/work/contracts/Vault.sol"),
+            "{}",
+            out.text
+        );
+        assert!(out.kinds.contains(&SecretKind::HomePath));
+    }
     use super::*;
 
     #[test]

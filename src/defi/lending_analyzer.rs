@@ -27,24 +27,25 @@ pub struct LendingAnalyzer {
     liquidate_function: Regex,
     collateral_pattern: Regex,
     interest_rate_pattern: Regex,
-    flash_loan_pattern: Regex,
 }
 
 impl LendingAnalyzer {
     pub fn new() -> Self {
         Self {
-            borrow_function: Regex::new(r"function\s+borrow\w*\s*\([^)]*\)").unwrap(),
-            repay_function: Regex::new(r"function\s+repay\w*\s*\([^)]*\)").unwrap(),
-            liquidate_function: Regex::new(r"function\s+liquidate\w*\s*\([^)]*\)").unwrap(),
+            // `(borrow|repay|liquidate)\w*` also matched the read-only accessors every
+            // lending market exposes -- `borrowRatePerBlock()`, `borrowBalanceStored()`,
+            // `liquidationIncentive()` -- and reported missing collateral checks and missing
+            // reentrancy guards on `view` functions. Require an amount-like parameter, which
+            // every real borrow/repay/liquidate entry point takes and no accessor does.
+            borrow_function: Regex::new(r"function\s+borrow\w*\s*\([^)]*\buint\d*\s+\w+").unwrap(),
+            repay_function: Regex::new(r"function\s+repay\w*\s*\([^)]*\buint\d*\s+\w+").unwrap(),
+            liquidate_function: Regex::new(
+                r"function\s+liquidate\w*\s*\([^)]*\b(?:uint\d*|address)\s+\w+",
+            )
+            .unwrap(),
             collateral_pattern: Regex::new(r"collateral|Collateral").unwrap(),
             interest_rate_pattern: Regex::new(r"interestRate|interest_rate|borrowRate|supplyRate")
                 .unwrap(),
-            // Word-bounded + call parens: bare substring matching flagged governance
-            // functions like `_executeOperations(` as Aave flash-loan callbacks.
-            flash_loan_pattern: Regex::new(
-                r"\b(flashLoan|flash_loan|executeOperation|onFlashLoan|receiveFlashLoan)\s*\(",
-            )
-            .unwrap(),
         }
     }
 
@@ -70,8 +71,8 @@ impl LendingAnalyzer {
         // Borrowing issues
         vulnerabilities.extend(self.check_borrowing_issues(content));
 
-        // Flash loan callback security
-        vulnerabilities.extend(self.check_flash_loan_callback(content));
+        // Flash-loan callback security is reported by
+        // AdvancedAnalyzer::detect_flash_loan_patterns (see the note below).
 
         vulnerabilities
     }
@@ -425,49 +426,21 @@ impl LendingAnalyzer {
         vulnerabilities
     }
 
-    /// Check for flash loan callback security
-    fn check_flash_loan_callback(&self, content: &str) -> Vec<Vulnerability> {
-        let mut vulnerabilities = Vec::new();
-
-        for (idx, line) in content.lines().enumerate() {
-            if self.flash_loan_pattern.is_match(line) && line.contains("function") {
-                let func_body = self.extract_function_body(content, idx);
-
-                // Check for initiator validation
-                if !func_body.contains("initiator") && !func_body.contains("_initiator") {
-                    vulnerabilities.push(Vulnerability::high_confidence(
-                        VulnerabilitySeverity::Critical,
-                        VulnerabilityCategory::FlashLoanAttack,
-                        "Flash Loan Callback Missing Initiator Check".to_string(),
-                        "Flash loan callback doesn't verify initiator - vulnerable to external calls".to_string(),
-                        idx + 1,
-                        line.to_string(),
-                        "Add: require(initiator == address(this), 'Invalid initiator')".to_string(),
-                    ));
-                }
-
-                // Check for msg.sender validation (pool address)
-                if !func_body.contains("msg.sender")
-                    || (!func_body.contains("POOL")
-                        && !func_body.contains("lendingPool")
-                        && !func_body.contains("flashLoanProvider"))
-                {
-                    vulnerabilities.push(Vulnerability::high_confidence(
-                        VulnerabilitySeverity::Critical,
-                        VulnerabilityCategory::FlashLoanAttack,
-                        "Flash Loan Callback Missing Pool Validation".to_string(),
-                        "Flash loan callback doesn't verify msg.sender is the lending pool"
-                            .to_string(),
-                        idx + 1,
-                        line.to_string(),
-                        "Add: require(msg.sender == address(POOL), 'Invalid caller')".to_string(),
-                    ));
-                }
-            }
-        }
-
-        vulnerabilities
-    }
+    // Flash-loan callback security.
+    //
+    // REMOVED (duplicate + wrong for several standards): this used to emit
+    // "Flash Loan Callback Missing Initiator Check" and "...Missing Pool Validation" --
+    // two extra Criticals on the same line that
+    // `AdvancedAnalyzer::detect_flash_loan_patterns` already reports. Its own checks were
+    // also wrong in three ways:
+    //   * `flash_loan_pattern` includes `flashLoan(` itself, so a LENDER's own
+    //     `function flashLoan(...)` -- the side that grants the loan and has no initiator
+    //     to verify -- was reported Critical;
+    //   * `receiveFlashLoan` (Balancer) passes no initiator by specification, so demanding
+    //     one is impossible advice;
+    //   * it searched for the literal name `initiator`, so Uniswap's
+    //     `uniswapV2Call(address sender, ...)` guarded on `sender` still failed.
+    // The surviving detector resolves the initiator by PARAMETER POSITION per standard.
 
     // Helper methods
     fn extract_function_body(&self, content: &str, start_line: usize) -> String {

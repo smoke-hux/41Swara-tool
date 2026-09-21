@@ -231,7 +231,11 @@ fn parse_functions(content: &str) -> Vec<ParsedFunction> {
             continue;
         };
 
-        let line_start = content[..whole.start()].lines().count().max(1);
+        // `lines().count()` of the prefix is the number of COMPLETE lines before the
+        // declaration, which is its 1-based line number only when the declaration does not
+        // start at column 0. A free function (`function foo() pure returns ...` at the top
+        // level, no indentation) was reported one line early.
+        let line_start = content[..whole.start()].matches('\n').count() + 1;
 
         functions.push(ParsedFunction {
             name,

@@ -13,8 +13,18 @@
 //! 3. **Call chain analysis**: Detects nested external calls across function boundaries,
 //!    identifying potential reentrancy chains that span multiple functions.
 //!
-//! The analysis is conservative: contract-level declarations (state variables, pragmas,
-//! imports) outside any function body are always considered reachable.
+//! The analysis is conservative in two ways, both deliberate:
+//!
+//! * Contract-level declarations (state variables, pragmas, imports) outside any function
+//!   body are always considered reachable.
+//! * **Unreachability NEVER deletes a finding.** A regex call graph over one file cannot
+//!   see a caller in another file, a `virtual` override, a modifier invocation or a
+//!   function selected by a proxy, so "no path found" is an absence of evidence, not
+//!   evidence of absence. It is worth -25 confidence and nothing more. This module used to
+//!   drop such findings, which took files to zero findings: every finding in a `library`
+//!   (a library has no public functions of its own), anything called only from a
+//!   `modifier`, anything behind a multi-line function header, and anything in an
+//!   `abstract` base whose entry point lives in another file.
 
 use crate::vulnerabilities::{Vulnerability, VulnerabilityCategory};
 use once_cell::sync::Lazy;
@@ -22,16 +32,13 @@ use regex::Regex;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 // Compiled once per process — these run for every scanned file.
-static FUNC_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
-        r"function\s+(\w+)\s*\(([^)]*)\)\s*((?:external|public|internal|private|view|pure|payable|virtual|override|\s|,)*)"
-    ).unwrap()
-});
-static CONSTRUCTOR_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"constructor\s*\(").unwrap());
-static FALLBACK_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"fallback\s*\(\s*\)").unwrap());
-static RECEIVE_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"receive\s*\(\s*\)\s*external\s*payable").unwrap());
-static CALL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b([a-z_]\w*)\s*\(").unwrap());
+/// An internal call: an identifier followed by `(`, not preceded by a `.` (which would
+/// make it a member call on another contract).
+static CALL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:^|[^\w.])([a-zA-Z_]\w*)\s*\(").unwrap());
+/// A modifier applied in a function header, i.e. a bare or called name sitting between the
+/// parameter list and the body.
+static MODIFIER_APPLIED_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\b(only\w+|[a-z]\w*(?:Guard|Lock|Auth|Paused))\b").unwrap());
 static MODIFIER_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"\b(only\w+|nonReentrant|whenNotPaused|whenPaused|initializer)\b").unwrap()
 });
@@ -141,114 +148,103 @@ impl ReachabilityAnalyzer {
     /// # Returns
     /// A `CallGraph` containing all discovered nodes and entry points.
     pub fn build_call_graph(&self, content: &str) -> CallGraph {
-        let mut nodes = HashMap::new();
+        let mut nodes: HashMap<String, CallGraphNode> = HashMap::new();
         let mut entry_points = Vec::new();
 
-        let lines: Vec<&str> = content.lines().collect();
+        // Built over the brace-matched index of the MASKED source: a `}` inside a comment
+        // or a string literal can no longer truncate a body, and a multi-line function
+        // header (`function f(\n    uint256 a\n) external {`) is one callable rather than
+        // an unparsed line. `SourceIndex` also gives every callable its real end line, so
+        // nothing is cut off at an arbitrary 100-line limit.
+        let index = crate::false_positive_filter::SourceIndex::for_source(content);
+        let code = index.masked_source();
+        let lines: Vec<&str> = code.lines().collect();
 
-        for (idx, line) in lines.iter().enumerate() {
-            // Check for constructor — always an entry point (called once at deployment)
-            if CONSTRUCTOR_RE.is_match(line) {
-                let calls = self.extract_function_calls(&lines, idx);
-                let end_line = Self::body_end(&lines, idx);
-                let makes_external_call = Self::body_has_external_call(&lines, idx, end_line);
-                nodes.insert(
-                    "constructor".to_string(),
-                    CallGraphNode {
-                        visibility: Visibility::Public,
-                        calls,
-                        modifiers: vec![],
-                        line: idx + 1, // Convert 0-indexed to 1-indexed line number
-                        end_line,
-                        makes_external_call,
-                    },
-                );
-                entry_points.push("constructor".to_string());
+        for callable in &index.callables {
+            // Up to six lines of declaration (a multi-line parameter list), cut at the
+            // opening brace so body text can never be read as a visibility keyword.
+            let header_end = (callable.start + 6).min(callable.end);
+            let mut header: String = lines
+                .get(callable.start.saturating_sub(1)..header_end)
+                .unwrap_or(&[])
+                .join(" ");
+            if let Some(at) = header.find(['{', ';']) {
+                header.truncate(at);
             }
+            let body = Self::text(&lines, callable.start, callable.end);
+            let calls = Self::extract_calls(&body);
+            let makes_external_call = EXTERNAL_CALL_RE.is_match(&body);
 
-            // Check for fallback — entry point (called when no function selector matches)
-            if FALLBACK_RE.is_match(line) {
-                let calls = self.extract_function_calls(&lines, idx);
-                let end_line = Self::body_end(&lines, idx);
-                let makes_external_call = Self::body_has_external_call(&lines, idx, end_line);
-                nodes.insert(
-                    "fallback".to_string(),
-                    CallGraphNode {
-                        visibility: Visibility::External,
-                        calls,
-                        modifiers: vec![],
-                        line: idx + 1,
-                        end_line,
-                        makes_external_call,
-                    },
-                );
-                entry_points.push("fallback".to_string());
-            }
-
-            // Check for receive — entry point (called on plain Ether transfers with no calldata)
-            if RECEIVE_RE.is_match(line) {
-                let calls = self.extract_function_calls(&lines, idx);
-                let end_line = Self::body_end(&lines, idx);
-                let makes_external_call = Self::body_has_external_call(&lines, idx, end_line);
-                nodes.insert(
-                    "receive".to_string(),
-                    CallGraphNode {
-                        visibility: Visibility::External,
-                        calls,
-                        modifiers: vec![],
-                        line: idx + 1,
-                        end_line,
-                        makes_external_call,
-                    },
-                );
-                entry_points.push("receive".to_string());
-            }
-
-            // Check for regular named functions
-            if let Some(caps) = FUNC_RE.captures(line) {
-                let name = caps.get(1).map_or("", |m| m.as_str()).to_string();
-                let modifiers_str = caps.get(3).map_or("", |m| m.as_str());
-
-                // Determine visibility from the modifier keywords after the parameter list.
-                // Solidity defaults to public if no visibility is specified.
-                let visibility = if modifiers_str.contains("external") {
-                    Visibility::External
-                } else if modifiers_str.contains("public") {
-                    Visibility::Public
-                } else if modifiers_str.contains("internal") {
-                    Visibility::Internal
-                } else if modifiers_str.contains("private") {
-                    Visibility::Private
-                } else {
-                    Visibility::Public // default visibility in Solidity
-                };
-
-                // Extract internal function calls made within this function's body
-                let calls = self.extract_function_calls(&lines, idx);
-                // Extract access-control modifiers (e.g., onlyOwner, nonReentrant)
-                let modifiers = self.extract_modifiers(line);
-
-                // External and public functions are directly callable entry points
-                let is_entry_point =
-                    matches!(visibility, Visibility::External | Visibility::Public);
-
-                if is_entry_point {
-                    entry_points.push(name.clone());
+            // Solidity's default visibility for a function is `public`; a modifier, a
+            // constructor and `receive`/`fallback` are reached from outside by definition.
+            let (name, visibility, is_entry) = match callable.kind {
+                crate::false_positive_filter::CallableKind::Modifier => {
+                    // A modifier's body runs on every call to every function that applies
+                    // it. Its own name is never "called", so a call-graph walk that ignores
+                    // modifiers marks everything they reach as dead code.
+                    (callable.name.clone(), Visibility::Public, true)
                 }
+                crate::false_positive_filter::CallableKind::Special => {
+                    // `constructor`, `receive()`, and EVERY `fallback` form -- including
+                    // `fallback(bytes calldata) external payable returns (bytes memory)`,
+                    // which the old `fallback\s*\(\s*\)` regex could not match.
+                    let name = Self::special_name(&header);
+                    (name, Visibility::External, true)
+                }
+                crate::false_positive_filter::CallableKind::Function => {
+                    let position = crate::false_positive_filter::modifier_position(&header);
+                    let visibility = if position.contains("external") {
+                        Visibility::External
+                    } else if position.contains("public") {
+                        Visibility::Public
+                    } else if position.contains("private") {
+                        Visibility::Private
+                    } else if position.contains("internal") {
+                        Visibility::Internal
+                    } else {
+                        Visibility::Public
+                    };
+                    // `internal`/`virtual` members of an abstract contract or a library are
+                    // entry points as far as THIS file can tell: the caller is in another
+                    // file (a derived contract, or a `using L for T` consumer).
+                    let inherited_entry =
+                        matches!(visibility, Visibility::Internal | Visibility::Private)
+                            && (position.contains("virtual")
+                                || index.line_is_in_abstract_or_library(callable.start));
+                    let is_entry = matches!(visibility, Visibility::External | Visibility::Public)
+                        || inherited_entry;
+                    (callable.name.clone(), visibility, is_entry)
+                }
+            };
 
-                let end_line = Self::body_end(&lines, idx);
-                let makes_external_call = Self::body_has_external_call(&lines, idx, end_line);
-                nodes.insert(
-                    name,
-                    CallGraphNode {
-                        visibility,
-                        calls,
-                        modifiers,
-                        line: idx + 1,
-                        end_line,
-                        makes_external_call,
-                    },
-                );
+            if name.is_empty() {
+                continue;
+            }
+            if is_entry && !entry_points.contains(&name) {
+                entry_points.push(name.clone());
+            }
+            let node = CallGraphNode {
+                visibility,
+                calls,
+                modifiers: self.extract_modifiers(&header),
+                line: callable.start,
+                end_line: callable.end,
+                makes_external_call,
+            };
+            // Overloads and same-named functions in two contracts of one file share a key.
+            // Merge instead of overwriting so neither one's callees are lost.
+            match nodes.get_mut(&name) {
+                Some(existing) => {
+                    for callee in node.calls {
+                        if !existing.calls.contains(&callee) {
+                            existing.calls.push(callee);
+                        }
+                    }
+                    existing.makes_external_call |= node.makes_external_call;
+                }
+                None => {
+                    nodes.insert(name, node);
+                }
             }
         }
 
@@ -258,96 +254,82 @@ impl ReachabilityAnalyzer {
         }
     }
 
-    /// Find the 1-indexed line of a function's closing brace by brace counting
-    /// from its declaration line. Falls back to the last line if unbalanced.
-    fn body_end(lines: &[&str], start_idx: usize) -> usize {
-        let mut brace_count: i32 = 0;
-        let mut started = false;
+    /// Lines `[start, end]` (1-based, inclusive) of an already-masked file.
+    fn text(lines: &[&str], start: usize, end: usize) -> String {
+        let from = start.saturating_sub(1).min(lines.len());
+        let to = end.min(lines.len()).max(from);
+        lines[from..to].join("\n")
+    }
 
-        for (i, line) in lines.iter().enumerate().skip(start_idx) {
-            for ch in line.chars() {
-                if ch == '{' {
-                    brace_count += 1;
-                    started = true;
-                } else if ch == '}' {
-                    brace_count -= 1;
-                }
-            }
-            if started && brace_count == 0 {
-                return i + 1; // Convert back to 1-indexed
+    /// The name of a `constructor` / `receive` / `fallback` declaration.
+    fn special_name(header: &str) -> String {
+        for candidate in ["constructor", "receive", "fallback"] {
+            if header.contains(candidate) {
+                return candidate.to_string();
             }
         }
-
-        lines.len()
+        String::new()
     }
 
-    /// Check whether any line of a function body (declaration line through the
-    /// closing brace, both 0-indexed start / 1-indexed end) makes an external call.
-    fn body_has_external_call(lines: &[&str], start_idx: usize, end_line: usize) -> bool {
-        lines
-            .iter()
-            .take(end_line)
-            .skip(start_idx)
-            .any(|line| EXTERNAL_CALL_RE.is_match(line))
-    }
-
-    /// Extract function calls from a function body starting at `start_idx`.
-    ///
-    /// Scans up to 100 lines from the function declaration, tracking brace depth
-    /// to find the end of the function body. Collects all identifier-followed-by-paren
-    /// patterns, excluding Solidity keywords and built-in statements.
-    ///
-    /// # Arguments
-    /// * `lines` - All source lines of the contract.
-    /// * `start_idx` - The 0-indexed line where the function declaration begins.
-    ///
-    /// # Returns
-    /// A deduplicated list of function names called within the function body.
-    fn extract_function_calls(&self, lines: &[&str], start_idx: usize) -> Vec<String> {
-        let mut calls = Vec::new();
-
-        // Solidity keywords and built-in statements that look like function calls but aren't
+    /// Names invoked from a callable's text: internal calls in the body and the modifiers
+    /// named in its header. No line cap -- the text handed in is exactly one callable.
+    fn extract_calls(text: &str) -> Vec<String> {
+        // Solidity keywords and built-in statements that look like calls but are not.
         let keywords: HashSet<&str> = [
-            "if", "for", "while", "require", "assert", "revert", "emit", "return", "new", "delete",
-            "mapping", "memory", "storage", "calldata", "bytes", "string", "uint", "int", "bool",
+            "if",
+            "for",
+            "while",
+            "require",
+            "assert",
+            "revert",
+            "emit",
+            "return",
+            "new",
+            "delete",
+            "mapping",
+            "memory",
+            "storage",
+            "calldata",
+            "bytes",
+            "string",
+            "uint",
+            "int",
+            "bool",
             "address",
+            "function",
+            "modifier",
+            "constructor",
+            "returns",
+            "payable",
+            "keccak256",
+            "abi",
+            "type",
+            "unchecked",
+            "assembly",
+            "catch",
+            "try",
         ]
         .iter()
-        .cloned()
+        .copied()
         .collect();
 
-        // Track brace depth to know when the function body ends
-        let mut brace_count = 0;
-        let mut started = false;
-
-        // Scan at most 100 lines to avoid runaway parsing on malformed input
-        for line in lines.iter().skip(start_idx).take(100) {
-            for ch in line.chars() {
-                if ch == '{' {
-                    brace_count += 1;
-                    started = true;
-                } else if ch == '}' {
-                    brace_count -= 1;
-                }
+        let mut calls = Vec::new();
+        for caps in CALL_RE.captures_iter(text) {
+            let Some(name) = caps.get(1) else { continue };
+            let name = name.as_str();
+            if keywords.contains(name) || calls.iter().any(|c: &String| c == name) {
+                continue;
             }
-
-            // Find function calls in this line
-            for caps in CALL_RE.captures_iter(line) {
-                if let Some(name) = caps.get(1) {
-                    let func_name = name.as_str();
-                    // Exclude Solidity keywords and avoid duplicates
-                    if !keywords.contains(func_name) && !calls.contains(&func_name.to_string()) {
-                        calls.push(func_name.to_string());
-                    }
-                }
-            }
-
-            // If we've entered the function body and braces are balanced, we've reached the end
-            if started && brace_count == 0 {
-                break;
+            calls.push(name.to_string());
+        }
+        // A modifier applied to this callable is part of its execution.
+        for caps in MODIFIER_APPLIED_RE.captures_iter(text) {
+            let Some(name) = caps.get(1) else { continue };
+            let name = name.as_str().to_string();
+            if !calls.contains(&name) {
+                calls.push(name);
             }
         }
-
         calls
     }
 
@@ -535,7 +517,8 @@ impl ReachabilityAnalyzer {
         // per function name — most contracts have far fewer functions than findings.
         let mut cache: HashMap<String, ReachabilityResult> = HashMap::new();
 
-        let mut kept = self.filter_with_graph(vulnerabilities, &call_graph, &mut cache);
+        let mut kept = vulnerabilities;
+        self.report_unreachable(&kept, &call_graph, &mut cache);
         self.adjust_with_graph(&mut kept, &call_graph, &mut cache);
         kept.extend(self.external_call_chains(&call_graph));
         kept
@@ -557,39 +540,32 @@ impl ReachabilityAnalyzer {
         )
     }
 
-    fn filter_with_graph(
+    /// Reachability NEVER removes a finding; see the module docs. Retained as the place
+    /// where the diagnostic is emitted, so `--verbose` still says what the call graph
+    /// could not see.
+    fn report_unreachable(
         &self,
-        vulnerabilities: Vec<Vulnerability>,
+        vulnerabilities: &[Vulnerability],
         call_graph: &CallGraph,
         cache: &mut HashMap<String, ReachabilityResult>,
-    ) -> Vec<Vulnerability> {
-        vulnerabilities
-            .into_iter()
-            .filter(|vuln| {
-                // Dead-code findings are *about* unreachability. Filtering them by
-                // reachability deletes exactly the findings that are correct: an unused
-                // internal function is unreachable by definition, so this filter used to
-                // silently drop every "unused function" report it produced.
-                if matches!(vuln.category, VulnerabilityCategory::UnusedCode) {
-                    return true;
+    ) {
+        if !self.verbose {
+            return;
+        }
+        for vuln in vulnerabilities {
+            if matches!(vuln.category, VulnerabilityCategory::UnusedCode) {
+                continue;
+            }
+            if let Some(result) = self.cached_line_reachability(call_graph, cache, vuln.line_number)
+            {
+                if !result.is_reachable {
+                    println!(
+                        "  \u{2139}\u{fe0f}  Lowering confidence of unreachable finding at line {}: {}",
+                        vuln.line_number, result.reason
+                    );
                 }
-                let reachable =
-                    match self.cached_line_reachability(call_graph, cache, vuln.line_number) {
-                        None => true, // contract-level declaration
-                        Some(result) => {
-                            // In verbose mode, log which vulnerabilities are being filtered out
-                            if !result.is_reachable && self.verbose {
-                                println!(
-                                    "  ⚠️  Filtering unreachable vulnerability at line {}: {}",
-                                    vuln.line_number, result.reason
-                                );
-                            }
-                            result.is_reachable
-                        }
-                    };
-                reachable
-            })
-            .collect()
+            }
+        }
     }
 
     fn adjust_with_graph(
@@ -599,6 +575,11 @@ impl ReachabilityAnalyzer {
         cache: &mut HashMap<String, ReachabilityResult>,
     ) {
         for vuln in vulnerabilities.iter_mut() {
+            // Dead-code findings are *about* unreachability: penalising them for being
+            // unreachable is exactly backwards.
+            if matches!(vuln.category, VulnerabilityCategory::UnusedCode) {
+                continue;
+            }
             let Some(result) = self.cached_line_reachability(call_graph, cache, vuln.line_number)
             else {
                 continue; // contract-level line: no adjustment
