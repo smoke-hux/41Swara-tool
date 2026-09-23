@@ -249,8 +249,14 @@ impl DataFlowAnalyzer {
                     value_transfer,
                     line,
                 } => {
-                    // Check if call target is tainted (dangerous!)
-                    if let Some(target_taint) = taint_map.get(target) {
+                    // Check if call target is tainted (dangerous!). Not for `staticcall`:
+                    // it can neither change state nor re-enter, so an attacker-chosen target
+                    // controls only the returned data. SecondSwap's view
+                    // `doesFunctionExist(target, sig)` probe was reported High.
+                    let target_taint = (function != "staticcall")
+                        .then(|| taint_map.get(target))
+                        .flatten();
+                    if let Some(target_taint) = target_taint {
                         if target_taint.is_tainted {
                             for source in &target_taint.sources {
                                 self.results.push(TaintResult {

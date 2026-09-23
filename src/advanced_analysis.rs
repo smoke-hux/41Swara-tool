@@ -3508,10 +3508,26 @@ impl AdvancedAnalyzer {
 
         // Look for state-reading patterns that could be exploited
         let lines: Vec<&str> = content.lines().collect();
+        let scopes = crate::false_positive_filter::SourceIndex::for_source(content);
 
         for (idx, line) in lines.iter().enumerate() {
             // Check for external calls
             if callback_triggers.iter().any(|t| line.contains(t)) {
+                // The window needs a call that hands control to someone else. A SafeERC20
+                // `token.safeTransfer[From]` moves ERC-20 tokens, which have no receiver
+                // hook (SecondSwap's USDT penalty transfer was reported Critical).
+                let only_erc20_trigger = callback_triggers
+                    .iter()
+                    .filter(|t| line.contains(*t))
+                    .all(|t| t.starts_with("safeTransfer"));
+                if only_erc20_trigger
+                    && crate::false_positive_filter::is_safe_erc20_transfer(
+                        line,
+                        &scopes.contract_body(idx + 1),
+                    )
+                {
+                    continue;
+                }
                 // Look for view function calls near this line (before or after)
                 let context_start = idx.saturating_sub(10);
                 let context_end = (idx + 10).min(lines.len());

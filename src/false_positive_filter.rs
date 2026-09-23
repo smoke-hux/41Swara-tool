@@ -224,6 +224,20 @@ fn enclosing_function_signature(content: &str, line: usize) -> Option<String> {
 ///   * an import that exists only in a test/script harness, as a real `import` statement, or
 ///   * a contract that inherits a recognised test base (word-boundaried, so `is Testable`
 ///     and `is TestHelper` do not match).
+/// Is the `x.safeTransfer(..)` / `x.safeTransferFrom(..)` on `line` an ERC-20 move through
+/// SafeERC20 rather than an ERC-721/1155 transfer with a receiver hook?
+///
+/// The name alone cannot tell them apart, so this reads the type evidence of the
+/// contract's own scope (`scope` = `SourceIndex::contract_body`): it attaches SafeERC20
+/// with `using`, and it never names an ERC-721/ERC-1155 type that could be the receiver.
+/// Only the member call qualifies: `_safeMint`, `_safeTransfer` and
+/// `safeBatchTransferFrom` are NFT-only names. ERC-777 hooks are a separate category.
+pub(crate) fn is_safe_erc20_transfer(line: &str, scope: &str) -> bool {
+    re!(r"\.\s*safeTransfer(?:From)?\s*\(").is_match(line)
+        && re!(r"\busing\s+SafeERC20\w*\s+for\b").is_match(scope)
+        && !re!(r"721|1155").is_match(scope)
+}
+
 pub(crate) fn is_test_contract(code_only: &str) -> bool {
     // `import ... "forge-std/Test.sol"` and friends: the path must appear in an import
     // statement, not merely somewhere in the file.

@@ -1784,3 +1784,39 @@ fn fee_read_live_when_settling_a_timestamped_record_is_reported() {
     assert_eq!(lines_in("state_live_fee_vuln.sol", "SettlementUsesLiveParameter"), vec![36, 43]);
     assert_eq!(lines_in("state_live_fee_safe.sol", "SettlementUsesLiveParameter"), Vec::<u64>::new());
 }
+
+// ---------------------------------------------------------------------------------------
+// SecondSwap false positives exposed once `hardhat/console.sol` stopped marking its
+// production contracts as test harnesses. Each safe fixture was mutation-checked.
+// ---------------------------------------------------------------------------------------
+
+/// A SafeERC20 pull next to a `balanceOf` check opens no reentrancy window: ERC-20 has no
+/// receiver hook. An ERC-721 `safeTransferFrom` (onERC721Received) still does.
+#[test]
+fn curve_read_only_reentrancy_needs_a_call_that_hands_over_control() {
+    let title = "Read-Only Reentrancy (Curve Pattern)";
+    assert_absent("curve_ror_safeerc20_safe.sol", title);
+    assert_eq!(count("curve_ror_nft_vuln.sol", title), 1);
+}
+
+/// `staticcall` can neither change state nor re-enter; an attacker-chosen target
+/// controls only return data. A tainted `call` target is still High.
+#[test]
+fn taint_flow_ignores_staticcall_targets() {
+    let title = "Taint Flow: User Input to External Call";
+    assert_absent("taint_staticcall_safe.sol", title);
+    assert_present("taint_call_vuln.sol", title);
+}
+
+/// The divisor is the whole member chain (`listing.total`), so a zero check on it is
+/// recognised; and a zero divisor reverts rather than miscomputing, so the finding is Low.
+#[test]
+fn division_zero_check_reads_member_divisors_and_is_low() {
+    let rows = scan("division_member_divisor.sol");
+    let hits: Vec<(&str, u64)> = rows
+        .iter()
+        .filter(|(_, _, title, _)| title.starts_with("Division Without Zero Check"))
+        .map(|(sev, _, _, line)| (sev.as_str(), *line))
+        .collect();
+    assert_eq!(hits, vec![("Low", 12)], "{}", describe(&rows));
+}

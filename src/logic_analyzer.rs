@@ -744,7 +744,10 @@ impl LogicAnalyzer {
     ) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
 
-        let divisor_pattern = re!(r"/\s*(\w+)");
+        // The whole member chain: `x / listing.total` divides by `listing.total`. Stopping at
+        // the first word reported `listing`, and then looked for a zero check on `listing`,
+        // which can never exist.
+        let divisor_pattern = re!(r"/\s*(\w+(?:\s*\.\s*[A-Za-z_]\w*)*)");
         let array_access_pattern = re!(r"(\w+)\[(\w+)\]");
 
         for func in functions {
@@ -760,7 +763,9 @@ impl LogicAnalyzer {
                     .collect();
                 for caps in divisor_pattern.captures_iter(&func.body) {
                     if let Some(divisor) = caps.get(1) {
-                        let divisor_name = divisor.as_str();
+                        let divisor_name: String =
+                            divisor.as_str().chars().filter(|c| !c.is_whitespace()).collect();
+                        let divisor_name = divisor_name.as_str();
                         // Skip literals ...
                         if divisor_name
                             .chars()
@@ -795,11 +800,18 @@ impl LogicAnalyzer {
                                             func.body.contains("} else {");
 
                         if !has_zero_check {
+                            // Low: a zero divisor reverts (Panic 0x12 since 0.8; an invalid
+                            // opcode before), it never yields a wrong value. The risk is a
+                            // function that can be made to revert, not corrupted arithmetic.
                             vulnerabilities.push(Vulnerability::new(
-                                VulnerabilitySeverity::High,
+                                VulnerabilitySeverity::Low,
                                 VulnerabilityCategory::LogicError,
                                 format!("Division Without Zero Check in {}", func.name),
-                                format!("Division by '{divisor_name}' without explicit zero validation"),
+                                format!(
+                                    "Division by '{divisor_name}' without explicit zero validation. A zero \
+                                     divisor reverts the call, so if it can reach zero this function \
+                                     (and every caller) becomes unusable."
+                                ),
                                 func.line_start,
                                 format!("function {} divides by {divisor_name}", func.name),
                                 format!("Add require({divisor_name} > 0, \"Division by zero\") before division"),

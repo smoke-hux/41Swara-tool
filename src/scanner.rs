@@ -413,17 +413,6 @@ static RE_CALLBACK_DECLARATION: Lazy<Regex> = Lazy::new(|| {
 static RE_CALLBACK_NAME: Lazy<Regex> = Lazy::new(|| {
     Regex::new(&format!(r"\b{CALLBACK_NAMES}\s*\(")).expect("invalid callback name regex")
 });
-/// A member call `x.safeTransferFrom(` -- the only callback-name shape SafeERC20 shares.
-static RE_MEMBER_SAFE_TRANSFER_FROM: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"\.\s*safeTransferFrom\s*\(").expect("invalid member safeTransferFrom regex")
-});
-/// `using SafeERC20 for IERC20;` (also `SafeERC20Upgradeable`).
-static RE_USING_SAFE_ERC20: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"\busing\s+SafeERC20\w*\s+for\b").expect("invalid using SafeERC20 regex")
-});
-/// Any ERC-721 / ERC-1155 type or interface name (`IERC721`, `ERC1155Holder`, ...).
-static RE_NFT_TYPE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"721|1155").expect("invalid NFT type regex"));
 /// A typed local declaration with an initialiser: `uint256 id = ids[i];`.
 static RE_TYPED_LOCAL_DECL: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"^\s*(?:u?int\d*|address(?:\s+payable)?|bool|bytes\d*|string)\s+\w+\s*=[^=]")
@@ -2611,20 +2600,14 @@ impl ContractScanner {
                 }
                 // SafeERC20's `token.safeTransferFrom(from, to, value)` shares the ERC-721
                 // name but moves ERC-20 tokens: there is no onERC721Received /
-                // onERC1155Received hook to re-enter through (ERC-777 hooks are the separate
-                // ERC777CallbackReentrancy category). The name alone cannot tell the two
-                // apart, so this reads the type evidence of THIS contract (and its in-file
-                // bases): it attaches SafeERC20 with `using`, and it never names an
-                // ERC-721/ERC-1155 type that could be the receiver. Only the member call
-                // qualifies; `_safeMint` / `_safeTransfer` / `safeBatchTransferFrom` are
-                // NFT-only names and keep the finding.
+                // onERC1155Received hook to re-enter through. See
+                // `is_safe_erc20_transfer` for the type evidence it requires.
                 if RE_CALLBACK_NAME
                     .find_iter(line)
                     .all(|m| m.as_str().starts_with("safeTransferFrom"))
-                    && RE_MEMBER_SAFE_TRANSFER_FROM.is_match(line)
                 {
                     let scope = local_index(scan_context, code_content).contract_body(line_idx + 1);
-                    if RE_USING_SAFE_ERC20.is_match(&scope) && !RE_NFT_TYPE.is_match(&scope) {
+                    if crate::false_positive_filter::is_safe_erc20_transfer(line, &scope) {
                         return false;
                     }
                 }
