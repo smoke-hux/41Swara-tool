@@ -227,8 +227,13 @@ fn enclosing_function_signature(content: &str, line: usize) -> Option<String> {
 pub(crate) fn is_test_contract(code_only: &str) -> bool {
     // `import ... "forge-std/Test.sol"` and friends: the path must appear in an import
     // statement, not merely somewhere in the file.
+    //
+    // `hardhat/console.sol` is deliberately NOT here. It is a logging library that
+    // production contracts import during development and routinely ship with (two of
+    // SecondSwap's audited contracts do); counting it as a harness skipped every
+    // analyzer layer for those files.
     if re!(
-        r#"(?s)\bimport\b[^;]{0,200}?["'][^"']*(?:forge-std/(?:Test|Script)\.sol|hardhat/console\.sol|ds-test/test\.sol|truffle/Assert\.sol)["']"#
+        r#"(?s)\bimport\b[^;]{0,200}?["'][^"']*(?:forge-std/(?:Test|Script)\.sol|ds-test/test\.sol|truffle/Assert\.sol)["']"#
     )
     .is_match(code_only)
     {
@@ -2736,7 +2741,7 @@ impl FalsePositiveFilter {
         // Test/mock code in strict mode: DOWNGRADE, never silence.
         //
         // This used to drop every finding in a file the test heuristic accepted, which made
-        // one stray `is Test` / `hardhat/console.sol` mention worth a clean report. Test
+        // one stray `is Test` / harness-import mention worth a clean report. Test
         // fixtures are deliberately unsafe, so their noise is worth suppressing -- but only
         // the noise: Low and Info findings are dropped, while Medium and above survive with
         // the confidence penalty applied in `adjust_confidence`. A Critical in a file that
