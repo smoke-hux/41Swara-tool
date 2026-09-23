@@ -739,6 +739,17 @@ pub enum VulnerabilityCategory {
     TransientStateNotCleared,
     /// 41S-104: gas amount above the EIP-7825 per-transaction cap (2^24).
     EIP7825GasCapExceeded,
+
+    // --- State-Relationship Detections (src/state_relations.rs) ---
+    /// 41S-105: an admin allowlist (`mapping(K => bool)` gating a require) that is only
+    /// ever set to `true`; a bad entry can never be withdrawn.
+    OneWayRegistryFlag,
+    /// 41S-106: a derived field is recomputed from a strict subset of the inputs another
+    /// computation of the same field uses (a forgotten term).
+    DerivedFieldFormulaDrift,
+    /// 41S-107: settling an existing record charges a fee read from mutable configuration
+    /// instead of a value fixed when the record was created.
+    SettlementUsesLiveParameter,
 }
 
 impl VulnerabilityCategory {
@@ -1347,6 +1358,21 @@ impl VulnerabilityCategory {
                 "41S-104",
                 "EIP-7825 Transaction Gas Cap Exceeded",
                 Some("CWE-400"),
+            )),
+            VulnerabilityCategory::OneWayRegistryFlag => Some(SwcId::new(
+                "41S-105",
+                "Allowlist Entry Can Never Be Removed",
+                Some("CWE-1329"),
+            )),
+            VulnerabilityCategory::DerivedFieldFormulaDrift => Some(SwcId::new(
+                "41S-106",
+                "Inconsistent Derived-Field Recalculation",
+                Some("CWE-682"),
+            )),
+            VulnerabilityCategory::SettlementUsesLiveParameter => Some(SwcId::new(
+                "41S-107",
+                "Fee Read at Settlement Instead of Fixed at Creation",
+                Some("CWE-367"),
             )),
 
             // Info/Quality categories (no standard SWC)
@@ -3753,6 +3779,13 @@ impl VulnerabilityCategory {
             VulnerabilityCategory::ERC7201NamespaceMismatch => "ERC-7201 Namespace Slot Mismatch",
             VulnerabilityCategory::TransientStateNotCleared => "Transient State Not Cleared",
             VulnerabilityCategory::EIP7825GasCapExceeded => "EIP-7825 Transaction Gas Cap Exceeded",
+            VulnerabilityCategory::OneWayRegistryFlag => "Allowlist Entry Can Never Be Removed",
+            VulnerabilityCategory::DerivedFieldFormulaDrift => {
+                "Inconsistent Derived-Field Recalculation"
+            }
+            VulnerabilityCategory::SettlementUsesLiveParameter => {
+                "Fee Read at Settlement Instead of Fixed at Creation"
+            }
         }
     }
 }

@@ -103,38 +103,38 @@ pub fn analyze(raw: &str, stripped: &str) -> Vec<Vulnerability> {
 // Source model: masked code + lazily parsed functions and modifiers
 // ---------------------------------------------------------------------------
 
-struct Func {
-    name: String,
+pub(crate) struct Func {
+    pub(crate) name: String,
     /// 1-based line of the `function` keyword.
-    line: usize,
+    pub(crate) line: usize,
     /// Text between the parameter-list parentheses.
-    params: String,
+    pub(crate) params: String,
     /// Text between the parameter list and the body: visibility, modifiers, returns.
-    header: String,
+    pub(crate) header: String,
     /// Text between the outermost body braces.
-    body: String,
+    pub(crate) body: String,
     /// Byte offset of the body's first character in `Source::code`.
-    body_off: usize,
+    pub(crate) body_off: usize,
 }
 
 impl Func {
-    fn is_externally_callable(&self) -> bool {
+    pub(crate) fn is_externally_callable(&self) -> bool {
         has_word(&self.header, "external") || has_word(&self.header, "public")
     }
 }
 
-struct Source<'a> {
+pub(crate) struct Source<'a> {
     raw_lines: Vec<&'a str>,
     /// Comments and string literals blanked; line structure preserved relative to
     /// `stripped` (every offset used below is an offset into `code` itself).
-    code: String,
+    pub(crate) code: String,
     raw: &'a str,
     funcs: once_cell::unsync::OnceCell<Vec<Func>>,
     modifiers: once_cell::unsync::OnceCell<HashMap<String, String>>,
 }
 
 impl<'a> Source<'a> {
-    fn new(raw: &'a str, stripped: &'a str) -> Self {
+    pub(crate) fn new(raw: &'a str, stripped: &'a str) -> Self {
         Self {
             raw_lines: raw.lines().collect(),
             // String-literal contents blanked (quotes kept; comments are already gone, and
@@ -147,33 +147,33 @@ impl<'a> Source<'a> {
         }
     }
 
-    fn funcs(&self) -> &[Func] {
+    pub(crate) fn funcs(&self) -> &[Func] {
         self.funcs.get_or_init(|| parse_functions(&self.code))
     }
 
-    fn modifiers(&self) -> &HashMap<String, String> {
+    pub(crate) fn modifiers(&self) -> &HashMap<String, String> {
         self.modifiers.get_or_init(|| parse_modifiers(&self.code))
     }
 
-    fn line_of(&self, offset: usize) -> usize {
+    pub(crate) fn line_of(&self, offset: usize) -> usize {
         line_of(&self.code, offset)
     }
 
-    fn snippet(&self, line: usize) -> String {
+    pub(crate) fn snippet(&self, line: usize) -> String {
         self.raw_lines
             .get(line.saturating_sub(1))
             .map(|l| l.trim().to_string())
             .unwrap_or_default()
     }
 
-    fn func_named(&self, name: &str) -> Option<&Func> {
+    pub(crate) fn func_named(&self, name: &str) -> Option<&Func> {
         self.funcs().iter().find(|f| f.name == name)
     }
 
     /// The function body plus the bodies of the in-file functions it calls (one
     /// level). Guards are routinely factored into `_check*` helpers; evidence of
     /// absence has to look there too.
-    fn body_with_callees(&self, func: &Func) -> String {
+    pub(crate) fn body_with_callees(&self, func: &Func) -> String {
         let mut text = func.body.clone();
         let mut seen: HashSet<&str> = HashSet::new();
         for caps in CALL_IDENT.captures_iter(&func.body) {
@@ -191,7 +191,7 @@ impl<'a> Source<'a> {
 
     /// True when the function restricts who may call it: an access-control
     /// modifier, a `msg.sender` comparison in the body, or a guard helper.
-    fn has_caller_guard(&self, func: &Func) -> bool {
+    pub(crate) fn has_caller_guard(&self, func: &Func) -> bool {
         if self.has_guard_modifier(func) {
             return true;
         }
@@ -206,7 +206,7 @@ impl<'a> Source<'a> {
         })
     }
 
-    fn has_guard_modifier(&self, func: &Func) -> bool {
+    pub(crate) fn has_guard_modifier(&self, func: &Func) -> bool {
         modifier_names(&func.header).iter().any(|name| {
             match self.modifiers().get(name.as_str()) {
                 // Defined here: it is a caller guard only if it inspects the caller.
@@ -279,7 +279,7 @@ fn line_of(text: &str, offset: usize) -> usize {
 
 /// Index of the delimiter closing the one at `open_idx`. Input is masked, so no
 /// comment or string handling is needed.
-fn match_delim(bytes: &[u8], open_idx: usize, open: u8, close: u8) -> Option<usize> {
+pub(crate) fn match_delim(bytes: &[u8], open_idx: usize, open: u8, close: u8) -> Option<usize> {
     let mut depth = 0usize;
     for (i, &b) in bytes.iter().enumerate().skip(open_idx) {
         if b == open {
@@ -374,7 +374,7 @@ fn is_ident_byte(b: u8) -> bool {
 }
 
 /// Byte index of `word` as a whole identifier in `text`.
-fn find_word(text: &str, word: &str) -> Option<usize> {
+pub(crate) fn find_word(text: &str, word: &str) -> Option<usize> {
     if word.is_empty() {
         return None;
     }
@@ -393,13 +393,13 @@ fn find_word(text: &str, word: &str) -> Option<usize> {
     None
 }
 
-fn has_word(text: &str, word: &str) -> bool {
+pub(crate) fn has_word(text: &str, word: &str) -> bool {
     find_word(text, word).is_some()
 }
 
 /// The statement containing byte `idx`: from the previous `;`/`{`/`}` to the next
 /// `;`/`{`/`}`. For `if (cond) {` this yields `if (cond)`.
-fn statement_around(text: &str, idx: usize) -> &str {
+pub(crate) fn statement_around(text: &str, idx: usize) -> &str {
     let bytes = text.as_bytes();
     let is_sep = |b: u8| b == b';' || b == b'{' || b == b'}';
     let start = bytes[..idx]
@@ -432,7 +432,7 @@ fn has_sender_check(text: &str) -> bool {
 }
 
 /// Splits a parameter list on top-level commas.
-fn split_params(list: &str) -> Vec<&str> {
+pub(crate) fn split_params(list: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0i32;
     let mut start = 0;
@@ -468,7 +468,7 @@ fn param_parts(param: &str) -> (String, Option<String>) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finding(
+pub(crate) fn finding(
     severity: VulnerabilitySeverity,
     category: VulnerabilityCategory,
     confidence: u8,

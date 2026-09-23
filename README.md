@@ -280,6 +280,20 @@ its modifiers, body and in-file callees), matches on comment/string-masked sourc
 zero findings on OpenZeppelin 5.4.0. Every rule ships with a vulnerable fixture that fires
 and a safe twin that stays silent.
 
+### Coverage: state-relationship detections (41S-105 .. 41S-107, `src/state_relations.rs`)
+
+Most bugs auditors report are about how several functions treat the same state, not about
+one dangerous line. These rules compare functions against each other. Each one was
+missing from the SecondSwap recall benchmark (`scripts/recall_benchmark.py`).
+
+| ID | Detection | Severity |
+|---|---|---|
+| 41S-105 | Admin allowlist (`mapping(K => bool)` gating a `require`) that is only ever set to `true`: a bad entry can never be withdrawn | Medium |
+| 41S-106 | A derived field (`releaseRate`) recomputed from a strict subset of the inputs another computation of it uses: a forgotten term | Medium |
+| 41S-107 | Settling a timestamped record (a listing) charges a fee read from mutable config now, and the record stores no fee snapshot | Medium |
+
+They add zero findings on OpenZeppelin v5.0.2, solmate v7, solady v0.0.201 and the in-repo corpora.
+
 ### Robustness
 
 - **Deterministic output.** Identical runs used to differ (`HashMap` iteration order); output

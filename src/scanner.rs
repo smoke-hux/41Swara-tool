@@ -1628,6 +1628,16 @@ impl ContractScanner {
                 vulnerabilities.extend(crate::detections_2026::analyze(content, stripped))
             );
         }
+
+        // === state_relations (41S-105..107): compares what several functions do to
+        // the same state (allowlists that only grow, drifting recomputations, fees read
+        // at settlement). Same source model as detections_2026.
+        if !is_test {
+            timed!(
+                "state_relations",
+                vulnerabilities.extend(crate::state_relations::analyze(content, stripped))
+            );
+        }
         // ==========================================================================
 
         // Run DeFi-specific protocol analysis (AMM, Lending, Oracle, MEV)

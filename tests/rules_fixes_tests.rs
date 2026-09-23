@@ -1739,3 +1739,48 @@ fn secondswap_storage_gap_is_reported_for_bases_not_leaves() {
         "Missing Storage Gap in BaseV1",
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// State-relationship detections (41S-105..107, src/state_relations.rs). Each was found
+// missing by the SecondSwap recall benchmark (M-03, H-03, M-08). Every safe twin below
+// was mutation-checked: removing the one feature it relies on makes the rule fire.
+// ---------------------------------------------------------------------------------------
+
+/// Lines of findings in `category`.
+fn lines_in(name: &str, category: &str) -> Vec<u64> {
+    let rows = scan(name);
+    let mut lines: Vec<u64> = rows
+        .iter()
+        .filter(|(_, cat, _, _)| cat == category)
+        .map(|(_, _, _, line)| *line)
+        .collect();
+    lines.sort_unstable();
+    lines
+}
+
+/// 41S-105. The vulnerable fixture also imports `hardhat/console.sol`: production code
+/// that still carries the debugging import must not be classed as a test harness, or
+/// every analyzer layer (this one included) is skipped for the file.
+#[test]
+fn one_way_allowlist_is_reported_and_removable_or_one_shot_flags_are_not() {
+    assert_eq!(lines_in("state_oneway_registry_vuln.sol", "OneWayRegistryFlag"), vec![19]);
+    // Removable, replay-protection, per-caller and negatively-gated (ban list) flags.
+    assert_eq!(lines_in("state_oneway_registry_safe.sol", "OneWayRegistryFlag"), Vec::<u64>::new());
+}
+
+/// 41S-106. Creation-time struct literals may omit terms that are zero at creation;
+/// only an update that drops a term another computation uses is reported. Constants
+/// (`NUM_STEPS`) are not inputs, so a one-term update still counts.
+#[test]
+fn derived_field_recomputed_from_fewer_inputs_is_reported() {
+    assert_eq!(lines_in("state_formula_drift_vuln.sol", "DerivedFieldFormulaDrift"), vec![31]);
+    assert_eq!(lines_in("state_formula_drift_safe.sol", "DerivedFieldFormulaDrift"), Vec::<u64>::new());
+}
+
+/// 41S-107. Snapshotted fees, records with no creation time, views and fee
+/// destinations (`feeRecipient()`) are not reported.
+#[test]
+fn fee_read_live_when_settling_a_timestamped_record_is_reported() {
+    assert_eq!(lines_in("state_live_fee_vuln.sol", "SettlementUsesLiveParameter"), vec![36, 43]);
+    assert_eq!(lines_in("state_live_fee_safe.sol", "SettlementUsesLiveParameter"), Vec::<u64>::new());
+}
