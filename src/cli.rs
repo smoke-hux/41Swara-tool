@@ -19,7 +19,7 @@ use crate::{cache, config, integrations, parser};
 
 // --- Types used across the CLI ---
 use crate::abi_scanner::ABIScanner;
-use crate::ai::{AiConfig, AiReport, AiSession, FpPolicy, ProviderKind};
+use crate::ai::{AiConfig, AiReport, AiScope, AiSession, FpPolicy, ProtocolInput, ProviderKind};
 use crate::professional_reporter::{AuditInfo, ProfessionalReporter};
 use crate::reporter::VulnerabilityReporter;
 use crate::sarif_report::SarifReport;
@@ -339,6 +339,18 @@ struct Args {
     #[arg(long)]
     ai_deep: bool,
 
+    /// Scope of the --ai-deep pass: file (one prompt per file) or protocol (every file in one prompt, plus a context pass, --ai-rounds hunting rounds and an AI judge; costs substantially more)
+    #[arg(long, value_name = "SCOPE", default_value = "file", value_parser = ["file", "protocol"])]
+    ai_scope: String,
+
+    /// Protocol scope: hunting rounds, each told what earlier rounds found (1-10; every round re-sends the whole protocol)
+    #[arg(long, value_name = "N", default_value = "1", value_parser = clap::value_parser!(u8).range(1..=10))]
+    ai_rounds: u8,
+
+    /// Protocol scope: skip the protocol-context pass that runs before hunting
+    #[arg(long)]
+    ai_no_context: bool,
+
     /// Hard spend cap in USD for the AI layer (0 = uncapped; negative is rejected)
     #[arg(
         long,
@@ -445,6 +457,13 @@ pub fn run() -> i32 {
             "Error:".red().bold(),
             args.ai_max_cost
         );
+        return EXIT_SCAN_ERROR;
+    }
+
+    // Protocol-scope flags only mean something for `--ai --ai-deep --ai-scope protocol`.
+    // Accepting them anywhere else would be a flag that silently does nothing.
+    if let Some(problem) = ai_scope_flag_problem(&args) {
+        eprintln!("{} {problem}", "Error:".red().bold());
         return EXIT_SCAN_ERROR;
     }
 
@@ -2329,9 +2348,22 @@ fn process_file(args: &Args, ctx: &ScanContext, path: &PathBuf) -> i32 {
                                     est.usd
                                 );
                             }
-                            let (reviewed, ai_report) =
+                            let (reviewed, mut ai_report) =
                                 session.review_file(path, &source, vulnerabilities);
                             vulnerabilities = reviewed;
+                            if session.protocol_scope() {
+                                let root = path.parent().unwrap_or_else(|| Path::new("."));
+                                let mut one = vec![(path.clone(), vulnerabilities)];
+                                let protocol = run_ai_protocol_pass(
+                                    &session,
+                                    root,
+                                    std::slice::from_ref(path),
+                                    &mut one,
+                                    args,
+                                );
+                                ai_report.merge(protocol);
+                                vulnerabilities = one.into_iter().flat_map(|(_, v)| v).collect();
+                            }
                             session.finish();
                             print_ai_report(&ai_report, args.quiet);
                         }
@@ -3225,6 +3257,17 @@ fn process_directory(args: &Args, ctx: &ScanContext, dir: &PathBuf) -> i32 {
             *vulns = reviewed;
             ai_report.merge(report);
         }
+        // Protocol scope: one deep pass over every scanned file, after verification, so
+        // the hunter's "already reported" list is the verified static set.
+        if session.protocol_scope() {
+            let scanned: Vec<PathBuf> = sol_files
+                .iter()
+                .filter(|f| !scan_errors.iter().any(|e| e.file == f.to_string_lossy()))
+                .cloned()
+                .collect();
+            let protocol = run_ai_protocol_pass(&session, dir, &scanned, &mut results, args);
+            ai_report.merge(protocol);
+        }
         session.finish();
         print_ai_report(&ai_report, args.quiet);
     }
@@ -3285,13 +3328,8 @@ fn process_directory(args: &Args, ctx: &ScanContext, dir: &PathBuf) -> i32 {
         None
     };
     if args.format == "text" {
-        for (path, vulns) in results.iter() {
-            if args.quiet {
-                reporter.add_file_results_silent(path, vulns.clone());
-            } else {
-                reporter.add_file_results(path, vulns.clone());
-            }
-        }
+        // File-level findings repeated across files (pragma-level) print once, grouped.
+        reporter.add_directory_results(&results, args.quiet);
     }
 
     // Generate terminal output
@@ -4497,6 +4535,9 @@ fn build_ai_session(args: &Args) -> Option<AiSession> {
         model: args.ai_model.clone(),
         api_base: args.ai_base_url.clone(),
         deep: args.ai_deep,
+        scope: AiScope::parse(&args.ai_scope).unwrap_or(AiScope::File),
+        context_pass: !args.ai_no_context,
+        rounds: usize::from(args.ai_rounds),
         max_cost_usd: args.ai_max_cost.max(0.0),
         concurrency: args.ai_concurrency.max(1),
         cache: !args.no_ai_cache,
@@ -4517,6 +4558,103 @@ fn build_ai_session(args: &Args) -> Option<AiSession> {
             None
         }
     }
+}
+
+/// Why the protocol-scope flags cannot be honoured as given, if they cannot.
+fn ai_scope_flag_problem(args: &Args) -> Option<String> {
+    let protocol = args.ai_scope == "protocol";
+    if protocol && !(args.ai && args.ai_deep) {
+        return Some(
+            "--ai-scope protocol configures the deep pass; it needs --ai --ai-deep".to_string(),
+        );
+    }
+    if !protocol && args.ai_rounds != 1 {
+        return Some("--ai-rounds only applies to --ai-scope protocol".to_string());
+    }
+    if !protocol && args.ai_no_context {
+        return Some("--ai-no-context only applies to --ai-scope protocol".to_string());
+    }
+    None
+}
+
+/// Run the protocol-scope deep pass (context, rounds, judge) over `files` and append the
+/// judged AI findings to `results`.
+///
+/// The offline findings are only read (as the hunter's "already reported" list); new
+/// findings are appended, so a failure anywhere leaves `results` exactly as it was.
+fn run_ai_protocol_pass(
+    session: &AiSession,
+    root: &Path,
+    files: &[PathBuf],
+    results: &mut Vec<(PathBuf, Vec<Vulnerability>)>,
+    args: &Args,
+) -> AiReport {
+    let mut unreadable = Vec::new();
+    let sources: Vec<(PathBuf, String)> = files
+        .iter()
+        .filter_map(|p| match std::fs::read_to_string(p) {
+            Ok(s) => Some((p.clone(), s)),
+            Err(e) => {
+                unreadable.push(format!(
+                    "protocol pass: could not read {}: {e}; excluded from the protocol prompt",
+                    p.display()
+                ));
+                None
+            }
+        })
+        .collect();
+
+    let no_findings: Vec<Vulnerability> = Vec::new();
+    let inputs: Vec<ProtocolInput<'_>> = sources
+        .iter()
+        .map(|(path, source)| ProtocolInput {
+            path,
+            source,
+            existing: results
+                .iter()
+                .find(|(p, _)| p == path)
+                .map(|(_, v)| v.as_slice())
+                .unwrap_or(&no_findings),
+        })
+        .collect();
+
+    if !args.quiet {
+        let est = session.estimate_protocol(root, &inputs);
+        eprintln!(
+            "{} protocol scope: {} file(s), ~{} request(s) (context + {} round(s) + judge, worst case), estimated ${:.4}",
+            "AI:".cyan().bold(),
+            inputs.len(),
+            est.requests,
+            args.ai_rounds,
+            est.usd
+        );
+        if args.ai_max_cost > 0.0 && est.usd > args.ai_max_cost {
+            eprintln!(
+                "{} the estimate exceeds --ai-max-cost ${:.2}; the pass will stop at the cap and report what it finished",
+                "AI:".yellow().bold(),
+                args.ai_max_cost
+            );
+        }
+    }
+
+    let (found, mut report) = session.review_protocol(root, &inputs);
+    drop(inputs);
+    report.errors.extend(unreadable);
+
+    for ((path, _), mut new) in sources.iter().zip(found) {
+        // The offline findings were filtered by --min-severity before this pass ran;
+        // hold AI findings to the same floor.
+        new.retain(|v| args.min_severity.matches(&v.severity));
+        if new.is_empty() {
+            continue;
+        }
+        match results.iter_mut().find(|(p, _)| p == path) {
+            Some((_, vulns)) => vulns.extend(new),
+            None => results.push((path.clone(), new)),
+        }
+    }
+    results.sort_by(|(left, _), (right, _)| left.cmp(right));
+    report
 }
 
 /// Print what the AI pass did, including every finding it removed.

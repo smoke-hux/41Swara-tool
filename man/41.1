@@ -210,6 +210,15 @@ Override the AI model (defaults: claude-opus-5, or qwen2.5-coder:7b for ollama)
 .BR \-\-ai\-deep
 Also run the AI business-logic pass (slower, costs more)
 .TP
+.BR \-\-ai\-scope " " \fISCOPE\fR
+Scope of the \-\-ai-deep pass: file (one prompt per file) or protocol (every file in one prompt, plus a context pass, \-\-ai-rounds hunting rounds and an AI judge; costs substantially more) [default: file] [possible values: file, protocol]
+.TP
+.BR \-\-ai\-rounds " " \fIN\fR
+Protocol scope: hunting rounds, each told what earlier rounds found (1-10; every round re-sends the whole protocol) [default: 1]
+.TP
+.BR \-\-ai\-no\-context
+Protocol scope: skip the protocol-context pass that runs before hunting
+.TP
 .BR \-\-ai\-max\-cost " " \fIUSD\fR
 Hard spend cap in USD for the AI layer (0 = uncapped) [default: 1.0]
 .TP

@@ -697,6 +697,12 @@ impl SourceIndex {
             .join("\n")
     }
 
+    /// Is `other` inside the contract at `line` or one of its in-file bases?
+    pub fn in_lineage_of(&self, other: usize, line: usize) -> bool {
+        self.contract_index_at(other)
+            .is_some_and(|owner| self.lineage(line).contains(&owner))
+    }
+
     /// Whole-contract scope for `line`: its contract, in-file bases, and the preamble.
     /// Falls back to the whole file only when `line` is in no contract at all.
     pub fn contract_scope(&self, line: usize) -> String {
@@ -1597,6 +1603,76 @@ pub(crate) fn caller_scoped_authorization(
             if (is_caller(lhs) && !not_an_authority(rhs) && !is_caller(rhs))
                 || (is_caller(rhs) && !not_an_authority(lhs) && !is_caller(lhs))
             {
+                return true;
+            }
+        }
+    }
+
+    // --- A registry row keyed by the caller, required to hold an authority ---------------
+    // `require(_tokenOwner[msg.sender] == address(v.token()), ..)` (SecondSwap
+    // VestingDeployer), `require(isMinter[_msgSender()])`, `if (!operators[msg.sender])
+    // revert ..`: the caller's own row in a table the contract maintains decides whether it
+    // may proceed. The comparison above sees `_tokenOwner[msg.sender]` as an opaque operand,
+    // not the caller. Polarity matters: `require(!claimed[msg.sender])` and
+    // `require(owners[msg.sender] == address(0))` are once-per-caller / not-yet-registered
+    // gates that ANY address passes once, and `if (!claimed[msg.sender]) { .. }` is a
+    // branch, not a guard -- none of them restricts who may call.
+    let lookup = re!(r"(!\s*)?\b([A-Za-z_]\w*)((?:\s*\[[^\[\]]*\])+)(?:\.\w+)*");
+    let key = re!(r"\[\s*([^\[\]]+?)\s*\]");
+    let unset = re!(r"^(?:address\s*\(\s*0(?:x0+)?\s*\)|0\b|false\b)");
+    let unset_left = re!(r"(?:address\s*\(\s*0(?:x0+)?\s*\)|\b0|\bfalse)\s*[!=]=$");
+    for g in guard.captures_iter(body) {
+        let Some(cond) = g.get(1) else { continue };
+        let condition = cond.as_str();
+        let is_require = g.get(0).is_some_and(|m| m.as_str().starts_with("require"));
+        // `if (..)` guards only when it reverts, inline or as the first statement of `{`.
+        let reverts = condition.contains("revert")
+            || body[cond.end()..]
+                .trim_start()
+                .strip_prefix('{')
+                .is_some_and(|rest| rest.trim_start().starts_with("revert"));
+        for l in lookup.captures_iter(condition) {
+            let (Some(whole), Some(table), Some(keys)) = (l.get(0), l.get(2), l.get(3)) else {
+                continue;
+            };
+            if !key.captures_iter(keys.as_str()).any(|k| is_caller(&k[1]))
+                || table.as_str().to_lowercase().contains("balance")
+            {
+                continue;
+            }
+            let negated = l.get(1).is_some();
+            let before = condition[..whole.start()].trim_end();
+            let after = condition[whole.end()..].trim_start();
+            // Some(true): "the caller's row holds an authority"; Some(false): its negation.
+            let holds = if let Some(rhs) = after.strip_prefix("==") {
+                (!negated && !unset.is_match(rhs.trim_start())).then_some(true)
+            } else if let Some(rhs) = after.strip_prefix("!=") {
+                (!negated && !unset.is_match(rhs.trim_start())).then_some(false)
+            } else if before.ends_with("==") {
+                (!negated && !unset_left.is_match(before)).then_some(true)
+            } else if before.ends_with("!=") {
+                (!negated && !unset_left.is_match(before)).then_some(false)
+            } else if ([",", ")", "&&", "||"].iter().any(|t| after.starts_with(t))
+                || after.is_empty())
+                // A bare operand of the condition, not an argument: `f(nonces[msg.sender])`.
+                && (before.is_empty()
+                    || before.ends_with("&&")
+                    || before.ends_with("||")
+                    || before.strip_suffix('(').is_some_and(|b| {
+                        !b.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                    }))
+            {
+                Some(!negated)
+            } else {
+                None
+            };
+            // `require` passes when the row holds; `if (..) revert` reverts when it doesn't.
+            let authorizes = match holds {
+                Some(true) => is_require,
+                Some(false) => !is_require && reverts,
+                None => false,
+            };
+            if authorizes {
                 return true;
             }
         }
@@ -4330,6 +4406,14 @@ mod accuracy_tests {
             "function setOperator(address op, bool ok) external { _operators[msg.sender][op] = ok; }",
             // No statements at all: nothing to protect (the comment is not a statement).
             "function userWithdraw() external {\n // user-facing, nothing here yet\n}",
+            // A registry row keyed by the caller, in a multi-line `require` (SecondSwap
+            // VestingDeployer.transferVesting) and in its other spellings.
+            "function transferVesting(address g, address b, uint256 a, address sv) external {\n require(\n _tokenOwner[msg.sender] == address(IStepVesting(sv).token()),\n \"caller is not the token owner\"\n );\n IStepVesting(sv).transferVesting(g, b, a);\n}",
+            "function mint(address to, uint256 a) external {\n require(isMinter[_msgSender()], \"minter\");\n _mint(to, a);\n}",
+            "function pause() external {\n if (!operators[msg.sender]) revert NotOperator();\n _pause();\n}",
+            "function burnFrom(address f, uint256 a) external {\n if (roles[BURNER][msg.sender] != true) {\n revert NotBurner();\n }\n _burnFrom(f, a);\n}",
+            // SecondSwap StepVesting: a multi-line `require` comparing the caller directly.
+            "function transferVesting(address g, address b, uint256 a) external {\n require(\n msg.sender == tokenIssuer || msg.sender == manager || msg.sender == vestingDeployer,\n \"unauthorized\"\n );\n _move(g, b, a);\n}",
         ] {
             assert!(scoped(safe), "should be accepted as caller-scoped:\n{safe}");
         }
@@ -4361,6 +4445,14 @@ mod accuracy_tests {
             "function setTreasury(address t) external {\n require(msg.sender == tx.origin, \"eoa\");\n treasury = t;\n}",
             // No mention of the caller at all.
             "function setValue(uint256 v) public { value = v; }",
+            // Caller-keyed rows that restrict nobody: once-per-caller and not-yet-registered
+            // gates (any address passes once), a branch that does not revert, a row handed
+            // to a call rather than tested.
+            "function mintOnce() external {\n require(!claimed[msg.sender], \"claimed\");\n claimed[msg.sender] = true;\n _mint(msg.sender, 1);\n}",
+            "function mintTo(address t) external {\n require(\n _tokenOwner[msg.sender] == address(0),\n \"taken\"\n );\n _mint(t, 1);\n}",
+            "function mintTo(address t) external {\n if (!claimed[msg.sender]) {\n bonus = 1;\n }\n _mint(t, 1);\n}",
+            "function mintTo(address t) external {\n if (isAdmin[msg.sender]) {\n fee = 0;\n }\n _mint(t, 1);\n}",
+            "function mintTo(address t) external {\n require(isFresh(nonces[msg.sender]), \"stale\");\n _mint(t, 1);\n}",
         ] {
             assert!(!scoped(vulnerable), "must stay reported:\n{vulnerable}");
         }

@@ -5228,6 +5228,27 @@ impl AdvancedAnalyzer {
                     if name.ends_with("Proxy") || name.ends_with("Beacon") {
                         continue;
                     }
+                    // This finding's premise is a CHILD whose slots shift when this base
+                    // grows. A concrete implementation that nothing inherits (SecondSwap's
+                    // `SecondSwap_VestingDeployer is Initializable`) has no child: its next
+                    // version appends after its own last variable. Only a base can have
+                    // children: `abstract`, the `...Upgradeable` library convention, or a
+                    // contract some in-file contract actually inherits. The leaf keeps the
+                    // Medium "Storage Collision in Upgradeable Contracts" layout advisory.
+                    let is_base = trimmed.starts_with("abstract")
+                        || name.ends_with("Upgradeable")
+                        || re!(r"(?m)^\s*(?:abstract\s+)?contract\s+\w+\s+is\s+([^{]+)")
+                            .captures_iter(content)
+                            .filter_map(|c| c.get(1))
+                            .any(|bases| {
+                                bases
+                                    .as_str()
+                                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                                    .any(|base| base == name)
+                            });
+                    if !is_base {
+                        continue;
+                    }
                     if line.contains("Upgradeable") || line.contains("Initializable") {
                         // A gap reserves room after a contract's OWN sequential storage.
                         // The file-level `has_state_vars` test above is satisfied by any
@@ -5984,12 +6005,42 @@ impl AdvancedAnalyzer {
         // pure price-math contract for a `.call` in its file neighbour.
         let scopes = crate::false_positive_filter::SourceIndex::for_source(content);
 
+        // ...and it is open only while the contract is MID-UPDATE: the call is followed, in
+        // the same function, by a state write the view would read stale. A contract that
+        // finishes its writes before calling out (checks-effects-interactions, e.g.
+        // SecondSwap StepVesting's `claim` bumping `amountClaimed` before
+        // `token.safeTransfer`) exposes nothing inconsistent to a re-entrant reader. This
+        // used to fire on the mere presence of any call in the contract.
+        let masked = scopes.masked_source();
+        let masked_lines: Vec<&str> = masked.lines().collect();
+        let state_write = re!(
+            r"(\w+\s*=\s*[^=]|\w+\[[^\]]*\]\s*=|[\w\]]\s*(?:[+\-*/%|&^]|<<|>>)=|\+\+|--|\.\s*push\s*\(|\bdelete\s+)"
+        );
+        let local_decl = re!(
+            r"^\s*(?:u?int\d*|address(?:\s+payable)?|bool|bytes\d*|string)\s+\w+\s*=[^=]|\b(?:memory|calldata)\b"
+        );
+        let open_windows: Vec<usize> = masked_lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| external_call_re.is_match(l))
+            .filter_map(|(i, _)| {
+                let function = scopes.callable_at(i + 1)?;
+                let after = masked_lines.get(i + 1..function.end.min(masked_lines.len()))?;
+                after
+                    .iter()
+                    .any(|l| state_write.is_match(l) && !local_decl.is_match(l))
+                    .then_some(i + 1)
+            })
+            .collect();
+
         for (idx, line) in content.lines().enumerate() {
             // Guarded per CONTRACT: the view function's readers are protected by the guard
             // on its own contract's state-changing functions. Was a whole-file early return.
             if view_fn_re.is_match(line)
                 && !Self::reentrancy_guard_in_contract(guards.as_deref(), idx + 1)
-                && external_call_re.is_match(&scopes.contract_body(idx + 1))
+                && open_windows
+                    .iter()
+                    .any(|&call| scopes.in_lineage_of(call, idx + 1))
             {
                 vulns.push(Vulnerability::new(
                     VulnerabilitySeverity::High,

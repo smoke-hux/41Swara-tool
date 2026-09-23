@@ -2596,11 +2596,15 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
 
         // REMOVED: Duplicate of "Hardcoded Gas Value" rule at line ~1101
 
-        // Incorrect use of address(0) checks
+        // Incorrect use of address(0) checks.
+        // The operand must not be a mapping/array slot: `require(_tokenOwner[k] ==
+        // address(0), "exists")` is the standard not-yet-registered (uniqueness) check, and
+        // `!=` there would be the bug. `[^\]\s]\s*==` pins the character before `==` (past
+        // any whitespace) to something other than `]`.
         VulnerabilityRule::new(
             VulnerabilityCategory::InputValidationFailure,
             VulnerabilitySeverity::Medium,
-            r"require\s*\([^)]*==\s*address\(0\)",
+            r"require\s*\([^)]*[^\]\s]\s*==\s*address\(0\)",
             "Inverted Zero Address Check".to_string(),
             "Requiring address equals zero may be inverted logic (should be !=)".to_string(),
             "Verify the check is intentional - most cases should be != address(0)".to_string(),

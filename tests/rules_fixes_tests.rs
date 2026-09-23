@@ -1649,3 +1649,93 @@ fn fn_free_mint_on_an_erc20_child_is_reported() {
         describe(&rows)
     );
 }
+
+// =====================================================================================
+// SecondSwap (Code4rena, Dec 2024) triage: false positives on audited code, each paired
+// with the vulnerable shape the rule must keep reporting.
+// =====================================================================================
+
+/// `require(\n _tokenOwner[msg.sender] == address(v.token()),\n ..)` -- the caller used as
+/// a MAPPING KEY in a multi-line require -- was not recognised as authorization, so
+/// VestingDeployer.transferVesting was a Critical "Unprotected Critical Function". The
+/// StepVesting shape (a multi-line direct comparison) stays silent too; the once-per-
+/// caller `_tokenOwner[msg.sender] == address(0)` gate authorizes nobody and is reported.
+#[test]
+fn secondswap_caller_keyed_require_is_authorization() {
+    let rows = scan("secondswap_caller_keyed_auth.sol");
+    let unprotected: Vec<u64> = rows
+        .iter()
+        .filter(|(_, _, title, _)| title == "Unprotected Critical Function: transferVesting")
+        .map(|(_, _, _, line)| *line)
+        .collect();
+    assert_eq!(
+        unprotected,
+        vec![44],
+        "only OpenDeployer.transferVesting is unguarded:\n{}",
+        describe(&rows)
+    );
+}
+
+/// `require(_tokenOwner[_owner] == address(0), "exists")` is a not-yet-registered check on
+/// a mapping slot, not an inverted zero-address check. A parameter required to BE zero
+/// still is.
+#[test]
+fn secondswap_mapping_slot_unset_check_is_not_inverted() {
+    let rows = scan("secondswap_zero_slot_check.sol");
+    let inverted: Vec<u64> = rows
+        .iter()
+        .filter(|(_, _, title, _)| title == "Inverted Zero Address Check")
+        .map(|(_, _, _, line)| *line)
+        .collect();
+    assert_eq!(inverted, vec![22], "{}", describe(&rows));
+}
+
+/// SafeERC20's `token.safeTransferFrom(from, to, value)` moves ERC-20 tokens; it has no
+/// onERC721Received / onERC1155Received hook. An ERC-721 `safeTransferFrom` followed by a
+/// state write is still reported.
+#[test]
+fn secondswap_safe_erc20_transfer_from_is_not_an_nft_callback() {
+    assert_absent(
+        "secondswap_safeerc20_callback.sol",
+        "ERC721/ERC1155 Callback Reentrancy Risk",
+    );
+    assert_present(
+        "secondswap_nft_callback_vuln.sol",
+        "ERC721/ERC1155 Callback Reentrancy Risk",
+    );
+}
+
+/// A view is exposed to read-only reentrancy only while its contract is mid-update: a
+/// call followed by a state write. StepVesting finishes its writes before
+/// `token.safeTransfer`; Pool writes `shares` after sending ETH.
+#[test]
+fn secondswap_read_only_reentrancy_needs_a_write_after_the_call() {
+    let rows = scan("secondswap_readonly_reentrancy.sol");
+    let views: Vec<u64> = rows
+        .iter()
+        .filter(|(_, _, title, _)| title == "Read-Only Reentrancy Risk in View Function")
+        .map(|(_, _, _, line)| *line)
+        .collect();
+    assert_eq!(
+        views,
+        vec![31],
+        "only Pool.totalShares is exposed:\n{}",
+        describe(&rows)
+    );
+}
+
+/// "Missing Storage Gap" is about a CHILD whose slots shift when the base grows. A leaf
+/// implementation (SecondSwap VestingDeployer) keeps only the Medium storage-layout
+/// advisory; a base that an in-file contract inherits is still High.
+#[test]
+fn secondswap_storage_gap_is_reported_for_bases_not_leaves() {
+    assert_absent("secondswap_storage_gap_leaf.sol", "Missing Storage Gap");
+    assert_present(
+        "secondswap_storage_gap_leaf.sol",
+        "Storage Collision in Upgradeable Contracts",
+    );
+    assert_present(
+        "secondswap_storage_gap_base.sol",
+        "Missing Storage Gap in BaseV1",
+    );
+}

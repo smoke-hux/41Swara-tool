@@ -1265,6 +1265,51 @@ fn a_negative_ai_cost_cap_is_rejected() {
     assert!(stderr(&out).contains("--ai-max-cost"), "{}", stderr(&out));
 }
 
+/// Protocol-scope flags configure `--ai --ai-deep`; anywhere else they would silently do
+/// nothing. All of these fail validation before an AI session exists, so no key is read
+/// and nothing is contacted.
+#[test]
+fn protocol_scope_flags_are_rejected_where_they_would_do_nothing() {
+    let scratch = vulnerable_project("ai-scope");
+    for (args, needle) in [
+        (&["--ai-scope", "protocol"][..], "--ai-scope protocol"),
+        (
+            &["--ai", "--ai-scope", "protocol"][..],
+            "--ai-scope protocol",
+        ),
+        (
+            &["--ai", "--ai-deep", "--ai-rounds", "3"][..],
+            "--ai-rounds",
+        ),
+        (
+            &["--ai", "--ai-deep", "--ai-no-context"][..],
+            "--ai-no-context",
+        ),
+    ] {
+        let mut argv = vec!["src", "-q"];
+        argv.extend_from_slice(args);
+        let out = run_in(scratch.path(), &argv);
+        assert_eq!(exit_code(&out), 10, "{argv:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains(needle), "{argv:?}: {}", stderr(&out));
+    }
+    // Out-of-range round counts are refused by the parser itself.
+    let out = run_in(
+        scratch.path(),
+        &[
+            "src",
+            "-q",
+            "--ai",
+            "--ai-deep",
+            "--ai-scope",
+            "protocol",
+            "--ai-rounds",
+            "11",
+        ],
+    );
+    assert_ne!(exit_code(&out), 0);
+    assert!(stderr(&out).contains("--ai-rounds"), "{}", stderr(&out));
+}
+
 #[test]
 fn the_hidden_legacy_no_op_flags_say_so() {
     let scratch = vulnerable_project("legacy-flags");
@@ -1713,4 +1758,66 @@ fn text_reports_written_to_a_file_are_never_ansi_coloured() {
         stdout(&terminal).contains('\u{1b}'),
         "terminal output lost its colour"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// SecondSwap triage — pragma-level findings repeated once per file
+// ---------------------------------------------------------------------------------------
+
+/// A directory scan listed Floating Pragma / PUSH0 / compiler advisories once per file
+/// (5x each on the 5-file SecondSwap tree). The terminal and Markdown reports now show
+/// each such file-level finding once with the files it affects; JSON keeps one finding per
+/// file, because machine consumers and the corpus baseline depend on that.
+#[test]
+fn repeated_pragma_findings_are_grouped_in_text_and_markdown_but_not_json() {
+    let scratch = Scratch::new("grouped-pragma");
+    let vault = VULNERABLE;
+    scratch.write("src/Vault.sol", vault);
+    scratch.write(
+        "src/Vault2.sol",
+        vault.replace("contract Vault", "contract Vault2"),
+    );
+
+    let text = stdout(&run_in(scratch.path(), &["src", "-o", "report.md"]));
+    assert_eq!(
+        text.matches("Floating Pragma [Line").count(),
+        0,
+        "Floating Pragma is still printed per file:\n{text}"
+    );
+    assert!(
+        text.contains("REPEATED ACROSS FILES") && text.contains("Floating Pragma [2 files]"),
+        "no grouped entry:\n{text}"
+    );
+    // Findings on code are never grouped: each file keeps its own reentrancy finding.
+    assert_eq!(text.matches("SCAN RESULTS FOR").count(), 2, "{text}");
+
+    let markdown = scratch.read("report.md");
+    assert!(
+        markdown.contains("File-Level Findings Repeated Across Files"),
+        "markdown lost the grouped section:\n{markdown:.800}"
+    );
+    assert_eq!(
+        markdown.matches("Floating Pragma").count(),
+        1,
+        "markdown repeats Floating Pragma:\n{markdown}"
+    );
+
+    let json = parse_json(&stdout(&run_in(
+        scratch.path(),
+        &["src", "--format", "json"],
+    )));
+    let per_file: usize = json["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|r| {
+            r["vulnerabilities"]
+                .as_array()
+                .expect("vulnerabilities")
+                .iter()
+                .filter(|v| v["title"] == "Floating Pragma")
+                .count()
+        })
+        .sum();
+    assert_eq!(per_file, 2, "JSON must keep one Floating Pragma per file");
 }

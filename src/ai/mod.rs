@@ -47,7 +47,7 @@ use std::path::PathBuf;
 // `DroppedFinding` are reached through return types and struct fields, so they stay at
 // `ai::provider::AiError` / `ai::review::{CostEstimate, DroppedFinding}`.
 pub use provider::ProviderKind;
-pub use review::{AiReport, AiSession};
+pub use review::{AiReport, AiSession, ProtocolInput};
 
 /// What to do with a finding the model calls a false positive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +82,31 @@ impl FpPolicy {
     }
 }
 
+/// How much source one deep-pass prompt covers (`--ai-scope`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiScope {
+    /// One prompt per file, conservative prompt, as before. The default.
+    File,
+    /// One prompt holding every scanned file, so bugs that live *between* contracts are
+    /// visible. Adds an optional protocol-context pass, N hunting rounds and a judge.
+    Protocol,
+}
+
+impl AiScope {
+    /// Parse a CLI value.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "file" => Some(AiScope::File),
+            "protocol" => Some(AiScope::Protocol),
+            _ => None,
+        }
+    }
+}
+
+/// Upper bound on `--ai-rounds`. Each round re-sends the whole protocol, so the cost is
+/// linear in this number.
+pub const MAX_AI_ROUNDS: usize = 10;
+
 /// Everything the CLI needs to populate to drive the AI layer.
 ///
 /// [`Default`] is the safe configuration: disabled, Anthropic, downgrade rather than
@@ -98,6 +123,19 @@ pub struct AiConfig {
     pub api_base: Option<String>,
     /// Run the business-logic pass as well (`--ai-deep`).
     pub deep: bool,
+    /// Deep-pass scope (`--ai-scope`). Only consulted when `deep` is true.
+    pub scope: AiScope,
+    /// Protocol scope: run the protocol-context pass before hunting (`--ai-no-context`
+    /// turns it off).
+    pub context_pass: bool,
+    /// Protocol scope: number of hunting rounds (`--ai-rounds`, 1..=[`MAX_AI_ROUNDS`]).
+    pub rounds: usize,
+    /// Protocol scope: largest bundle (sum of redacted file characters) the pass will
+    /// send. Larger protocols are skipped with a recorded error, never truncated.
+    pub max_protocol_chars: usize,
+    /// Protocol scope: candidates judged per round. Any excess is recorded in
+    /// [`AiReport::errors`] by title, never silently discarded.
+    pub max_protocol_candidates_per_round: usize,
     /// Hard spend cap in USD (`--ai-max-cost`). `0.0` disables the cap.
     pub max_cost_usd: f64,
     /// Hard cap on requests per run. `0` disables the cap.
@@ -142,6 +180,11 @@ impl Default for AiConfig {
             model: None,
             api_base: None,
             deep: false,
+            scope: AiScope::File,
+            context_pass: true,
+            rounds: 1,
+            max_protocol_chars: 400_000,
+            max_protocol_candidates_per_round: 20,
             max_cost_usd: 1.00,
             max_requests: 200,
             concurrency: 4,
@@ -186,5 +229,16 @@ mod tests {
         assert_eq!(FpPolicy::parse("annotate"), Some(FpPolicy::Annotate));
         assert_eq!(FpPolicy::parse("delete-everything"), None);
         assert_eq!(FpPolicy::Drop.label(), "drop");
+    }
+
+    #[test]
+    fn scope_parses_and_defaults_to_file() {
+        assert_eq!(AiScope::parse("file"), Some(AiScope::File));
+        assert_eq!(AiScope::parse(" Protocol "), Some(AiScope::Protocol));
+        assert_eq!(AiScope::parse("repo"), None);
+        let c = AiConfig::default();
+        assert_eq!(c.scope, AiScope::File, "existing behaviour is the default");
+        assert_eq!(c.rounds, 1);
+        assert!(c.context_pass);
     }
 }

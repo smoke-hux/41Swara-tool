@@ -6,6 +6,79 @@ use std::path::{Path, PathBuf};
 use crate::parser::CompilerInfo;
 use crate::vulnerabilities::{Vulnerability, VulnerabilityConfidence, VulnerabilitySeverity};
 
+/// One file-level finding that recurs verbatim in several files of a directory scan.
+///
+/// `pragma solidity ^0.8.24;` draws the same Floating Pragma / PUSH0 / compiler-advisory
+/// findings in every file that carries it; a 5-file project listed each of them five
+/// times. The human-facing reports (terminal text and Markdown) show such a finding once
+/// with the files it affects. JSON/SARIF are untouched: machine consumers and the corpus
+/// baseline depend on one finding per file.
+pub struct RepeatedFinding {
+    /// The finding as reported in the first affected file.
+    pub finding: Vulnerability,
+    /// Every affected file with the line the finding sits on there.
+    pub locations: Vec<(PathBuf, usize)>,
+}
+
+/// Grouping key for a FILE-LEVEL finding: one reported on the `pragma` directive, so it
+/// describes the file's compiler constraint rather than any code in it. Findings on code
+/// are never grouped, even when their text happens to repeat.
+fn file_level_key(vuln: &Vulnerability) -> Option<(String, String, String, String)> {
+    let snippet = vuln.code_snippet.trim();
+    snippet.starts_with("pragma").then(|| {
+        (
+            vuln.title.clone(),
+            vuln.description.clone(),
+            vuln.severity.as_str().to_string(),
+            snippet.to_string(),
+        )
+    })
+}
+
+/// File-level findings identical (same title, description, severity and pragma line) in
+/// at least two files, in first-seen order.
+pub fn repeated_file_level_findings<'a>(
+    results: impl IntoIterator<Item = (&'a Path, &'a [Vulnerability])>,
+) -> Vec<RepeatedFinding> {
+    let mut groups: Vec<RepeatedFinding> = Vec::new();
+    let mut index: HashMap<(String, String, String, String), usize> = HashMap::new();
+    for (path, vulns) in results {
+        for vuln in vulns {
+            let Some(key) = file_level_key(vuln) else {
+                continue;
+            };
+            match index.get(&key) {
+                Some(&i) => {
+                    // The same file twice (two identical findings) is not a repeat.
+                    if !groups[i].locations.iter().any(|(p, _)| p == path) {
+                        groups[i]
+                            .locations
+                            .push((path.to_path_buf(), vuln.line_number));
+                    }
+                }
+                None => {
+                    index.insert(key, groups.len());
+                    groups.push(RepeatedFinding {
+                        finding: vuln.clone(),
+                        locations: vec![(path.to_path_buf(), vuln.line_number)],
+                    });
+                }
+            }
+        }
+    }
+    groups.retain(|g| g.locations.len() > 1);
+    groups
+}
+
+/// Is `vuln` one of the grouped findings (shown once in the repeated-findings section)?
+fn is_grouped(groups: &[RepeatedFinding], vuln: &Vulnerability) -> bool {
+    file_level_key(vuln).is_some_and(|key| {
+        groups
+            .iter()
+            .any(|g| file_level_key(&g.finding).as_ref() == Some(&key))
+    })
+}
+
 pub struct VulnerabilityReporter {
     format: String,
     results: HashMap<PathBuf, Vec<Vulnerability>>,
@@ -217,6 +290,81 @@ impl VulnerabilityReporter {
     ) {
         self.results
             .insert(file_path.to_path_buf(), vulnerabilities);
+    }
+
+    /// Add every file of a directory scan and, unless `quiet`, print them. File-level
+    /// findings repeated across files are printed once, after the per-file sections,
+    /// listing the affected files. The stored results stay per file, so the summary
+    /// counts still match the JSON output.
+    pub fn add_directory_results(
+        &mut self,
+        results: &[(PathBuf, Vec<Vulnerability>)],
+        quiet: bool,
+    ) {
+        let groups =
+            repeated_file_level_findings(results.iter().map(|(p, v)| (p.as_path(), v.as_slice())));
+        for (path, vulns) in results {
+            if !quiet {
+                let shown: Vec<Vulnerability> = vulns
+                    .iter()
+                    .filter(|v| !is_grouped(&groups, v))
+                    .cloned()
+                    .collect();
+                if !shown.is_empty() {
+                    self.print_text_results(path, &shown);
+                } else if vulns.is_empty() {
+                    println!(
+                        "{} No vulnerabilities found in {}",
+                        "✅".green(),
+                        path.display()
+                    );
+                }
+            }
+            self.results.insert(path.clone(), vulns.clone());
+        }
+        if !quiet && !groups.is_empty() {
+            self.print_repeated_findings(&groups);
+        }
+    }
+
+    fn print_repeated_findings(&self, groups: &[RepeatedFinding]) {
+        println!(
+            "\n{} {}",
+            "🔁 FILE-LEVEL FINDINGS REPEATED ACROSS FILES"
+                .bold()
+                .bright_blue(),
+            "(shown once each)".dimmed()
+        );
+        println!("{}", "━".repeat(80).bright_blue());
+        for group in groups {
+            let vuln = &group.finding;
+            println!(
+                "\n  {} {} [{} files]",
+                self.get_severity_icon(&vuln.severity),
+                vuln.title.color(vuln.severity.color()).bold(),
+                group.locations.len()
+            );
+            println!(
+                "     {}: {}",
+                "Description".bright_cyan().bold(),
+                vuln.description
+            );
+            println!(
+                "     {}: {}",
+                "Code".bright_magenta().bold(),
+                vuln.code_snippet.trim().bright_white()
+            );
+            println!(
+                "     {}: {}",
+                "Recommendation".bright_green().bold(),
+                vuln.recommendation
+            );
+            println!("     {}:", "Affected files".bright_yellow().bold());
+            for (path, line) in &group.locations {
+                println!("       - {}:{}", path.display(), line);
+            }
+        }
+        println!("\n{}", "━".repeat(80).bright_blue());
     }
 
     fn print_text_results(&self, file_path: &Path, vulnerabilities: &[Vulnerability]) {
@@ -675,7 +823,19 @@ impl VulnerabilityReporter {
         let mut sorted_files: Vec<_> = self.results.iter().collect();
         sorted_files.sort_by_key(|(path, _)| (*path).clone());
 
+        // File-level findings repeated across files are written once, below.
+        let groups = repeated_file_level_findings(
+            sorted_files
+                .iter()
+                .map(|(p, v)| (p.as_path(), v.as_slice())),
+        );
+
         for (file_path, vulnerabilities) in &sorted_files {
+            let vulnerabilities: Vec<Vulnerability> = vulnerabilities
+                .iter()
+                .filter(|v| !is_grouped(&groups, v))
+                .cloned()
+                .collect();
             if vulnerabilities.is_empty() {
                 continue;
             }
@@ -763,6 +923,29 @@ impl VulnerabilityReporter {
                     report.push_str(&format!("**Recommendation**: {}\n\n", vuln.recommendation));
                     report.push_str("---\n\n");
                 }
+            }
+        }
+
+        if !groups.is_empty() {
+            report.push_str("### File-Level Findings Repeated Across Files\n\n");
+            for (i, group) in groups.iter().enumerate() {
+                let vuln = &group.finding;
+                report.push_str(&format!(
+                    "**{}.** {} — {} ({} files)\n\n",
+                    i + 1,
+                    vuln.title,
+                    vuln.severity.as_str(),
+                    group.locations.len()
+                ));
+                report.push_str(&format!("- **Category**: {}\n", vuln.category.as_str()));
+                report.push_str(&format!("- **Description**: {}\n", vuln.description));
+                report.push_str("- **Affected files**:\n");
+                for (path, line) in &group.locations {
+                    report.push_str(&format!("  - `{}` (Line {})\n", path.display(), line));
+                }
+                report.push_str(&format!("\n```solidity\n{}\n```\n\n", vuln.code_snippet));
+                report.push_str(&format!("**Recommendation**: {}\n\n", vuln.recommendation));
+                report.push_str("---\n\n");
             }
         }
 
