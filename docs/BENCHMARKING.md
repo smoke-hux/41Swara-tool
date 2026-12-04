@@ -6,8 +6,8 @@ gets added or loosened, the test suite still passes because no test asserts
 multiply until reviewers stop reading the output.
 
 `scripts/benchmark.sh` exists to make that visible. It scans two small vendored
-corpora, records per-category finding counts, and compares them against a
-committed baseline. A run that produces more noise than the baseline allows —
+corpora, records finding counts by file, category, and severity, and compares
+them against a committed baseline. A run that produces more noise than the baseline allows —
 or that loses a detection it used to have — fails.
 
 It is wired into CI as the `benchmark` job, which gates merges.
@@ -124,7 +124,7 @@ Full option list: `scripts/benchmark.sh --help`.
 | `--json` | Emit a result document on stdout; narration goes to stderr. |
 | `--with-upstream` | Additionally benchmark pinned upstream libraries. Off by default; advisory only. |
 | `--min-severity S` | `info`/`low`/`medium`/`high`/`critical`. Default `low`. Must match the baseline. |
-| `--tolerance N` | Allowed increase in **total** clean-corpus findings. Defaults to the baseline's stored value. |
+| `--tolerance N` | Non-negative allowance for **total** clean-corpus findings. Defaults to the baseline's stored value; does not relax the local gates. |
 | `--baseline PATH` | Compare against a different baseline file. |
 | `--no-build` | Skip `cargo build --release`. |
 
@@ -193,14 +193,56 @@ RESULT: FAIL
 ### What makes a run fail
 
 1. **False-positive drift.** Total clean-corpus findings exceed
-   `baseline.clean.total + tolerance`.
+   `baseline.clean.total + tolerance`, or findings increase in any individual
+   file/category/severity band. A removed false positive cannot pay for a new
+   one elsewhere, even when the total decreases.
 2. **False negative.** A `// EXPECT:` category is not reported on its own file.
 3. **Lost detection.** A category that had a non-zero count on the vuln corpus
    in the baseline now has zero.
 4. **Non-comparable options.** The run's `--min-severity` differs from the
    baseline's.
+5. **Removed corpus files.** A file recorded in either baseline corpus has
+   disappeared. Removing a fixture must be an explicit corpus review, not a
+   way to remove its expectation or make the clean count fall.
+
+Incomplete scans are setup errors (exit 2), including a false `scan_complete`,
+reported file errors, or a `files_scanned` count that differs from the number
+of `.sol` corpus files. Files without findings are absent from the scanner's
+`results` array, so that count is necessary to distinguish clean files from
+silently skipped files. Duplicate and out-of-corpus result paths are rejected.
+
+Severity bands are cumulative: Critical, Critical+High, through all severities.
+Escalating one Medium finding to High fails even when the finding count is
+unchanged; downgrading Critical to High passes. The check applies independently
+to each file/category combination, so a downgrade in one file cannot conceal
+an escalation in another. The JSON result includes `severities` and
+`per_file_category_severities` for inspection.
+
+New baselines use schema 2 and include the joint counts. Schema 1 baselines
+remain readable: when joint counts are absent, the harness checks separate
+file counts, category counts, category presence per file, and aggregate severity
+bands, and prints a warning about the missing detail. It never reconstructs
+historical severity allocation from current output. A reviewed
+`--update-baseline` run writes the full schema. These checks still measure
+regression, not precision or root-cause recall; category-presence expectations
+do not prove that the intended defect was identified. Different findings in
+the same file/category/severity band can still offset each other; detecting
+those substitutions requires expectations for specific detectors and locations.
+
+The committed schema-1 baseline includes clean-corpus joint counts added from a
+verified release run. These are reviewed current limits, not a reconstruction
+of the historical report. Every older summary and threshold is preserved;
+the detailed severity limits are tighter after earlier severity downgrades.
 
 A change in the scanner's own version is a warning, not a failure.
+
+The comparator itself has offline regression tests, including offsetting false
+positives, severity escalation and downgrade, skipped or deleted files, legacy
+baselines, and refused baseline updates:
+
+```bash
+python3 scripts/test_bench_compare.py
+```
 
 ---
 
@@ -587,6 +629,7 @@ line ranges, and choose keywords that a correct finding would have to mention
 | --- | --- |
 | `scripts/benchmark.sh` | Entry point: builds, scans, orchestrates. |
 | `scripts/bench_compare.py` | Aggregation, baseline comparison, diff table (stdlib only). |
+| `scripts/test_bench_compare.py` | Offline end-to-end tests of the comparison and baseline safeguards. |
 | `tests/corpus/clean/` | False-positive corpus. |
 | `tests/corpus/vuln/` | False-negative corpus, with `// EXPECT:` declarations. |
 | `tests/corpus/baseline.json` | Committed baseline, generated by a real run. |

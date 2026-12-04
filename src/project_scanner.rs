@@ -70,8 +70,16 @@ pub struct HotspotInfo {
 
 impl ProjectScanner {
     pub fn new(project_path: PathBuf, verbose: bool) -> Self {
+        Self::with_scanner(project_path, ContractScanner::new(verbose))
+    }
+
+    /// Use the same configured scanner as the caller's other scan modes.
+    ///
+    /// Constructing a new default scanner here would lose custom rules, analysis
+    /// switches, library-trust settings, and the configured file-size limit.
+    pub fn with_scanner(project_path: PathBuf, scanner: ContractScanner) -> Self {
         Self {
-            scanner: ContractScanner::new(verbose),
+            scanner,
             project_path,
             contracts: BTreeMap::new(),
             dependencies: BTreeMap::new(),
@@ -351,6 +359,10 @@ impl ProjectScanner {
 
         let note = format!("  📝 Analyzing: {}", relative_path.display());
 
+        // Enforce the scanner's input limits before reading and extracting project
+        // metadata. An oversized file must be rejected before any full-file parsing.
+        let scan_result = self.scanner.scan_file(file_path)?;
+
         // Read file content
         let raw = std::fs::read_to_string(file_path)?;
         // Declarations are looked for in the comment-masked source: "handles the contract
@@ -366,8 +378,6 @@ impl ProjectScanner {
         let modifiers = self.extract_modifiers(&content);
         let state_variables = self.extract_state_variables(&content);
 
-        // Scan for vulnerabilities
-        let scan_result = self.scanner.scan_file(file_path)?;
         let vulnerabilities = scan_result.vulnerabilities;
 
         // Store contract information

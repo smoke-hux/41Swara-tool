@@ -21,7 +21,9 @@
 //! Same source model and guarantees as `detections_2026`: masked input (comments and
 //! string literals blanked), balanced-delimiter extents, `contains` prefilters.
 
-use crate::detections_2026::{finding, has_word, match_delim, split_params, statement_around, Func, Source};
+use crate::detections_2026::{
+    finding, has_word, match_delim, split_params, statement_around, Func, Source,
+};
 use crate::vulnerabilities::{Vulnerability, VulnerabilityCategory, VulnerabilitySeverity};
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -82,7 +84,9 @@ fn word_offsets(text: &str, word: &str) -> Vec<usize> {
     while let Some(rel) = text[from..].find(word) {
         let start = from + rel;
         let end = start + word.len();
-        if (start == 0 || !is_ident(bytes[start - 1])) && (end >= bytes.len() || !is_ident(bytes[end])) {
+        if (start == 0 || !is_ident(bytes[start - 1]))
+            && (end >= bytes.len() || !is_ident(bytes[end]))
+        {
             out.push(start);
         }
         from = end;
@@ -142,8 +146,14 @@ fn classify_use(code: &str, at: usize, name: &str) -> Use {
     match (bytes.get(next), bytes.get(next + 1)) {
         (Some(b'='), Some(b'=')) => {}
         (Some(b'='), _) => {
-            let end = code[next + 1..].find(';').map_or(code.len(), |p| next + 1 + p);
-            return if code[next + 1..end].trim() == "true" { Use::SetTrue(key) } else { Use::Clear };
+            let end = code[next + 1..]
+                .find(';')
+                .map_or(code.len(), |p| next + 1 + p);
+            return if code[next + 1..end].trim() == "true" {
+                Use::SetTrue(key)
+            } else {
+                Use::Clear
+            };
         }
         // `|=`, `&=`, `^=`: value is computed, treat as clearable.
         (Some(b'|' | b'&' | b'^'), Some(b'=')) => return Use::Clear,
@@ -232,9 +242,8 @@ fn detect_one_way_registry(src: &Source<'_>, out: &mut Vec<Vulnerability>) {
 // ---------------------------------------------------------------------------
 
 /// `.field = rhs;` (plain assignment; `==`, `+=` and friends do not match).
-static MEMBER_ASSIGN: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"\.\s*([A-Za-z_$][\w$]*)\s*=([^=;][^;]*);").expect("MEMBER_ASSIGN")
-});
+static MEMBER_ASSIGN: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\.\s*([A-Za-z_$][\w$]*)\s*=([^=;][^;]*);").expect("MEMBER_ASSIGN"));
 /// `Name({` opening a struct literal with named fields.
 static STRUCT_LITERAL: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\b[A-Z][\w$]*\s*\(\s*\{").expect("STRUCT_LITERAL"));
@@ -278,7 +287,9 @@ fn formula_inputs(rhs: &str) -> BTreeSet<String> {
         if bytes.get(skip_ws(bytes, m.end())) == Some(&b'.') {
             continue;
         }
-        if word.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        if word
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
             || TYPE_WORD.is_match(word)
             || word.bytes().next().is_some_and(|b| b.is_ascii_digit())
         {
@@ -349,7 +360,9 @@ fn detect_formula_drift(src: &Source<'_>, out: &mut Vec<Vulnerability>) {
             let reference = group
                 .iter()
                 .filter(|r| r.offset != candidate.offset)
-                .filter(|r| candidate.inputs.is_subset(&r.inputs) && r.inputs.len() > candidate.inputs.len())
+                .filter(|r| {
+                    candidate.inputs.is_subset(&r.inputs) && r.inputs.len() > candidate.inputs.len()
+                })
                 .max_by_key(|r| (r.inputs.len(), std::cmp::Reverse(r.offset)));
             let Some(reference) = reference else {
                 continue;
@@ -409,8 +422,10 @@ static FEE_GETTER: Lazy<Regex> = Lazy::new(|| {
 });
 /// Where fees go, not how much they are: `feeCollector()`, `feeRecipient()`.
 static FEE_DESTINATION: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:collector|recipient|receiver|address|wallet|treasury|vault|to|token|manager)$")
-        .expect("FEE_DESTINATION")
+    Regex::new(
+        r"(?i)(?:collector|recipient|receiver|address|wallet|treasury|vault|to|token|manager)$",
+    )
+    .expect("FEE_DESTINATION")
 });
 /// A contract-level integer state variable, capturing its name.
 static UINT_STATE_VAR: Lazy<Regex> = Lazy::new(|| {
@@ -458,7 +473,9 @@ fn mutable_fee_vars(src: &Source<'_>) -> Vec<String> {
         .filter(|caps| !inside_any_func(src, caps.get(0).expect("group 0").start()))
         .filter(|caps| {
             let quals = &caps[1];
-            !has_word(quals, "constant") && !has_word(quals, "immutable") && FEE_NAME.is_match(&caps[2])
+            !has_word(quals, "constant")
+                && !has_word(quals, "immutable")
+                && FEE_NAME.is_match(&caps[2])
         })
         .map(|caps| caps[2].to_string())
         .filter(|name| {
@@ -480,20 +497,29 @@ fn detect_live_fee_at_settlement(src: &Source<'_>, out: &mut Vec<Vulnerability>)
     }
     let fee_vars = mutable_fee_vars(src);
     for func in src.funcs() {
-        if has_word(&func.header, "view") || has_word(&func.header, "pure") || !func.is_externally_callable() {
+        if has_word(&func.header, "view")
+            || has_word(&func.header, "pure")
+            || !func.is_externally_callable()
+        {
             continue;
         }
         let text = format!("{} {}", func.params, func.body);
         let Some(record) = records.iter().find(|r| {
-            let loads = Regex::new(&format!(r"\b{}\s+storage\s+[A-Za-z_$]", regex::escape(&r.name)))
-                .is_ok_and(|re| re.is_match(&text));
+            let loads = Regex::new(&format!(
+                r"\b{}\s+storage\s+[A-Za-z_$]",
+                regex::escape(&r.name)
+            ))
+            .is_ok_and(|re| re.is_match(&text));
             // The function that creates the record, or stamps its creation time, is
             // where the fee is legitimately current.
             let creates = func.body.contains(&format!("{}(", r.name))
                 || func.body.contains(&format!("{} memory", r.name))
                 || (has_word(&func.body, &r.time_field)
-                    && Regex::new(&format!(r"\b{}\s*(?::|=[^=])", regex::escape(&r.time_field)))
-                        .is_ok_and(|re| re.is_match(&func.body)));
+                    && Regex::new(&format!(
+                        r"\b{}\s*(?::|=[^=])",
+                        regex::escape(&r.time_field)
+                    ))
+                    .is_ok_and(|re| re.is_match(&func.body)));
             loads && !creates
         }) else {
             continue;

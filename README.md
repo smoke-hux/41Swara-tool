@@ -109,6 +109,18 @@ across the inheritance chain, which is how proxy/implementation slot collisions 
 An unresolved dependency is never fatal: resolution degrades to the previous single-file
 heuristics.
 
+`--project-analysis` uses the same custom rules, analysis switches, library-trust settings,
+and file-size limit as an ordinary scan. Its project report and exit status reflect those
+settings.
+
+`--watch` rebuilds the analysis state for each rescan, including imported modifiers and
+storage layouts. It watches the enclosing project for source edits, additions, removals,
+and remapping changes, including imported files with nonstandard extensions and dependencies
+excluded from the report. Scanner configuration and baseline changes are reloaded too.
+During a watch session, an invalid policy or unreadable source is reported as an incomplete
+scan; repairing it triggers another scan. Rescans currently analyze the full selected directory.
+Ongoing writes to unrelated files, such as build logs, do not delay a queued source rescan.
+
 ---
 
 ## Optional network features
@@ -132,9 +144,9 @@ The AI layer is additive: if it fails for any reason, the offline findings are r
 unchanged. It has a hard spend cap (`--ai-max-cost`, default $1.00; a negative value is
 rejected rather than treated as uncapped), caches verdicts, and records every finding it
 removed — including under `-q`, where AI errors still go to stderr so an INCOMPLETE review
-is never mistaken for a clean one. The verdict cache is a `.41swara_ai_cache.json` file in
-the **current working directory**; disable it with `--no-ai-cache` when scanning an
-untrusted checkout. `--ai-scope protocol` re-sends every scanned file once per round plus a
+is never mistaken for a clean one. The verdict cache lives under the user's cache directory
+(normally `~/.cache/41swara`), outside the scanned checkout; disable it with `--no-ai-cache`.
+`--ai-scope protocol` re-sends every scanned file once per round plus a
 context pass and judge calls, so it costs several times a per-file deep pass; the cost estimate
 it prints is a worst case, and the `--ai-max-cost` cap still stops it. See `docs/AI_REVIEW.md`.
 

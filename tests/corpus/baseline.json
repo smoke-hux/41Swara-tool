@@ -138,6 +138,145 @@
       "24_pre08_safemath_ledger.sol": [
         "PragmaIssues"
       ]
+    },
+    "per_file_category_severities": {
+      "01_ownable_two_step.sol": {
+        "InputValidationFailure": {
+          "Low": 1
+        },
+        "MissingEvents": {
+          "Low": 1
+        }
+      },
+      "02_access_control_roles.sol": {
+        "MissingEvents": {
+          "Low": 1
+        }
+      },
+      "03_reentrancy_guard.sol": {
+        "MissingEmergencyStop": {
+          "Medium": 1
+        }
+      },
+      "04_safe_erc20.sol": {
+        "ArbitraryExternalCall": {
+          "Critical": 1
+        },
+        "AssemblyUsage": {
+          "High": 1
+        },
+        "LogicError": {
+          "High": 1,
+          "Medium": 1
+        },
+        "LowLevelCalls": {
+          "Medium": 1
+        },
+        "UnsafeExternalCalls": {
+          "High": 1
+        }
+      },
+      "05_checked_arithmetic.sol": {},
+      "06_pull_payment.sol": {
+        "FrontRunning": {
+          "Low": 1,
+          "Medium": 1
+        },
+        "MissingEmergencyStop": {
+          "Medium": 1
+        },
+        "Reentrancy": {
+          "Critical": 1
+        }
+      },
+      "07_twap_oracle.sol": {
+        "LogicError": {
+          "Low": 1
+        },
+        "OracleManipulation": {
+          "Critical": 1
+        }
+      },
+      "08_transfer_2300_gas.sol": {
+        "UnsafeTransferGas": {
+          "Low": 1
+        }
+      },
+      "09_view_pure_library.sol": {
+        "LogicError": {
+          "Low": 1
+        }
+      },
+      "10_interfaces.sol": {},
+      "11_pausable_erc20.sol": {
+        "LogicError": {
+          "Medium": 1
+        }
+      },
+      "12_merkle_claim.sol": {},
+      "13_timelock.sol": {
+        "DoSAttacks": {
+          "Medium": 1
+        },
+        "LowLevelCalls": {
+          "Medium": 1
+        },
+        "UnsafeExternalCalls": {
+          "High": 1
+        }
+      },
+      "14_bounded_loop_registry.sol": {},
+      "15_erc7201_namespaced_storage.sol": {},
+      "16_token_self_service_entrypoints.sol": {
+        "AccessControl": {
+          "Medium": 1
+        },
+        "LogicError": {
+          "Medium": 1
+        }
+      },
+      "17_nft_receiver_hooks.sol": {},
+      "18_signature_primitive_and_permit.sol": {},
+      "19_reusable_base_floating_pragma.sol": {},
+      "20_v4_safe_callback.sol": {
+        "FrontRunning": {
+          "High": 1
+        },
+        "MissingEmergencyStop": {
+          "Medium": 1
+        },
+        "MissingSlippageProtection": {
+          "Medium": 1
+        },
+        "MissingSwapDeadline": {
+          "Medium": 1
+        }
+      },
+      "21_p256_result_validated.sol": {
+        "AssemblyUsage": {
+          "High": 1
+        },
+        "LowLevelCalls": {
+          "Medium": 1
+        }
+      },
+      "22_lz_composer_validated.sol": {},
+      "23_erc7540_authorized_request.sol": {
+        "AccessControl": {
+          "Medium": 1
+        },
+        "FeeOnTransferAssumption": {
+          "Medium": 1
+        },
+        "MissingEvents": {
+          "Low": 1
+        }
+      },
+      "24_pre08_safemath_ledger.sol": {
+        "PragmaIssues": {
+          "High": 1
+        }
+      }
     }
   },
   "vuln": {

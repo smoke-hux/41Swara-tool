@@ -5,7 +5,7 @@
 # The scanner's dominant failure mode is false-positive drift: a rule gets added
 # or loosened, and nobody notices that findings on known-clean code exploded.
 # This harness pins that down by scanning two vendored corpora and comparing the
-# per-category finding counts against a committed baseline.
+# per-file/category/severity counts against a committed baseline.
 #
 #   tests/corpus/clean/  code believed correct -> every finding is a suspected
 #                        FALSE POSITIVE, so the total must not grow.
@@ -71,6 +71,7 @@ Options:
                       as non-comparable.
   --tolerance N       Allowed increase in TOTAL clean-corpus findings before the
                       run fails. Defaults to the value stored in the baseline.
+                      Does not relax the per-file/category/severity gates.
   --baseline PATH     Use a different baseline file.
   --no-build          Reuse an already-built release binary.
   -h, --help          This message.
@@ -120,7 +121,7 @@ TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 if [[ ${SKIP_BUILD} -eq 0 ]]; then
     command -v cargo >/dev/null 2>&1 || die "cargo not found; install Rust or pass --no-build"
     log "==> building scanner (release)"
-    ( cd "${REPO_ROOT}" && cargo build --release --bin 41swara ) >&3 2>&3
+    ( cd "${REPO_ROOT}" && cargo build --locked --release --bin 41swara ) >&3 2>&3
 fi
 
 SCANNER="${TARGET_DIR}/release/41swara"

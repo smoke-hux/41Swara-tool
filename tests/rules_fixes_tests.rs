@@ -1763,9 +1763,15 @@ fn lines_in(name: &str, category: &str) -> Vec<u64> {
 /// every analyzer layer (this one included) is skipped for the file.
 #[test]
 fn one_way_allowlist_is_reported_and_removable_or_one_shot_flags_are_not() {
-    assert_eq!(lines_in("state_oneway_registry_vuln.sol", "OneWayRegistryFlag"), vec![19]);
+    assert_eq!(
+        lines_in("state_oneway_registry_vuln.sol", "OneWayRegistryFlag"),
+        vec![19]
+    );
     // Removable, replay-protection, per-caller and negatively-gated (ban list) flags.
-    assert_eq!(lines_in("state_oneway_registry_safe.sol", "OneWayRegistryFlag"), Vec::<u64>::new());
+    assert_eq!(
+        lines_in("state_oneway_registry_safe.sol", "OneWayRegistryFlag"),
+        Vec::<u64>::new()
+    );
 }
 
 /// 41S-106. Creation-time struct literals may omit terms that are zero at creation;
@@ -1773,16 +1779,28 @@ fn one_way_allowlist_is_reported_and_removable_or_one_shot_flags_are_not() {
 /// (`NUM_STEPS`) are not inputs, so a one-term update still counts.
 #[test]
 fn derived_field_recomputed_from_fewer_inputs_is_reported() {
-    assert_eq!(lines_in("state_formula_drift_vuln.sol", "DerivedFieldFormulaDrift"), vec![31]);
-    assert_eq!(lines_in("state_formula_drift_safe.sol", "DerivedFieldFormulaDrift"), Vec::<u64>::new());
+    assert_eq!(
+        lines_in("state_formula_drift_vuln.sol", "DerivedFieldFormulaDrift"),
+        vec![31]
+    );
+    assert_eq!(
+        lines_in("state_formula_drift_safe.sol", "DerivedFieldFormulaDrift"),
+        Vec::<u64>::new()
+    );
 }
 
 /// 41S-107. Snapshotted fees, records with no creation time, views and fee
 /// destinations (`feeRecipient()`) are not reported.
 #[test]
 fn fee_read_live_when_settling_a_timestamped_record_is_reported() {
-    assert_eq!(lines_in("state_live_fee_vuln.sol", "SettlementUsesLiveParameter"), vec![36, 43]);
-    assert_eq!(lines_in("state_live_fee_safe.sol", "SettlementUsesLiveParameter"), Vec::<u64>::new());
+    assert_eq!(
+        lines_in("state_live_fee_vuln.sol", "SettlementUsesLiveParameter"),
+        vec![36, 43]
+    );
+    assert_eq!(
+        lines_in("state_live_fee_safe.sol", "SettlementUsesLiveParameter"),
+        Vec::<u64>::new()
+    );
 }
 
 // ---------------------------------------------------------------------------------------

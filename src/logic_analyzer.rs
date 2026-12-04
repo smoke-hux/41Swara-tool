@@ -763,8 +763,11 @@ impl LogicAnalyzer {
                     .collect();
                 for caps in divisor_pattern.captures_iter(&func.body) {
                     if let Some(divisor) = caps.get(1) {
-                        let divisor_name: String =
-                            divisor.as_str().chars().filter(|c| !c.is_whitespace()).collect();
+                        let divisor_name: String = divisor
+                            .as_str()
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect();
                         let divisor_name = divisor_name.as_str();
                         // Skip literals ...
                         if divisor_name

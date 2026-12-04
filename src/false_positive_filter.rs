@@ -224,6 +224,7 @@ fn enclosing_function_signature(content: &str, line: usize) -> Option<String> {
 ///   * an import that exists only in a test/script harness, as a real `import` statement, or
 ///   * a contract that inherits a recognised test base (word-boundaried, so `is Testable`
 ///     and `is TestHelper` do not match).
+///
 /// Is the `x.safeTransfer(..)` / `x.safeTransferFrom(..)` on `line` an ERC-20 move through
 /// SafeERC20 rather than an ERC-721/1155 transfer with a receiver hook?
 ///

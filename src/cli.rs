@@ -693,6 +693,12 @@ impl ScanContext {
                     Some(cfg)
                 }
                 Err(e) => {
+                    // A policy edited during a watch session must not silently disappear
+                    // from the next scan. Leave the session able to retry after the fix.
+                    if args.watch {
+                        eprintln!("{} {}", "Config error:".red().bold(), e);
+                        return Err(EXIT_SCAN_ERROR);
+                    }
                     eprintln!("{} {}", "Config warning:".yellow(), e);
                     None
                 }
@@ -2668,9 +2674,28 @@ fn get_git_modified_files(repo_path: &PathBuf, base_ref: &str) -> Result<Vec<Pat
     Ok(relocated)
 }
 
-/// Run watch mode - continuously monitor and rescan on file changes
-fn run_watch_mode(dir: &PathBuf, args: &Args, ctx: &ScanContext) -> i32 {
-    use std::time::Duration;
+/// Build metadata and policy files that can change analysis without editing a `.sol`.
+fn is_watch_configuration(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some(
+            ".41swara.toml"
+                | "foundry.toml"
+                | "remappings.txt"
+                | "hardhat.config.js"
+                | "hardhat.config.ts"
+                | "truffle-config.js"
+                | "package.json"
+                | "package-lock.json"
+                | "yarn.lock"
+                | "pnpm-lock.yaml"
+        )
+    )
+}
+
+/// Run watch mode - continuously monitor and rescan on file changes.
+fn run_watch_mode(dir: &Path, args: &Args, ctx: &ScanContext) -> i32 {
+    use std::time::{Duration, Instant};
 
     println!("{}", "\n🔍 Watch Mode Activated".bright_green().bold());
     println!("{} {}", "Monitoring directory:".green(), dir.display());
@@ -2681,9 +2706,7 @@ fn run_watch_mode(dir: &PathBuf, args: &Args, ctx: &ScanContext) -> i32 {
     // `.expect()` on watcher setup turned "inotify limit reached" into a panic, reported as
     // "internal scanner error". It is an ordinary, explainable failure.
     let mut watcher = match notify::recommended_watcher(move |res: NotifyResult<Event>| {
-        if let Ok(event) = res {
-            let _ = tx.send(event);
-        }
+        let _ = tx.send(res);
     }) {
         Ok(watcher) => watcher,
         Err(e) => {
@@ -2695,20 +2718,64 @@ fn run_watch_mode(dir: &PathBuf, args: &Args, ctx: &ScanContext) -> i32 {
         }
     };
 
-    if let Err(e) = watcher.watch(dir.as_ref(), RecursiveMode::Recursive) {
+    // Scanning `project/src` still resolves bases in `project/lib`. Watch the same
+    // project root as the import resolver, while continuing to scan only `dir`.
+    let watch_root = crate::inheritance::root_for(dir);
+    if let Err(e) = watcher.watch(&watch_root, RecursiveMode::Recursive) {
         eprintln!(
             "{} cannot watch {}: {e}",
             "Error:".red().bold(),
-            dir.display()
+            watch_root.display()
         );
         return EXIT_SCAN_ERROR;
     }
 
-    let scanner = create_scanner(args, ctx);
+    // Watch the parent directory so atomic replacement of a policy file does not
+    // detach its watch. Explicit policy/baseline paths may live outside the project.
+    let mut policy_files = Vec::new();
+    let policy_paths = args
+        .config
+        .clone()
+        .or_else(|| config::ScanConfig::find_config(&args.path))
+        .into_iter()
+        .chain(args.baseline.iter().cloned());
+    let mut extra_directories = std::collections::BTreeSet::new();
+    for path in policy_paths {
+        let path = match std::path::absolute(&path) {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!(
+                    "{} cannot watch {}: {e}",
+                    "Error:".red().bold(),
+                    path.display()
+                );
+                return EXIT_SCAN_ERROR;
+            }
+        };
+        // Normalize the parent without requiring a baseline file to exist yet.
+        let path = path
+            .parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .and_then(|parent| path.file_name().map(|name| parent.join(name)))
+            .unwrap_or(path);
+        if let Some(parent) = path.parent() {
+            if !path.starts_with(&watch_root) && extra_directories.insert(parent.to_path_buf()) {
+                if let Err(e) = watcher.watch(parent, RecursiveMode::NonRecursive) {
+                    eprintln!(
+                        "{} cannot watch {}: {e}",
+                        "Error:".red().bold(),
+                        parent.display()
+                    );
+                    return EXIT_SCAN_ERROR;
+                }
+            }
+        }
+        policy_files.push(path);
+    }
 
     // Perform initial scan
     println!("\n{} Performing initial scan...", "→".bright_blue());
-    perform_quick_scan(&scanner, dir, args, ctx);
+    let mut dependencies = perform_quick_scan(&create_scanner(args, ctx), dir, args, ctx);
 
     const DEBOUNCE: Duration = Duration::from_millis(400);
     loop {
@@ -2725,23 +2792,63 @@ fn run_watch_mode(dir: &PathBuf, args: &Args, ctx: &ScanContext) -> i32 {
         // finished, so edits made while a scan was running were never picked up.
         let mut touched: Vec<PathBuf> = Vec::new();
         let mut pending = vec![first];
+        let mut settle_until = None;
         loop {
-            for event in pending.drain(..) {
-                if !matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_)) {
+            for result in pending.drain(..) {
+                let event = match result {
+                    Ok(event) => event,
+                    Err(error) => {
+                        eprintln!(
+                            "{} {error}; watch results are incomplete",
+                            "Watch error:".red()
+                        );
+                        return EXIT_SCAN_ERROR;
+                    }
+                };
+                if event.need_rescan() {
+                    touched.push(watch_root.clone());
+                    settle_until = Some(Instant::now() + DEBOUNCE);
+                }
+                if !matches!(
+                    event.kind,
+                    EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+                ) {
                     continue;
                 }
+                let structural_change = matches!(
+                    event.kind,
+                    EventKind::Create(_)
+                        | EventKind::Remove(notify::event::RemoveKind::Folder)
+                        | EventKind::Modify(notify::event::ModifyKind::Name(_))
+                );
                 for path in event.paths {
-                    if path.extension().is_some_and(|ext| ext == "sol")
-                        && !should_exclude_file(&path, &ctx.root, &ctx.exclude)
-                        && !touched.contains(&path)
+                    // Excluded files can still supply inherited modifiers and state.
+                    // Removing/renaming a source or dependency also changes the result.
+                    if structural_change
+                        || path.is_dir()
+                        || path.extension().is_some_and(|ext| ext == "sol")
+                        || is_watch_configuration(&path)
+                        || dependencies.contains(&path)
+                        || policy_files.contains(&path)
                     {
-                        touched.push(path);
+                        settle_until = Some(Instant::now() + DEBOUNCE);
+                        if !touched.contains(&path) {
+                            touched.push(path);
+                        }
                     }
                 }
             }
             // Settle: editors that truncate-then-write briefly leave an empty file, which
-            // scanned as "no findings".
-            match rx.recv_timeout(DEBOUNCE) {
+            // scanned as "no findings". Only relevant changes extend this deadline:
+            // logs and file-access events must not postpone a source rescan forever.
+            let Some(deadline) = settle_until else {
+                break;
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(remaining) {
                 Ok(event) => pending.push(event),
                 Err(_) => break,
             }
@@ -2762,38 +2869,61 @@ fn run_watch_mode(dir: &PathBuf, args: &Args, ctx: &ScanContext) -> i32 {
                 .join(", ")
         );
         println!("{} Rescanning...", "→".bright_blue());
-        perform_quick_scan(&scanner, dir, args, ctx);
+        let refreshed = match ScanContext::build(args, dir) {
+            Ok(ctx) => ctx,
+            Err(_) => {
+                eprintln!(
+                    "Scan incomplete: configuration could not be loaded; waiting for changes."
+                );
+                println!("{}", "━".repeat(60).blue());
+                continue;
+            }
+        };
+        // A scanner's inheritance/import caches describe ONE snapshot of the project.
+        // Reusing it here kept old guard bodies and remappings after the file changed.
+        // Rebuilding also replaces custom rules and filters when the policy changes.
+        let scanner = create_scanner(args, &refreshed);
+        // Keep deleted dependencies too, so recreating a non-.sol import is noticed.
+        dependencies.extend(perform_quick_scan(&scanner, dir, args, &refreshed));
     }
 }
 
 /// Perform a quick scan for watch mode
-fn perform_quick_scan(scanner: &ContractScanner, dir: &Path, args: &Args, ctx: &ScanContext) {
+fn perform_quick_scan(
+    scanner: &ContractScanner,
+    dir: &Path,
+    args: &Args,
+    ctx: &ScanContext,
+) -> std::collections::BTreeSet<PathBuf> {
     // Honour the run's excludes, exactly like a normal scan.
-    let mut discovery_errors = Vec::new();
+    let mut discovery_errors = ctx.input_errors.clone();
     let mut excluded = 0usize;
     let sol_files: Vec<PathBuf> =
         discover_sol_files(dir, &ctx.exclude, &mut discovery_errors, &mut excluded);
-    report_scan_errors(&discovery_errors, sol_files.len(), args.verbose);
-
     if sol_files.is_empty() {
-        return;
+        report_scan_errors(&discovery_errors, 0, args.verbose);
+        if discovery_errors.is_empty() {
+            println!("No Solidity files found");
+        } else {
+            println!("Scan incomplete: no files could be scanned");
+        }
+        println!("{}", "━".repeat(60).blue());
+        return std::collections::BTreeSet::new();
     }
 
     let all_results: SharedResults<(PathBuf, Vec<Vulnerability>)> =
         Arc::new(Mutex::new(Vec::new()));
+    let scan_errors = Mutex::new(discovery_errors);
 
     sol_files.par_iter().for_each(|file_path| {
         // Guarded: a panic inside the rayon pool would otherwise end the watch session.
         let scan_result = match scan_file_guarded(scanner, file_path) {
             Ok(scan_result) => scan_result,
             Err(error) => {
-                eprintln!(
-                    "{} [{}] {}: {}",
-                    "Not scanned".red(),
-                    error.kind,
-                    error.file,
-                    error.error
-                );
+                scan_errors
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(error);
                 return;
             }
         };
@@ -2814,11 +2944,21 @@ fn perform_quick_scan(scanner: &ContractScanner, dir: &Path, args: &Args, ctx: &
         }
     });
 
+    let dependencies = sol_files
+        .iter()
+        .flat_map(|file| scanner.cache_dependency_paths(file))
+        .collect();
     let results = all_results.lock().unwrap();
     let total_vulns: usize = results.iter().map(|(_, v)| v.len()).sum();
+    let scan_errors = scan_errors.into_inner().unwrap_or_else(|p| p.into_inner());
+    report_scan_errors(&scan_errors, sol_files.len(), args.verbose);
 
     if total_vulns == 0 {
-        println!("{} No vulnerabilities found", "✓".green().bold());
+        if scan_errors.is_empty() {
+            println!("{} No vulnerabilities found", "✓".green().bold());
+        } else {
+            println!("Scan incomplete: no findings in the files that were scanned");
+        }
     } else {
         println!(
             "{} {} vulnerabilities found",
@@ -2863,6 +3003,7 @@ fn perform_quick_scan(scanner: &ContractScanner, dir: &Path, args: &Args, ctx: &
     }
 
     println!("{}", "━".repeat(60).blue());
+    dependencies
 }
 
 /// Collect the `.sol` files under `dir`, sorted, recording anything that could not be
@@ -3585,8 +3726,9 @@ fn compiler_info_to_json(compiler_info: &Option<parser::CompilerInfo>) -> serde_
 fn run_project_analysis(dir: &Path, args: &Args, ctx: &ScanContext) -> i32 {
     use crate::project_scanner::ProjectScanner;
 
-    let mut project_scanner = ProjectScanner::new(dir.to_path_buf(), args.verbose)
-        .with_options(ctx.exclude.clone(), args.quiet);
+    let mut project_scanner =
+        ProjectScanner::with_scanner(dir.to_path_buf(), create_scanner(args, ctx))
+            .with_options(ctx.exclude.clone(), args.quiet);
     // The same reporting filters as an ordinary scan, so `--min-severity`,
     // `--include-swc`, the baseline and `[[overrides]]` mean the same thing here.
     //
