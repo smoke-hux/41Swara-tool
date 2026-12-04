@@ -38,8 +38,7 @@ pub mod vulnerabilities; // Vulnerability types, categories, and severity defini
 // Reporters — output formats.
 pub mod professional_reporter; // Professional audit-style report generation
 pub mod reporter; // Terminal-based vulnerability report output
-pub mod sarif; // SARIF 2.1.0 data model
-pub mod sarif_report; // SARIF 2.1.0 output (GitHub Code Scanning integration)
+pub mod sarif_report; // SARIF 2.1.0 data model and output (GitHub Code Scanning integration)
 
 // Scan entry points beyond a single file.
 pub mod abi_scanner; // ABI JSON file vulnerability scanner
@@ -71,6 +70,7 @@ pub(crate) mod integrations; // Slither/Foundry correlation, dynamic analysis
 pub(crate) mod logic_analyzer; // Business logic vulnerability detection
 pub(crate) mod onchain; // Opt-in on-chain verified-source fetch (--fetch)
 pub(crate) mod reachability_analyzer; // Dead-code / unreachable path filtering
+pub(crate) mod state_relations; // Cross-function state-relationship detections (41S-105..107)
 pub(crate) mod threat_model; // Automatic threat model generation
 pub(crate) mod unused_declarations; // Declared-but-never-enforced analysis (41S-093, 41S-094)
 

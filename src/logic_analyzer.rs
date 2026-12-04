@@ -744,22 +744,49 @@ impl LogicAnalyzer {
     ) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
 
-        let divisor_pattern = re!(r"/\s*(\w+)");
+        // The whole member chain: `x / listing.total` divides by `listing.total`. Stopping at
+        // the first word reported `listing`, and then looked for a zero check on `listing`,
+        // which can never exist.
+        let divisor_pattern = re!(r"/\s*(\w+(?:\s*\.\s*[A-Za-z_]\w*)*)");
         let array_access_pattern = re!(r"(\w+)\[(\w+)\]");
 
         for func in functions {
             // Check for division without zero check
             if func.body.contains(" / ") || func.body.contains("/=") {
+                // The declarations visible to this function, computed once (never per
+                // divisor): the index itself is memoised, but the scope text is not.
+                let scope = crate::false_positive_filter::SourceIndex::for_source(content)
+                    .contract_scope(func.line_start);
+                let constant_declarations: Vec<&str> = scope
+                    .lines()
+                    .filter(|l| l.contains(" constant ") || l.contains(" immutable "))
+                    .collect();
                 for caps in divisor_pattern.captures_iter(&func.body) {
                     if let Some(divisor) = caps.get(1) {
-                        let divisor_name = divisor.as_str();
-                        // Skip constants and literals
+                        let divisor_name: String = divisor
+                            .as_str()
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect();
+                        let divisor_name = divisor_name.as_str();
+                        // Skip literals ...
                         if divisor_name
                             .chars()
                             .next()
                             .map(|c| c.is_numeric())
                             .unwrap_or(false)
                         {
+                            continue;
+                        }
+                        // ... and named compile-time constants. `(amount * bps) /
+                        // DENOMINATOR` with `uint256 internal constant DENOMINATOR = 10_000`
+                        // cannot divide by zero, and no `require` can be written for it: a
+                        // constant zero divisor does not compile. The declaration is looked
+                        // up in the finding's own contract/library, in code.
+                        let is_constant = constant_declarations
+                            .iter()
+                            .any(|l| l.contains(divisor_name));
+                        if is_constant {
                             continue;
                         }
 
@@ -776,11 +803,18 @@ impl LogicAnalyzer {
                                             func.body.contains("} else {");
 
                         if !has_zero_check {
+                            // Low: a zero divisor reverts (Panic 0x12 since 0.8; an invalid
+                            // opcode before), it never yields a wrong value. The risk is a
+                            // function that can be made to revert, not corrupted arithmetic.
                             vulnerabilities.push(Vulnerability::new(
-                                VulnerabilitySeverity::High,
+                                VulnerabilitySeverity::Low,
                                 VulnerabilityCategory::LogicError,
                                 format!("Division Without Zero Check in {}", func.name),
-                                format!("Division by '{divisor_name}' without explicit zero validation"),
+                                format!(
+                                    "Division by '{divisor_name}' without explicit zero validation. A zero \
+                                     divisor reverts the call, so if it can reach zero this function \
+                                     (and every caller) becomes unusable."
+                                ),
                                 func.line_start,
                                 format!("function {} divides by {divisor_name}", func.name),
                                 format!("Add require({divisor_name} > 0, \"Division by zero\") before division"),
@@ -1242,14 +1276,19 @@ impl LogicAnalyzer {
         // First depositor inflation attack
         for func in functions {
             if func.name.to_lowercase() == "deposit" {
+                // Evidence must belong to the vault's OWN contract. Read from the whole
+                // file, an unrelated contract's `MIN_SHARES` constant -- or the words in a
+                // comment -- removed the finding from a vault that has no such protection.
+                let scope = crate::false_positive_filter::SourceIndex::for_source(content)
+                    .contract_scope(func.line_start);
                 let has_minimum_shares = func.body.contains("minShares")
                     || func.body.contains("MIN_DEPOSIT")
-                    || content.contains("_initialConvertToShares")
-                    || content.contains("MIN_SHARES")
-                    || content.contains("MIN_ASSETS")
-                    || content.contains("INITIAL_DEPOSIT")
-                    || content.contains("_decimalsOffset")
-                    || content.contains("VIRTUAL_OFFSET");
+                    || scope.contains("_initialConvertToShares")
+                    || scope.contains("MIN_SHARES")
+                    || scope.contains("MIN_ASSETS")
+                    || scope.contains("INITIAL_DEPOSIT")
+                    || scope.contains("_decimalsOffset")
+                    || scope.contains("VIRTUAL_OFFSET");
 
                 if !has_minimum_shares {
                     vulnerabilities.push(Vulnerability::high_confidence(

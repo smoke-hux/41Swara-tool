@@ -76,7 +76,7 @@ fn mask_non_code(content: &str) -> String {
     String::from_utf8(bytes).expect("masking preserves UTF-8")
 }
 
-fn closing_delimiter(code: &str, open: usize, left: u8, right: u8) -> Option<usize> {
+pub(crate) fn closing_delimiter(code: &str, open: usize, left: u8, right: u8) -> Option<usize> {
     let mut depth = 0usize;
     for (offset, &byte) in code.as_bytes().get(open..)?.iter().enumerate() {
         if byte == left {
@@ -328,24 +328,24 @@ impl EIPAnalyzer {
             // ============================================
             // ERC-20 Vulnerabilities
             // ============================================
-            EIPVulnerability {
-                eip_number: 20,
-                vulnerability_id: "EIP20-001".to_string(),
-                title: "ERC-20 Approval Race Condition".to_string(),
-                description: "The approve() function is vulnerable to front-running. An attacker can observe a transaction changing allowance from N to M and front-run it to spend N tokens, then spend M more after the transaction confirms.".to_string(),
-                severity: VulnerabilitySeverity::High,
-                pattern: Regex::new(r"function\s+approve\s*\([^)]+\)[^{]*\{[^}]*allowances?\s*\[[^\]]+\]\s*\[[^\]]+\]\s*=").unwrap(),
-                recommendation: "Implement increaseAllowance() and decreaseAllowance() functions, or use permit() from ERC-2612. Consider OpenZeppelin's SafeERC20.".to_string(),
-                cwe_id: Some("CWE-362".to_string()),
-                real_world_exploit: Some("Multiple DeFi protocols".to_string()),
-            },
+            // REMOVED EIP20-001 "ERC-20 Approval Race Condition" (was High/100): the pattern
+            // matched the reference `approve()` from the ERC-20 specification itself -- every
+            // compliant token, including OpenZeppelin's -- and the same line is already
+            // reported by the ApproveRaceCondition detector (41S-015). The approve-then-spend
+            // race is a property of the standard, not a defect the author introduced, and
+            // increaseAllowance/decreaseAllowance were removed from OpenZeppelin in v5
+            // precisely because they do not fix it.
             EIPVulnerability {
                 eip_number: 20,
                 vulnerability_id: "EIP20-002".to_string(),
                 title: "Missing Return Value Check on ERC-20 Transfer".to_string(),
                 description: "Some ERC-20 tokens don't return a boolean on transfer/transferFrom (e.g., USDT, BNB). Failing to handle this causes transactions to revert.".to_string(),
                 severity: VulnerabilitySeverity::High,
-                pattern: Regex::new(r"\.transfer\s*\([^)]+\)\s*;|\.transferFrom\s*\([^)]+\)\s*;").unwrap(),
+                // `\.transfer\s*\([^)]+\)` also matched `payable(to).transfer(amount)` -- the
+                // NATIVE ETH transfer, which returns nothing and has no ERC-20 return value to
+                // check. ERC-20 `transfer` takes (to, amount) and `transferFrom` takes
+                // (from, to, amount), so require at least one comma at argument level.
+                pattern: Regex::new(r"\.transfer\s*\([^,)]+,[^)]*\)\s*;|\.transferFrom\s*\([^,)]+,[^)]*\)\s*;").unwrap(),
                 recommendation: "Use OpenZeppelin's SafeERC20 library with safeTransfer() and safeTransferFrom().".to_string(),
                 cwe_id: Some("CWE-252".to_string()),
                 real_world_exploit: Some("Multiple protocols, including early Uniswap issues".to_string()),
@@ -362,10 +362,17 @@ impl EIPAnalyzer {
                 eip_number: 721,
                 vulnerability_id: "EIP721-001".to_string(),
                 title: "ERC-721 Reentrancy via onERC721Received".to_string(),
-                description: "The safeTransferFrom function calls onERC721Received on the recipient, which can execute arbitrary code and re-enter the contract.".to_string(),
-                severity: VulnerabilitySeverity::Critical,
-                pattern: Regex::new(r"safeTransferFrom.*onERC721Received|onERC721Received").unwrap(),
-                recommendation: "Follow checks-effects-interactions pattern. Update state before calling safeTransferFrom. Consider using ReentrancyGuard.".to_string(),
+                description: "This contract implements the onERC721Received hook, which the token calls MID-transfer. Anyone who can make the token call it re-enters this contract with the transfer half-finished.".to_string(),
+                // Downgraded from Critical: the hook is a re-entry SURFACE; exploitability
+                // depends on what it writes, which the CEI/dedup pass evaluates.
+                severity: VulnerabilitySeverity::High,
+                // The `safeTransferFrom.*onERC721Received` alternative is gone: it made any
+                // outbound transfer a Critical. The match must start at the hook NAME so that
+                // `receiver_hook_is_reentrancy_surface` can classify it (definition vs call
+                // site vs `.selector` vs prototype) -- that function now keeps only
+                // definitions whose body actually writes state or calls out.
+                pattern: Regex::new(r"onERC721Received").unwrap(),
+                recommendation: "Verify msg.sender is the expected collection, follow checks-effects-interactions inside the hook, and add a reentrancy guard if it touches shared state.".to_string(),
                 cwe_id: Some("CWE-841".to_string()),
                 real_world_exploit: Some("Multiple NFT marketplace exploits".to_string()),
             },
@@ -414,10 +421,15 @@ impl EIPAnalyzer {
                 eip_number: 1155,
                 vulnerability_id: "EIP1155-001".to_string(),
                 title: "ERC-1155 Batch Transfer Reentrancy".to_string(),
-                description: "safeBatchTransferFrom calls onERC1155BatchReceived, which can re-enter the contract with manipulated state.".to_string(),
+                description: "This contract implements an ERC-1155 receiver hook, which the token calls MID-transfer, before the batch has finished settling.".to_string(),
                 severity: VulnerabilitySeverity::High,
+                // Bare hook names on purpose: `receiver_hook_is_reentrancy_surface` classifies
+                // the match (definition / call site / `.selector` / prototype) and keeps only a
+                // definition whose body writes state or calls out. Previously ANY mention --
+                // the `IERC1155Receiver` interface, a selector-returning receiver -- was
+                // reported, because a call site returned "surface" unconditionally.
                 pattern: Regex::new(r"onERC1155BatchReceived|onERC1155Received").unwrap(),
-                recommendation: "Use ReentrancyGuard and update all state before batch transfers.".to_string(),
+                recommendation: "Use ReentrancyGuard and complete all state updates before the batch transfer that triggers the hook.".to_string(),
                 cwe_id: Some("CWE-841".to_string()),
                 real_world_exploit: None,
             },
@@ -436,17 +448,14 @@ impl EIPAnalyzer {
                 cwe_id: Some("CWE-682".to_string()),
                 real_world_exploit: Some("Multiple vault protocols in 2023-2024".to_string()),
             },
-            EIPVulnerability {
-                eip_number: 4626,
-                vulnerability_id: "EIP4626-002".to_string(),
-                title: "ERC-4626 Share/Asset Rounding Exploit".to_string(),
-                description: "Incorrect rounding direction in convertToShares/convertToAssets can be exploited to drain vault assets over many transactions.".to_string(),
-                severity: VulnerabilitySeverity::High,
-                pattern: Regex::new(r"convertToShares\s*\([^)]*\)\s*\{[^}]*\/").unwrap(),
-                recommendation: "Round DOWN when converting assets to shares (deposits), round UP when converting shares to assets (withdrawals). Use OpenZeppelin's Math.mulDiv with proper rounding.".to_string(),
-                cwe_id: Some("CWE-682".to_string()),
-                real_world_exploit: None,
-            },
+            // REMOVED EIP4626-002 "ERC-4626 Share/Asset Rounding Exploit" (was High): dead
+            // AND inverted. Dead because `convertToShares\s*\([^)]*\)\s*\{` required the body
+            // brace immediately after the parameter list, while every real signature has
+            // `public view virtual returns (uint256)` in between. Inverted because a division
+            // in convertToShares rounds the share count DOWN, which is the CORRECT direction
+            // for a deposit -- the rule's own recommendation says so. Genuine rounding
+            // mismatches are reported by detect_inconsistent_rounding (41S-072), which now
+            // requires the same quantity to be rounded both ways.
 
             // ============================================
             // ERC-2612 Permit Vulnerabilities
@@ -455,24 +464,31 @@ impl EIPAnalyzer {
                 eip_number: 2612,
                 vulnerability_id: "EIP2612-001".to_string(),
                 title: "Permit Signature Replay Attack".to_string(),
-                description: "Permit signatures can be replayed on different chains if DOMAIN_SEPARATOR doesn't include chainId, or replayed within the same contract if nonces aren't properly managed.".to_string(),
+                description: "The `permit` function recovers a signer but never consumes a nonce, so the same signature stays valid forever and can be replayed to re-grant the allowance after the owner has revoked or spent it.".to_string(),
                 severity: VulnerabilitySeverity::High,
-                pattern: Regex::new(r"function\s+permit\s*\(.*ecrecover|permit.*DOMAIN_SEPARATOR").unwrap(),
-                recommendation: "Ensure DOMAIN_SEPARATOR includes block.chainid. Verify nonce is incremented atomically. Check deadline hasn't passed.".to_string(),
+                // Was `function\s+permit\s*\(.*ecrecover|permit.*DOMAIN_SEPARATOR` with no
+                // `(?s)`: `.` could not cross a newline, so BOTH alternatives needed their
+                // two tokens on one physical line. A conventional ERC-2612 `permit` puts
+                // its parameters on seven lines and `ecrecover` a dozen lines further
+                // down, so the rule only ever matched a contrived single-line permit.
+                //
+                // Match the function HEADER up to its opening brace instead (bounded, so
+                // it cannot run away across the file), and leave the judgement to
+                // `has_actionable_evidence`, which delimits this function's own body with
+                // `closing_delimiter` and keeps the finding only when the body recovers a
+                // signer and never consumes a nonce. That is what makes a permit safe, so
+                // testing for it directly is what keeps correct ERC-2612 tokens quiet --
+                // and it is a claim about nonces, not about chain ids, so the finding no
+                // longer has to be excused by the `block.chainid` suppression below.
+                pattern: Regex::new(r"(?s)function\s+permit\s*\([^)]{0,400}\)[^{;]{0,200}\{").unwrap(),
+                recommendation: "Consume a per-owner nonce inside `permit` (hash `nonces[owner]++`, or OpenZeppelin's `_useNonce(owner)`) so each signature is single-use. Also check the deadline and keep block.chainid in DOMAIN_SEPARATOR.".to_string(),
                 cwe_id: Some("CWE-294".to_string()),
                 real_world_exploit: Some("Multiple protocols after chain forks".to_string()),
             },
-            EIPVulnerability {
-                eip_number: 2612,
-                vulnerability_id: "EIP2612-002".to_string(),
-                title: "Permit Front-Running Vulnerability".to_string(),
-                description: "Permit transactions can be front-run, allowing attackers to use the signature before the intended transaction.".to_string(),
-                severity: VulnerabilitySeverity::Medium,
-                pattern: Regex::new(r"permit\s*\([^)]+\)\s*;[^}]*transfer").unwrap(),
-                recommendation: "Use permit in the same transaction as the action (e.g., permitAndDeposit). Don't expose permit calls separately.".to_string(),
-                cwe_id: Some("CWE-362".to_string()),
-                real_world_exploit: None,
-            },
+            // REMOVED EIP2612-002 "Permit Front-Running Vulnerability": the pattern matched
+            // `permit(..); ... transfer` -- a permit followed by the action in ONE call, which
+            // is precisely the `permitAndDeposit` shape the rule's own recommendation asks for.
+            // It could only ever fire on code that already did the right thing.
 
             // ============================================
             // ERC-2771 Meta Transaction Vulnerabilities
@@ -483,7 +499,12 @@ impl EIPAnalyzer {
                 title: "Trusted Forwarder Bypass".to_string(),
                 description: "If the trusted forwarder is compromised or incorrectly validated, attackers can spoof any msg.sender.".to_string(),
                 severity: VulnerabilitySeverity::Critical,
-                pattern: Regex::new(r"isTrustedForwarder\s*\([^)]+\)\s*\{[^}]*return\s+true").unwrap(),
+                // `\)\s*\{` required the body brace to follow the parameter list directly;
+                // the real signature is `isTrustedForwarder(address forwarder) public view
+                // virtual returns (bool)`, so the rule never matched anything. Allow the
+                // modifier/returns clause in between -- an unconditional `return true` here
+                // means any address can spoof msg.sender, which is a genuine Critical.
+                pattern: Regex::new(r"isTrustedForwarder\s*\([^)]*\)[^{;]*\{[^}]*return\s+true").unwrap(),
                 recommendation: "Use hardcoded forwarder address or implement proper forwarder registry. Never return true unconditionally.".to_string(),
                 cwe_id: Some("CWE-345".to_string()),
                 real_world_exploit: Some("KiloEx - $7.4M (2024)".to_string()),
@@ -570,24 +591,31 @@ impl EIPAnalyzer {
             // ============================================
             // EIP-3156 Flash Loan Vulnerabilities
             // ============================================
-            EIPVulnerability {
-                eip_number: 3156,
-                vulnerability_id: "EIP3156-001".to_string(),
-                title: "Flash Loan Callback Reentrancy".to_string(),
-                description: "The onFlashLoan callback can be exploited to manipulate state during the flash loan execution.".to_string(),
-                severity: VulnerabilitySeverity::Critical,
-                pattern: Regex::new(r"function\s+flashLoan|onFlashLoan").unwrap(),
-                recommendation: "Implement strict reentrancy guards. Verify callback return value. Ensure all state changes are atomic.".to_string(),
-                cwe_id: Some("CWE-841".to_string()),
-                real_world_exploit: Some("Multiple flash loan attacks including $182M Beanstalk".to_string()),
-            },
+            // REMOVED EIP3156-001 "Flash Loan Callback Reentrancy" (was Critical): the pattern
+            // was `function flashLoan|onFlashLoan`, i.e. the mere presence of the ERC-3156
+            // interface, and it was the third Critical emitted for one declaration (alongside
+            // two rules in vulnerabilities.rs that are gone too).
+            // `AdvancedAnalyzer::detect_flash_loan_patterns` is the single producer and checks
+            // the caller and the initiator instead of the name.
             EIPVulnerability {
                 eip_number: 3156,
                 vulnerability_id: "EIP3156-002".to_string(),
                 title: "Flash Loan Unchecked Callback Return".to_string(),
                 description: "Flash loan lender doesn't verify the callback return value, allowing attackers to abort repayment.".to_string(),
                 severity: VulnerabilitySeverity::High,
-                pattern: Regex::new(r"receiver\.onFlashLoan\s*\(|borrower\.onFlashLoan\s*\(").unwrap(),
+                // The pattern matches the CALL, so the ERC-3156 reference check itself --
+                // `require(receiver.onFlashLoan(...) == CALLBACK_SUCCESS)`, the very line this
+                // rule recommends -- was reported as "unchecked". The call has to appear as a
+                // bare statement: no `require`/`if`/comparison, no assignment and no `return`,
+                // the shape where the return value really is discarded.
+                //
+                // An earlier attempt encoded that as `(?m)^\s*receiver\.onFlashLoan\s*\(`, but
+                // `(?m)^` re-anchors on every CONTINUATION line, so the canonical lender --
+                // which wraps `require(` across lines and starts the next one with the call --
+                // still matched. Whether the value is used is a property of the enclosing
+                // STATEMENT, not of the line, so it is decided in
+                // `flash_loan_callback_return_discarded` instead.
+                pattern: Regex::new(r"\b(?:receiver|borrower)\.onFlashLoan\s*\(").unwrap(),
                 recommendation: "Always verify onFlashLoan returns keccak256('ERC3156FlashBorrower.onFlashLoan').".to_string(),
                 cwe_id: Some("CWE-252".to_string()),
                 real_world_exploit: None,
@@ -690,25 +718,41 @@ impl EIPAnalyzer {
                             }
                         }
 
-                        // Suppress cross-chain / chainid findings if block.chainid is used anywhere
-                        if (vuln.title.contains("Chain ID") || vuln.title.contains("Replay"))
+                        // Suppress cross-chain / chainid findings if block.chainid is used anywhere.
+                        //
+                        // This used to also match every title containing "Replay", which
+                        // in practice meant EIP2612-001 "Permit Signature Replay Attack".
+                        // That finding is about a NONCE that is never consumed, and every
+                        // real ERC-2612 implementation -- vulnerable ones included --
+                        // mixes block.chainid into its domain separator, so the rule was
+                        // suppressed unconditionally. A present `block.chainid` only
+                        // answers the cross-chain half, which is EIP712-002's claim;
+                        // EIP2612-001 carries its own nonce evidence check instead.
+                        if vuln.title.contains("Chain ID")
                             && (content.contains("block.chainid") || content.contains("chainId()"))
                         {
                             continue;
                         }
 
-                        // Suppress ERC-4626 inflation findings if mitigation exists
-                        if (vuln.title.contains("First Depositor")
-                            || vuln.title.contains("Inflation"))
-                            && (content.contains("MIN_SHARES")
-                                || content.contains("MIN_ASSETS")
-                                || content.contains("MIN_DEPOSIT")
-                                || content.contains("INITIAL_DEPOSIT")
-                                || content.contains("_decimalsOffset")
-                                || content.contains("VIRTUAL_OFFSET")
-                                || content.contains("INITIAL_SHARES"))
+                        // Suppress ERC-4626 inflation findings when a mitigation is present.
+                        //
+                        // The list used to be an exact-string allow-list of seven constant
+                        // NAMES, so any vault that spelled its virtual offset differently --
+                        // `virtualShares`, `_virtualAssets`, `DEAD_SHARES`, `offset`, or
+                        // OpenZeppelin's own `decimalsOffset()` accessor -- was reported
+                        // Critical for a mitigation it does have. Match the concept instead.
+                        if vuln.title.contains("First Depositor")
+                            || vuln.title.contains("Inflation")
                         {
-                            continue;
+                            static MITIGATION_RE: Lazy<Regex> = Lazy::new(|| {
+                                Regex::new(
+                                    r"(?i)MIN_(?:SHARES|ASSETS|DEPOSIT|LIQUIDITY)|INITIAL_(?:DEPOSIT|SHARES|MINT)|decimals_?Offset|virtual_?(?:offset|shares|assets)|dead_?shares|burn_?(?:first|initial)|_?bootstrap(?:Shares|Deposit)",
+                                )
+                                .unwrap()
+                            });
+                            if MITIGATION_RE.is_match(content) {
+                                continue;
+                            }
                         }
 
                         // Suppress ecrecover validation findings if address(0) check exists nearby
@@ -794,6 +838,12 @@ impl EIPAnalyzer {
         if rule == "EIP1822-001" {
             return Self::authorize_upgrade_hook_is_unguarded(mat.as_str());
         }
+        if rule == "EIP3156-002" {
+            return Self::flash_loan_callback_return_discarded(code, mat);
+        }
+        if rule == "EIP2612-001" {
+            return Self::permit_body_never_consumes_a_nonce(code, mat);
+        }
         if !matches!(rule, "EIP4337-001" | "EIP4337-003" | "EIP1153-002") {
             return true;
         }
@@ -845,18 +895,81 @@ impl EIPAnalyzer {
                 {
                     return false;
                 }
+                // Pattern is built per address PARAMETER of every candidate function, so it
+                // goes through the memoising cache rather than `Regex::new` (compiling a
+                // regex costs far more than running it, and the same parameter names recur
+                // in every file of a sweep).
                 ADDRESS_PARAM.captures_iter(header).any(|parameter| {
-                    Regex::new(&format!(
+                    crate::advanced_analysis::cached_regex(&format!(
                         r"\b{}\s*\.\s*call\s*(?:\{{[^}}]*\}}\s*)?\(",
                         regex::escape(&parameter[1])
                     ))
-                    .unwrap()
-                    .is_match(body)
+                    .is_some_and(|re| re.is_match(body))
                 })
             }
             "EIP1153-002" => Self::has_uncleared_transient_lock(code, mat.start(), body),
             _ => true,
         }
+    }
+
+    /// Does this `permit` verify a signature without ever consuming a nonce?
+    ///
+    /// A correct ERC-2612 `permit` hashes and then advances a per-owner nonce
+    /// (`nonces[owner]++`, `_useNonce(owner)`, `_nonces[owner] += 1`, ...), which is
+    /// exactly what makes the signature single-use. The finding is worth reporting only
+    /// when the function's OWN body recovers a signer and no nonce is consumed anywhere
+    /// in it; a `permit` that merely reads `nonces[owner]` into the digest without
+    /// advancing it is the replayable shape. Bodyless declarations (interfaces, abstract
+    /// contracts) and inherited implementations say nothing either way and are dropped.
+    fn permit_body_never_consumes_a_nonce(code: &str, mat: &regex::Match<'_>) -> bool {
+        let open = mat.end() - 1;
+        let Some(close) = closing_delimiter(code, open, b'{', b'}') else {
+            return false;
+        };
+        let body = &code[open + 1..close];
+
+        static RECOVERS: Lazy<Regex> =
+            Lazy::new(|| Regex::new(r"\becrecover\s*\(|\brecover\s*\(|\btryRecover\s*\(").unwrap());
+        // Any write that ADVANCES a nonce: `nonces[owner]++`, `++_nonces[owner]`, a bare
+        // `nonce++` on a local copy that is written back, `nonces[owner] += 1`,
+        // `nonces[owner] = current + 1`, OpenZeppelin's `_useNonce(owner)`, or the OZ 3.x
+        // `Counters` form `_nonces[owner].increment()` (draft-ERC20Permit). A plain
+        // assignment is only accepted when the target is INDEXED (`nonces[owner] = ..`):
+        // `uint256 nonce = nonces[owner];` merely reads the value into the digest, which
+        // is exactly the replayable shape this rule is looking for.
+        static CONSUMES_NONCE: Lazy<Regex> = Lazy::new(|| {
+            Regex::new(
+                r"(?i)_?use_?nonce\s*\(|\+\+\s*_?nonces?\b|\b_?nonces?\s*(?:\[[^\]]*\])?\s*\+\+|\b_?nonces?\s*\[[^\]]*\]\s*(?:\+=|=[^=])|\b_?nonces?\s*(?:\[[^\]]*\])?\s*\.\s*increment\s*\(",
+            )
+            .unwrap()
+        });
+
+        RECOVERS.is_match(body) && !CONSUMES_NONCE.is_match(body)
+    }
+
+    /// Is the `onFlashLoan` return value actually thrown away?
+    ///
+    /// ERC-3156 requires the lender to compare the callback's return value with
+    /// `keccak256("ERC3156FlashBorrower.onFlashLoan")`, and the canonical lender writes that
+    /// check as a `require(...)` wrapped over several lines. Whether the value is used is a
+    /// property of the enclosing STATEMENT, so the statement is delimited here -- back to the
+    /// previous `;`/`{`/`}` and forward past the call's own parentheses to its terminating
+    /// `;` -- and the finding is kept only when nothing in it consumes the result.
+    fn flash_loan_callback_return_discarded(code: &str, mat: &regex::Match<'_>) -> bool {
+        let start = code[..mat.start()]
+            .rfind([';', '{', '}'])
+            .map_or(0, |idx| idx + 1);
+        let open = mat.end() - 1;
+        let Some(close) = closing_delimiter(code, open, b'(', b')') else {
+            return false;
+        };
+        let end = code[close..]
+            .find(';')
+            .map_or(code.len(), |idx| close + idx);
+        let statement = &code[start..end];
+        static CONSUMES_RESULT: Lazy<Regex> =
+            Lazy::new(|| Regex::new(r"\b(?:require|assert|if|while|return|revert)\b|=").unwrap());
+        !CONSUMES_RESULT.is_match(statement)
     }
 
     /// The UUPS rule matches `function _authorizeUpgrade(..) <anything> { .. }` over the
@@ -927,10 +1040,10 @@ impl EIPAnalyzer {
     /// hook, wrappers that mint on receipt) is kept: that is exactly where a malicious
     /// token contract can drive the receiver.
     fn receiver_hook_is_reentrancy_surface(code: &str, mat: &regex::Match<'_>) -> bool {
-        // The 721 pattern has a `safeTransferFrom.*onERC721Received` alternative; a match
-        // beginning at the call name is a call site by construction.
+        // Defensive: the rule's pattern is the bare hook name, so a match always starts at
+        // `on…`. Anything else is not a hook reference this function can classify.
         if !mat.as_str().starts_with("on") {
-            return true;
+            return false;
         }
         if code[mat.end()..].trim_start().starts_with(".selector") {
             return false;
@@ -942,7 +1055,12 @@ impl EIPAnalyzer {
                 .next_back()
                 .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
         if !is_definition {
-            return true;
+            // A CALL to the hook (`IERC721Receiver(to).onERC721Received(..)`) is not this
+            // contract's re-entry surface: whether the caller is exposed depends on what it
+            // does AFTER the call, which the CEI / CallbackReentrancy detectors judge. Treating
+            // a call site as a finding reported Critical on OpenZeppelin's own
+            // `_checkOnERC721Received` -- the reference-SAFE `try … catch` shape.
+            return false;
         }
         let rest = &code[mat.end()..];
         let Some(terminator) = rest.find(['{', ';']) else {
@@ -1027,14 +1145,17 @@ impl EIPAnalyzer {
         // the reset of that slot, not unrelated transient writes in the file.
         for set in TRANSIENT_SET.captures_iter(before) {
             let slot = regex::escape(&set[1]);
-            let guard = Regex::new(&format!(
+            // Per-slot patterns: memoised (see `advanced_analysis::cached_regex`).
+            let Some(guard) = crate::advanced_analysis::cached_regex(&format!(
                 r"\bif\s*tload\s*\(\s*{slot}\s*\)\s*\{{\s*revert\s*\("
-            ))
-            .unwrap();
-            let reset = Regex::new(&format!(
+            )) else {
+                continue;
+            };
+            let Some(reset) = crate::advanced_analysis::cached_regex(&format!(
                 r"\btstore\s*\(\s*{slot}\s*,\s*(?:0|false|0x0+)\s*\)"
-            ))
-            .unwrap();
+            )) else {
+                continue;
+            };
             if guard.is_match(&before[..set.get(0).unwrap().start()]) && !reset.is_match(after) {
                 return true;
             }
@@ -1047,17 +1168,33 @@ impl EIPAnalyzer {
         };
         for variable in TRANSIENT_BOOL.captures_iter(contract) {
             let name = regex::escape(&variable[1]);
-            let guard = Regex::new(&format!(
+            // Per-variable patterns: memoised (see `advanced_analysis::cached_regex`).
+            let Some(guard) = crate::advanced_analysis::cached_regex(&format!(
                 r"\b(?:require\s*\(\s*!\s*{name}\s*[,)]|if\s*\(\s*{name}\s*\)\s*\{{?\s*revert\b)"
-            ))
-            .unwrap();
-            let set = Regex::new(&format!(r"\b{name}\s*=\s*true\s*;")).unwrap();
-            let reset = Regex::new(&format!(
+            )) else {
+                continue;
+            };
+            let Some(set) =
+                crate::advanced_analysis::cached_regex(&format!(r"\b{name}\s*=\s*true\s*;"))
+            else {
+                continue;
+            };
+            let Some(reset) = crate::advanced_analysis::cached_regex(&format!(
                 r"\b(?:{name}\s*=\s*false\s*;|delete\s+{name}\s*;)"
-            ))
-            .unwrap();
+            )) else {
+                continue;
+            };
             if let Some(set) = set.find(before) {
                 if guard.is_match(&before[..set.start()]) && !reset.is_match(after) {
+                    // Dedup against 41S-103 (TransientStateNotCleared): when the variable is
+                    // never reset ANYWHERE in the contract, that detector already reports it
+                    // -- with the variable name, its type and a lock/value distinction -- and
+                    // both findings said the same thing about the same line. This rule keeps
+                    // only the case 41S-103 cannot see: the contract DOES reset the lock
+                    // somewhere, but this particular modifier forgets to.
+                    if !reset.is_match(contract) {
+                        continue;
+                    }
                     return true;
                 }
             }
@@ -1112,6 +1249,15 @@ mod tests {
                     require(!locked);
                     locked = true;
                     _;
+                }
+                // A second guarded modifier that DOES release the lock. Without it the
+                // variable is never reset anywhere and 41S-103 owns the finding, so
+                // EIP1153-002 (which reports the per-modifier omission above) stands down.
+                modifier alsoGuarded() {
+                    require(!locked);
+                    locked = true;
+                    _;
+                    locked = false;
                 }
                 function validateUserOp(PackedUserOperation calldata, bytes32, uint256)
                     external onlyEntryPoint returns (uint256) {

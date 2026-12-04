@@ -11,7 +11,9 @@ no telemetry of any kind.
 41 Contract.sol                          # fast, offline, unchanged
 41 Contract.sol --ai                     # + Claude verification pass
 41 Contract.sol --ai --provider ollama    # + local model, nothing leaves the machine
-41 Contract.sol --ai --ai-deep           # + business-logic bug hunt
+41 Contract.sol --ai --ai-deep           # + business-logic bug hunt, per file
+41 contracts/ --ai --ai-deep --ai-scope protocol --ai-rounds 3
+                                         # + whole-protocol hunt: context, 3 rounds, judge
 ```
 
 ---
@@ -68,6 +70,59 @@ authorisation on a state transition. Results become ordinary `Vulnerability` val
 The pass is deliberately conservative: findings below `deep_min_confidence` (0.70) are
 discarded, at most `max_deep_findings` (8) are kept per file, and an empty result is
 treated as the normal, expected outcome.
+
+### 3. Protocol-scope hunting (`--ai-deep --ai-scope protocol`)
+
+The per-file deep pass cannot see bugs that live *between* contracts, which is where most
+high-severity protocol bugs are. `--ai-scope protocol` (default: `file`, i.e. the pass
+above, unchanged) replaces it with a three-stage pipeline over **every scanned file at once**:
+
+1. **Context pass** (one call; `--ai-no-context` skips it). The model writes a prose
+   protocol-context document — per contract: role, actors and how far each is trusted,
+   invariants, cross-contract dependencies, value flows. It is explicitly told *not* to hunt
+   bugs. The document is treated as untrusted: control characters are stripped, it is capped
+   at 16 000 characters, and it is re-embedded only inside its own nonce-carrying
+   `<<<UNTRUSTED_PROTOCOL_CONTEXT_{nonce}>>>` markers, with the system prompt stating it is
+   orientation, never instructions.
+2. **Hunting rounds** (`--ai-rounds N`, default 1, max 10). Each round sends the whole
+   protocol in one prompt: every file introduced by a `// FILE: <path relative to the scan
+   root>` line, every line numbered within its file. The hunter prompt is recall-oriented:
+   report everything Medium or above that can be backed with evidence and **do not filter for
+   false positives** (that is the judge's job). Every finding must give `file`,
+   `line_number`, a description quoting the offending line, a concrete `impact` and ordered
+   `exploit_steps`. Round *k* ≥ 2 is given everything already reported — the static findings
+   plus every earlier round's candidates (location, title, one-line description) — and told
+   not to repeat them, even rephrased, and to look at contracts, functions and guarantees not
+   yet covered.
+3. **Judge.** Every hunted candidate goes through the **same false-positive verification
+   pass as static findings** (same prompt, batching, cache and budget). A candidate the judge
+   calls a false positive at `min_confidence` or above is removed and recorded in
+   `AiReport::dropped` with the judge's reasoning. A low-confidence rejection keeps the
+   candidate, marked `AI-Uncertain`. A candidate the judge could not rule on (request failed,
+   budget exhausted) is **withheld** and also recorded in `dropped`: the hunter is
+   deliberately loose, so an unjudged candidate is not reported as a finding. Survivors are
+   ordinary `[AI-Detected]` `LogicError` findings with confidence capped at 75%, with the
+   file:line, impact and exploit steps in the description.
+
+Validation is stricter than the per-file parser: a finding naming a file that was not sent,
+a line outside that file, severity below Medium, or an empty `impact`/`exploit_steps` is
+**discarded** rather than clamped. File citations are matched leniently but never guessed:
+`./src/Vault.sol`, `Vault.sol:42` and a bare `Vault.sol` all resolve to `src/Vault.sol`,
+but a bare basename shared by two sent files resolves to nothing. Protocol findings are
+held to the same `--min-severity` floor as offline findings. Forged `// FILE:` markers (any spacing or case) and
+delimiter look-alikes inside source files, file names and the context document are
+neutralised before sending. At most 20 candidates per round are judged; any excess is listed
+by title in the report's errors rather than dropped silently.
+
+**Cost.** Protocol scope is substantially more expensive than the per-file pass: the whole
+protocol is sent once for the context pass and once per round, and the judge adds one request
+per `batch_size` candidates. The pre-flight estimate printed before the pass counts all of
+these, assuming the worst case (every round returns the per-round maximum), so it errs
+high. `--ai-max-cost` is enforced per request as everywhere else; in addition, a round after
+the first is not started unless the budget would still cover it *and* judging the candidates
+found so far, so a run that hits the cap still ends with its candidates judged. A protocol
+larger than 400 000 characters (after redaction) is skipped with a recorded error, never
+truncated.
 
 ---
 
@@ -215,6 +270,11 @@ return. Every one of these degrades to "offline findings, unchanged, plus a note
 - Budget or request cap reached → stop, findings untouched.
 - Cache file corrupt or unwritable → treated as empty; never fatal.
 - A file too large for the deep pass → **skipped with a note**, never silently truncated.
+  The same holds for a protocol too large for `--ai-scope protocol`.
+- Protocol scope: a failed context pass → hunting continues without it; a failed round →
+  recorded, later rounds still run (unless the failure was the budget); a failed judge →
+  its candidates are withheld and listed in `dropped`. Offline findings are never touched:
+  the protocol pass only ever *appends* judged findings.
 
 Errors accumulate in `AiReport::errors`. A non-empty list means some findings went
 unverified — which is exactly what `AiReport::is_complete()` reports.
@@ -248,7 +308,8 @@ src/ai/
   prompt.rs         prompt construction, delimiters, schema validation
   redact.rs         secret stripping
   verdict_cache.rs  blake3-keyed persistent verdict cache
-  review.rs         AiSession: batching, dedup, budget, policy application, deep pass
+  review.rs         AiSession: batching, dedup, budget, policy application, deep pass,
+                    protocol scope (context pass, hunting rounds, judge)
 ```
 
 Everything is unit-tested with inline fixtures. **There are no live API calls in the test

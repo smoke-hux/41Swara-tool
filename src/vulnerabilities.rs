@@ -92,6 +92,22 @@ pub struct Vulnerability {
     /// Attack path narrative describing how this vulnerability could be exploited.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attack_path: Option<String>,
+    /// The catalogue rule that produced this finding, when a catalogue rule did.
+    ///
+    /// `None` for findings built by the analyzer layers -- `advanced_analysis`, the EIP
+    /// analyzer, `detections_2026`, the DeFi analyzers -- which do not come from the regex
+    /// catalogue at all. The rule-liveness sweep uses this to attribute a surviving finding
+    /// to the exact rule that produced it. Matching on the title string instead let an
+    /// analyzer finding keep an identically-titled catalogue rule looking alive: both
+    /// `Unchecked Low-Level Call` and `Flash Loan Price Manipulation Vector` are declared in
+    /// this file AND emitted independently by `advanced_analysis`, so either regex rule
+    /// could have died silently while the sweep stayed green.
+    ///
+    /// `#[serde(skip)]` deliberately: provenance is an in-process detail, and serializing it
+    /// would change both the JSON report format and the cache schema for what is only ever
+    /// read by a test.
+    #[serde(skip)]
+    pub rule_id: Option<RuleId>,
 }
 
 /// Qualitative confidence that a detected finding is a true positive.
@@ -161,6 +177,7 @@ impl Vulnerability {
             cvss_vector: None,
             exploit_references: Vec::new(),
             attack_path: None,
+            rule_id: None,
         }
     }
 
@@ -416,6 +433,12 @@ pub enum VulnerabilityCategory {
     /// Public functions that are never called internally (could be `external`).
     ExternalFunction,
     /// SWC-132: Strict equality checks on Ether balances.
+    ///
+    /// NO RULE PRODUCES THIS ANY MORE: both `IncorrectEquality` rules ("Strict Equality on
+    /// Balance", "Strict Equality on Contract Balance") were duplicates of the SWC-132
+    /// `StrictBalanceEquality` rule, which is the single producer for `.balance == N`. The
+    /// variant is retained so external consumers (baselines, `--include-swc` filters, stored
+    /// JSON) keep deserialising.
     IncorrectEquality,
     /// SWC-117: Signature malleability and related cryptographic weaknesses.
     SignatureVulnerabilities,
@@ -632,6 +655,12 @@ pub enum VulnerabilityCategory {
     /// 41S-078: ERC-4337 paymaster validation without context revoke / replay guard.
     ERC4337PaymasterAbuse,
     /// 41S-079: EIP-1271 isValidSignature without nonce / replay protection.
+    ///
+    /// NO RULE PRODUCES THIS ANY MORE. The rule matched every conforming
+    /// `isValidSignature(bytes32, bytes) external view` and asked for a `mapping` of consumed
+    /// hashes inside it -- impossible, because the EIP mandates `view`. Replay protection for
+    /// an EIP-1271 signature belongs to the consumer, which the `SignatureReplay` rules cover.
+    /// The variant is retained: cvss.rs, attack_path.rs and exploit_db.rs still match on it.
     EIP1271SignatureReplay,
     /// 41S-080: Permit2 used with type(uint).max allowance and no expiration.
     Permit2UnlimitedApproval,
@@ -710,6 +739,17 @@ pub enum VulnerabilityCategory {
     TransientStateNotCleared,
     /// 41S-104: gas amount above the EIP-7825 per-transaction cap (2^24).
     EIP7825GasCapExceeded,
+
+    // --- State-Relationship Detections (src/state_relations.rs) ---
+    /// 41S-105: an admin allowlist (`mapping(K => bool)` gating a require) that is only
+    /// ever set to `true`; a bad entry can never be withdrawn.
+    OneWayRegistryFlag,
+    /// 41S-106: a derived field is recomputed from a strict subset of the inputs another
+    /// computation of the same field uses (a forgotten term).
+    DerivedFieldFormulaDrift,
+    /// 41S-107: settling an existing record charges a fee read from mutable configuration
+    /// instead of a value fixed when the record was created.
+    SettlementUsesLiveParameter,
 }
 
 impl VulnerabilityCategory {
@@ -1319,6 +1359,21 @@ impl VulnerabilityCategory {
                 "EIP-7825 Transaction Gas Cap Exceeded",
                 Some("CWE-400"),
             )),
+            VulnerabilityCategory::OneWayRegistryFlag => Some(SwcId::new(
+                "41S-105",
+                "Allowlist Entry Can Never Be Removed",
+                Some("CWE-1329"),
+            )),
+            VulnerabilityCategory::DerivedFieldFormulaDrift => Some(SwcId::new(
+                "41S-106",
+                "Inconsistent Derived-Field Recalculation",
+                Some("CWE-682"),
+            )),
+            VulnerabilityCategory::SettlementUsesLiveParameter => Some(SwcId::new(
+                "41S-107",
+                "Fee Read at Settlement Instead of Fixed at Creation",
+                Some("CWE-367"),
+            )),
 
             // Info/Quality categories (no standard SWC)
             VulnerabilityCategory::GasOptimization
@@ -1364,6 +1419,46 @@ pub struct VulnerabilityRule {
     /// If `true`, the pattern is applied to the full file content (dotall mode).
     /// If `false`, the pattern is applied line-by-line.
     pub multiline: bool,
+    /// Where this rule sits in the catalogue that declared it, stamped by
+    /// [`create_vulnerability_rules`] / [`create_version_specific_rules`] once the set is
+    /// built. `None` for custom rules loaded from a TOML config, which are appended to the
+    /// scanner's rule list but are not part of any catalogue.
+    pub id: Option<RuleId>,
+}
+
+/// Which catalogue a rule was declared in.
+///
+/// The two sets are built separately and a title may appear in both, so a position is only
+/// meaningful together with the set it indexes into.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RuleGate {
+    /// The version-independent set from [`create_vulnerability_rules`].
+    Base,
+    /// The set [`create_version_specific_rules`] builds for one compiler generation.
+    Version(CompilerVersion),
+}
+
+/// A rule's identity: its index into the catalogue named by `gate`.
+///
+/// Stable for a given build because both catalogue builders are documented to produce the
+/// same rules in the same order on every call (`deferred_compile::build_rules` parallelises
+/// only the regex compilation, not the ordering).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RuleId {
+    /// The catalogue this index refers to.
+    pub gate: RuleGate,
+    /// Position within that catalogue.
+    pub index: usize,
+}
+
+/// Stamp each rule with its position in the catalogue being built.
+fn stamp_catalogue_ids(rules: &mut [VulnerabilityRule], gate: RuleGate) {
+    for (index, rule) in rules.iter_mut().enumerate() {
+        rule.id = Some(RuleId {
+            gate: gate.clone(),
+            index,
+        });
+    }
 }
 
 impl VulnerabilityRule {
@@ -1394,6 +1489,7 @@ impl VulnerabilityRule {
             description,
             recommendation,
             multiline,
+            id: None,
         })
     }
 }
@@ -1426,7 +1522,9 @@ impl VulnerabilityRule {
 /// `// REMOVED:` comments explaining why.
 pub fn create_vulnerability_rules() -> Vec<VulnerabilityRule> {
     // Same rules, same order; the regexes are compiled on several threads at once.
-    deferred_compile::build_rules(build_vulnerability_rules)
+    let mut rules = deferred_compile::build_rules(build_vulnerability_rules);
+    stamp_catalogue_ids(&mut rules, RuleGate::Base);
+    rules
 }
 
 /// Rule definitions for [`create_vulnerability_rules`].
@@ -1467,7 +1565,14 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
             // and `setup` are setters, but a bare `set\w*` also matched `settle()`,
             // `settlement()` and `setoff()` -- English words that merely begin with "set".
             // The other verbs keep `\w*` (`withdrawAll`, `withdrawall`, `mintTo`, ...).
-            r"function\s+(set(?:up\w*|[A-Z_0-9]\w*)?|(?:update|change|modify|withdraw|transfer|mint|burn|pause|unpause|destroy|kill|upgrade|initialize)\w*)\([^)]*\)\s+(external|public)",
+            //
+            // Bare `transfer\w*` was REMOVED: every ERC-20/721 `transfer`/`transferFrom` is
+            // permissionless by specification (the caller moves its OWN balance/allowance),
+            // so the verb had no true-positive population -- it only produced Critical
+            // SWC-105 on every compliant token. What IS privileged is transferring a ROLE:
+            // `transferOwnership` / `transferAdmin` / `transferControl` are kept explicitly,
+            // alongside the `withdraw*` / `sweep*` / `rescue*` shapes.
+            r"function\s+(set(?:up\w*|[A-Z_0-9]\w*)?|transfer(?:Ownership|Owner|Admin|Adminship|Control|Controller|Role)\w*|(?:update|change|modify|withdraw|sweep|rescue|mint|burn|pause|unpause|destroy|kill|upgrade|initialize)\w*)\([^)]*\)\s+(external|public)",
             "Missing Access Control on State-Changing Function".to_string(),
             "Critical state-changing function without access control modifier".to_string(),
             "Add access control modifiers (onlyOwner, onlyRole, etc.) to protect critical functions".to_string(),
@@ -1550,11 +1655,23 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         VulnerabilityRule::new(
             VulnerabilityCategory::TimeManipulation,
             VulnerabilitySeverity::Medium,
-            r"block\.timestamp\s*[<>=!]+",
+            // A bare `block.timestamp [<>=]` matched `require(block.timestamp <= deadline)`
+            // -- the exact expiry check this scanner recommends elsewhere -- so it had no
+            // true-positive population. Validator drift (~12s per slot, and a proposer may
+            // nudge its own timestamp) only matters for:
+            //   1. strict equality against a timestamp (`==` / `!=`), never reliable;
+            //   2. a window measured in *bare seconds* (`base + 2`, no time-unit suffix),
+            //      i.e. small enough for the proposer to step over or land inside;
+            //   3. a hardcoded absolute epoch literal (>= 9 digits).
+            // Deadline/expiry comparisons against a named variable or a `minutes`/`days`
+            // window are deliberately NOT matched.
+            r"block\.timestamp\s*(?:[=!]=|[<>]=?\s*\d{9,}|[<>]=?\s*[\w.\[\]]+\s*[-+]\s*\d{1,2}\s*[,;)])",
             "Time Dependency".to_string(),
-            "Contract logic depends on block.timestamp which can be manipulated by miners"
+            "Contract logic depends on a block.timestamp window narrow enough for the block \
+             proposer to influence (strict equality, a bare-seconds offset, or a hardcoded epoch)"
                 .to_string(),
-            "Avoid time-dependent logic or use block.number instead where appropriate".to_string(),
+            "Widen time windows to minutes/hours, or gate on block.number where a precise \
+             interval is required. Never compare a timestamp for exact equality".to_string(),
             false,
         )
         .unwrap(),
@@ -1562,11 +1679,23 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         // REMOVED: Too broad and noisy - now handled by context-aware ImmutabilityIssues check
         // This was flagging every public uint256 regardless of whether it could be immutable
 
-        // Typos in function/event names (common ones)
+        // Typos in function/event names (common ones).
+        //
+        // Only `Deposite` carries a trailing `\b`. As a bare substring alternation it
+        // matched the CORRECTLY spelled `Deposited`, so `event Deposited(...)` and every
+        // `emit Deposited(...)` beside it were reported as typos -- two Mediums for
+        // spelling a word right. `Deposite` is the ONLY entry that is a prefix of a
+        // correctly spelled word, so it is the only one that needs the boundary.
+        //
+        // The other entries stay bare deliberately, and there is no leading `\b`. They are
+        // misspellings whatever surrounds them, and they are usually embedded:
+        // `recievedTotal`, `transferedAmount` and `recieveEther` are all typos a trailing
+        // `\b` would silently drop, and `_recieve` / `_transferedAmount` -- the ordinary
+        // spelling of a private Solidity member -- are what a leading one would drop.
         VulnerabilityRule::new(
             VulnerabilityCategory::NamingConventions,
             VulnerabilitySeverity::Medium,
-            r"raffleStarttime|kaccak256|prizeZPool|totalFEees|tokenIdRarity|SetNet|recieve|occured|transfered|Withdrawl|Deposite",
+            r"(?:raffleStarttime|kaccak256|prizeZPool|totalFEees|tokenIdRarity|SetNet|recieve|occured|transfered|Withdrawl|Deposite\b)",
             "Potential Typo in Code".to_string(),
             "Suspected typo in variable, event, or function name that could indicate a bug".to_string(),
             "Review for typos and correct any spelling mistakes that could cause bugs".to_string(),
@@ -1705,7 +1834,10 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         // Default admin role assignments
         VulnerabilityRule::new(
             VulnerabilityCategory::RoleBasedAccessControl,
-            VulnerabilitySeverity::High,
+            // Downgraded from High: this is the canonical AccessControl bootstrap line from
+            // the OpenZeppelin documentation. Who holds the admin role is a centralisation
+            // observation for the reviewer, not an exploitable defect.
+            VulnerabilitySeverity::Info,
             r"_grantRole\s*\(\s*DEFAULT_ADMIN_ROLE\s*,\s*msg\.sender\s*\)",
             "Default Admin Role Auto-Assignment".to_string(),
             "Automatically granting DEFAULT_ADMIN_ROLE to deployer may be insecure".to_string(),
@@ -1823,25 +1955,36 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
 
         // ZorpAudit Report Vulnerabilities - Storage DoS Attacks
 
-        // Unbounded mapping assignments - submitData pattern
-        VulnerabilityRule::new(
-            VulnerabilityCategory::StorageDoSAttacks,
-            VulnerabilitySeverity::Critical,
-            r"index_\w+\s*\[\s*\+\+\w+\s*\]\s*=\s*msg\.sender",
-            "Storage DoS via Unbounded Mapping Assignment".to_string(),
-            "Unbounded mapping assignments allowing repeated submissions can cause storage DoS"
-                .to_string(),
-            "Implement submission limits, participant validation, or emergency stop mechanisms"
-                .to_string(),
-            false,
-        )
-        .unwrap(),
+        // REMOVED (dead pattern): "Storage DoS via Unbounded Mapping Assignment" required the
+        // literal identifier prefix `index_` (`index_foo[++n] = msg.sender`), a naming
+        // convention from a single audited contract. No real code matches it; the general
+        // rule below (`mapping(..) x ... [++n]`) covers the shape.
 
-        // General unbounded storage pattern
+        // General unbounded storage pattern.
+        //
+        // The pattern used to require the `mapping(..) name` DECLARATION and the
+        // `[++counter]` write on ONE physical line, on a rule registered single-line. In
+        // Solidity the declaration is at contract scope and the write is inside a
+        // function, so the two are never on the same line: zero matches across all 1854
+        // `.sol` files in this repository. The write is the whole signal --
+        //
+        //     uint256 public n;
+        //     mapping(uint256 => address) public participants;
+        //     function join() external { participants[++n] = msg.sender; }
+        //
+        // -- so key on the write alone. `\]\s*[+-]?=\s*[^=\s]` accepts `=`, `+=` and
+        // `-=` while keeping `==` comparisons out: `\s*` cannot cross the first `=`, so
+        // the trailing `[^=\s]` has nothing to match in `x[++i] == y`.
+        // The rules table is regex-only -- there is no per-rule hook that could ask the
+        // SourceIndex whether the indexed identifier is a declared mapping -- and a
+        // multiline pattern cannot express "same identifier" without a backreference,
+        // which the regex crate does not support. The residual over-match is a
+        // fixed-size-array write `slots[++i] = x`, which is vanishingly rare because on a
+        // dynamic array the same expression reverts out of range.
         VulnerabilityRule::new(
             VulnerabilityCategory::StorageDoSAttacks,
             VulnerabilitySeverity::High,
-            r"mapping\s*\([^)]*\)\s+\w+.*\[\s*\+\+\w+\s*\]",
+            r"\w+\s*\[\s*\+\+\w+\s*\]\s*[+-]?=\s*[^=\s]",
             "Potential Storage DoS via Incremental Mapping".to_string(),
             "Incremental mapping assignments without bounds checking can lead to storage DoS"
                 .to_string(),
@@ -1877,13 +2020,31 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         )
         .unwrap(),
 
-        // Storage operations in loops
+        // Storage operations in loops.
+        //
+        // The pattern required the literal keyword `mapping` INSIDE the loop body. In
+        // Solidity that keyword only ever appears in a DECLARATION, so the canonical
+        // unbounded airdrop --
+        //
+        //     for (uint256 i = 0; i < users.length; i++) { balances[users[i]] = amount; }
+        //
+        // -- produced nothing, while the one shape that did match,
+        // `mapping(address => Info) storage ptr = infos;` inside a loop, is a local
+        // storage alias: a gas OPTIMISATION, i.e. the rule only ever fired on a false
+        // positive. Key on the write instead, and pick the shape that is specific to a
+        // storage write: a target indexed by an element of another array,
+        // `balances[users[i]] = ..` (or `+=`/`-=`; `==` stays out because `\s*` cannot
+        // cross the first `=`). A plain `out[i] = ..` is far more often a memory
+        // array being filled, and the rules table is regex-only -- there is no hook to
+        // cross-check the target against the declared state variables -- so matching
+        // every indexed write in a loop would be a mass false positive. Kept rather than
+        // deleted: `detect_push_payment_dos` diagnoses a pushed ETH transfer with a
+        // recipient veto, not unbounded storage growth, so it does not subsume this.
+        // `[^}]*?` keeps the match inside the loop's own body.
         VulnerabilityRule::new(
             VulnerabilityCategory::StorageDoSAttacks,
             VulnerabilitySeverity::Medium,
-            // `mapping.*=` ran to the last `=` in the file under `(?s)`, stretching the
-            // reported span over everything after the loop. Keep it on one statement.
-            r"for\s*\([^)]*\)\s*\{[^}]*mapping[^;{}]*=",
+            r"for\s*\([^)]*\)\s*\{[^}]*?\w+\s*\[\s*\w+\s*\[[^\]]*\]\s*\]\s*[+-]?=\s*[^=\s]",
             "Storage Operations in Loops".to_string(),
             "Storage operations within loops can cause excessive gas consumption".to_string(),
             "Consider batching operations or using different data structures".to_string(),
@@ -2031,17 +2192,12 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         )
         .unwrap(),
 
-        // Incorrect equality comparisons
-        VulnerabilityRule::new(
-            VulnerabilityCategory::IncorrectEquality,
-            VulnerabilitySeverity::High,
-            r"address\(this\)\.balance\s*==\s*\d+",
-            "Strict Equality on Balance".to_string(),
-            "Strict equality on balance can be manipulated by force-sending ether".to_string(),
-            "Use >= or <= instead of == for balance checks".to_string(),
-            false,
-        )
-        .unwrap(),
+        // REMOVED (duplicate): "Strict Equality on Balance" (IncorrectEquality/High) and
+        // "Strict Equality on Contract Balance" (IncorrectEquality/Critical) both matched
+        // `address(this).balance == N`, and the SWC-132 rule below
+        // ("Strict Balance Equality Check", StrictBalanceEquality) matches the same line a
+        // third time. Only the SWC-132 rule is kept -- it carries the registry id and the
+        // widest correct shape (`.balance == <anything>`, not just a literal).
 
         // Assembly usage detection
         VulnerabilityRule::new(
@@ -2138,44 +2294,23 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         )
         .unwrap(),
 
-        // Encode packed collision
-        VulnerabilityRule::new(
-            VulnerabilityCategory::SignatureVulnerabilities,
-            VulnerabilitySeverity::High,
-            r"abi\.encodePacked\([^)]*\)[^)]*keccak256",
-            "Hash Collision Risk with encodePacked".to_string(),
-            "Using abi.encodePacked in hashing can cause collisions with dynamic types".to_string(),
-            "Use abi.encode instead of abi.encodePacked for hash generation".to_string(),
-            false,
-        )
-        .unwrap(),
+        // REMOVED (dead pattern): "Hash Collision Risk with encodePacked" required
+        // `abi.encodePacked(..)` to appear BEFORE `keccak256` on the same line, but real
+        // code is always `keccak256(abi.encodePacked(..))` -- the rule could never match.
+        // The correctly ordered rule lives in `add_cross_version_attacks`
+        // ("Hash Collision Attack Risk") and now also requires two adjacent dynamic types.
 
         // Additional ERC Standard Compliance Checks
 
-        // ERC-20 missing return values
-        VulnerabilityRule::new(
-            VulnerabilityCategory::ABITokenStandard,
-            VulnerabilitySeverity::High,
-            r"function\s+transfer\s*\([^)]*\)\s+(external|public)\s+returns\s*\(\s*\)",
-            "ERC-20 Transfer Missing Return Value".to_string(),
-            "ERC-20 transfer function should return bool, not void".to_string(),
-            "Change return type to 'returns (bool)' and return true on success".to_string(),
-            false,
-        )
-        .unwrap(),
+        // REMOVED (dead pattern): "ERC-20 Transfer Missing Return Value" matched
+        // `returns ( )` -- an empty return list is a syntax error in Solidity. A void
+        // `transfer` is written without a `returns` clause at all, so the rule never fired.
 
-        // Missing zero address checks in critical functions
-        VulnerabilityRule::new(
-            VulnerabilityCategory::AccessControl,
-            VulnerabilitySeverity::High,
-            r"function\s+(constructor|initialize)\s*\([^)]*address\s+[^)]*\)",
-            "Constructor/Initialize With Address Parameter".to_string(),
-            "Constructor/initialize function accepts address without zero-address check"
-                .to_string(),
-            "Add 'require(address != address(0))' check for all address parameters".to_string(),
-            false,
-        )
-        .unwrap(),
+        // REMOVED (dead + presence-only): "Constructor/Initialize With Address Parameter"
+        // matched `function constructor(` (not valid Solidity since 0.5.0) and, for
+        // `initialize`, reported High on EVERY initializer taking an address without ever
+        // checking whether a zero-address guard was present. Zero-address validation is
+        // covered by the `InputValidationFailure` analyzer, which does look for the guard.
 
         // Hardcoded gas values
         VulnerabilityRule::new(
@@ -2189,18 +2324,10 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         )
         .unwrap(),
 
-        // Unbounded array iteration - more specific
-        VulnerabilityRule::new(
-            VulnerabilityCategory::DoSAttacks,
-            VulnerabilitySeverity::High,
-            r"for\s*\([^)]*;\s*\w+\s*<\s*\w+\[\]\.length\s*;",
-            "Unbounded Array Iteration Risk".to_string(),
-            "Iterating over dynamic array without bounds can cause gas limit DoS".to_string(),
-            "Implement pagination, maximum iteration limits, or use pull-over-push pattern"
-                .to_string(),
-            false,
-        )
-        .unwrap(),
+        // REMOVED (dead pattern): "Unbounded Array Iteration Risk" required the literal
+        // text `<name>[].length` in the loop condition. `arr[].length` is not valid
+        // Solidity, so the rule never matched. Unbounded loops are covered by
+        // "Quadratic Loop Over Dynamic Array (DoS)" and the DoS analyzer.
 
         // Missing input validation on amounts
         VulnerabilityRule::new(
@@ -2213,17 +2340,8 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
             false,
         ).unwrap(),
 
-        // Dangerous strict equality on ether balance
-        VulnerabilityRule::new(
-            VulnerabilityCategory::IncorrectEquality,
-            VulnerabilitySeverity::Critical,
-            r"(address\(this\)\.balance|this\.balance)\s*==\s*\d+",
-            "Strict Equality on Contract Balance".to_string(),
-            "Contract balance can be manipulated via selfdestruct, breaking == checks".to_string(),
-            "Use >= or <= instead of == for balance checks".to_string(),
-            false,
-        )
-        .unwrap(),
+        // REMOVED (duplicate): see the note above the assembly rule -- `.balance == N` is
+        // reported once, by the SWC-132 "Strict Balance Equality Check" rule.
 
         // ============================================================================
         // REKT.NEWS REAL-WORLD EXPLOIT PATTERNS (2024-2025)
@@ -2262,26 +2380,28 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         // onERC721Received callback exploitation
         VulnerabilityRule::new(
             VulnerabilityCategory::CallbackReentrancy,
-            VulnerabilitySeverity::Critical,
-            r"safeTransferFrom\s*\([^)]*\)|_safeMint\s*\(",
-            "ERC721 Callback Reentrancy Risk".to_string(),
-            "safeTransferFrom/safeMint trigger onERC721Received callback - reentrancy vector ($1.43M Omni)".to_string(),
+            // Downgraded from Critical: the callback is a re-entry *surface*; whether it is
+            // exploitable depends on the state-update order, which the CEI/dedup filter
+            // checks (it requires a state write after the call before keeping this finding).
+            VulnerabilitySeverity::High,
+            // Was a bare `safeTransferFrom\s*\([^)]*\)`, which also matched the ERC-721 /
+            // ERC-1155 interface declarations and every `function safeTransferFrom(...)`
+            // implementation header. Require a CALL: a receiver prefix (`token.safeX(`) or an
+            // internal `_safeMint`/`_safeTransfer`. The former separate ERC-1155 rule was a
+            // duplicate of this one (same category, same meaning, same lines), so its
+            // `safeBatchTransferFrom` alternative is folded in here.
+            //
+            // `\s*\(` sitting directly after the alternation turned the intended
+            // `_safeTransfer` PREFIX into an exact name, so OpenZeppelin ERC1155's internal
+            // `_safeTransferFrom(...)` -- the very ERC-1155 vector folded in above -- never
+            // matched while `_safeBatchTransferFrom(` did. `From` is optional and `Batch` is
+            // a prefix of the same name, so spell the family out instead.
+            r"\.\s*safe(?:Transfer|BatchTransfer)From\s*\(|\b_safe(?:Mint|(?:Batch)?Transfer(?:From)?)\s*\(",
+            "ERC721/ERC1155 Callback Reentrancy Risk".to_string(),
+            "safeTransferFrom/_safeMint hand control to the recipient via onERC721Received / onERC1155Received before this function finishes - reentrancy vector ($1.43M Omni)".to_string(),
             "Use ReentrancyGuard or checks-effects-interactions pattern before safe transfers".to_string(),
             false,
         ).unwrap(),
-
-        // onERC1155Received callback - all ERC1155 operations callback
-        VulnerabilityRule::new(
-            VulnerabilityCategory::CallbackReentrancy,
-            VulnerabilitySeverity::Critical,
-            r"_mint.*ERC1155|safeTransferFrom.*ERC1155|safeBatchTransferFrom",
-            "ERC1155 Callback Reentrancy Risk".to_string(),
-            "ALL ERC1155 operations call receiving contract - critical reentrancy surface"
-                .to_string(),
-            "Mandatory ReentrancyGuard for all ERC1155 operations that change state".to_string(),
-            false,
-        )
-        .unwrap(),
 
         // REMOVED: "State Change After Callback Operation". In dotall mode
         // `(safeTransferFrom|...).*\n.*=` matched from any callback NAME (including standard
@@ -2289,20 +2409,13 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         // Real callback reentrancy is covered by the CEI detector and CFG reentrancy analysis.
 
         // 3. ARBITRARY EXTERNAL CALLS ($21M across 18 incidents in 2024)
-        // User-controlled call targets
-        VulnerabilityRule::new(
-            VulnerabilityCategory::ArbitraryExternalCall,
-            VulnerabilitySeverity::Critical,
-            // The former `|\.delegatecall\(` alternative flagged EVERY delegatecall in
-            // the file (dotall mode); delegatecall risks are covered by DelegateCalls rules.
-            r"function\s+\w+\([^)]*address\s+target[^)]*\)[^}]*\.(call|delegatecall)\s*\(",
-            "Arbitrary External Call to User Address".to_string(),
-            "Function allows external calls to user-controlled addresses ($21M in 2024)"
-                .to_string(),
-            "Implement address whitelist and validate all external call targets".to_string(),
-            true,
-        )
-        .unwrap(),
+        //
+        // REMOVED (duplicate + naming-dependent): "Arbitrary External Call to User Address"
+        // required a parameter literally named `target`, and reported the same
+        // ArbitraryExternalCall/Critical claim as "Arbitrary Calldata Execution" below for the
+        // same forwarding function (once on the declaration, once on the call). The call-site
+        // rule below is name-independent, and detect_input_validation_patterns() reports the
+        // unvalidated-calldata shape with the enclosing function named.
 
         // Arbitrary calldata execution
         VulnerabilityRule::new(
@@ -2338,7 +2451,12 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
             // The second group's parentheses were escaped, turning the whole pattern into
             // a top-level alternation: `(...)…\+…\(1e18` OR `1e8` OR `10**18` OR `10**8)`.
             // Any line merely containing `1e8` was reported as a Critical mismatch.
-            r"(?:1e18|1e8|10\*\*18|10\*\*8).*\+.*(?:1e18|1e8|10\*\*18|10\*\*8)",
+            //
+            // The two scales must also DIFFER: `a * 1e18 + b * 1e18` is same-precision
+            // arithmetic and perfectly correct, so the alternation is written out as
+            // 18-then-8 or 8-then-18 rather than "any scale twice". `[^;]` keeps the match
+            // inside one statement.
+            r"(?:1e18\b|10\*\*18\b)[^;]*\+[^;]*(?:1e8\b|10\*\*8\b)|(?:1e8\b|10\*\*8\b)[^;]*\+[^;]*(?:1e18\b|10\*\*18\b)",
             "Decimal Precision Mismatch Risk".to_string(),
             "Mixing different decimal precisions (18 vs 8) - Aevo $2.7M exploit pattern"
                 .to_string(),
@@ -2355,16 +2473,32 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         // Signature verification patterns - detailed checks in advanced analyzer
         // (ecrecover usage triggers advanced analysis for nonce and chainId)
 
-        // Missing deadline in permit/meta-transactions
+        // Permit declared WITHOUT a deadline/expiry parameter.
+        //
+        // The two previous rules ("Missing Signature Deadline" on any `permit(` or
+        // `executeMetaTransaction`, and "ERC-2612 Permit Implementation" on any
+        // `function permit(.. deadline ..)`) both fired on a *correct* ERC-2612
+        // implementation -- two Highs for passing a deadline. They are replaced by this
+        // single rule, which matches only the vulnerable shape: an ERC-2612-style permit
+        // whose parameter list has no deadline/expiry slot, so the signature never expires.
+        //
+        // Written as an explicit parameter list (owner, spender, value, then the signature)
+        // because the `regex` crate has no negative lookahead: listing the 6/4-parameter
+        // no-deadline forms is how "no deadline is passed" is expressed.
         VulnerabilityRule::new(
             VulnerabilityCategory::SignatureReplay,
             VulnerabilitySeverity::High,
-            r"permit\s*\(|executeMetaTransaction",
-            "Missing Signature Deadline".to_string(),
-            "Permit/meta-transaction without deadline allows indefinite signature validity"
+            // Multiline: a seven-parameter signature is almost always wrapped over several
+            // lines by every Solidity formatter.
+            r"function\s+\w*permit\w*\s*\(\s*address\s+\w+\s*,\s*address\s+\w+\s*,\s*uint\d*\s+\w+\s*,\s*(?:uint8\s+\w+\s*,\s*bytes32\s+\w+\s*,\s*bytes32\s+\w+|bytes\s+(?:calldata\s+|memory\s+)?\w+)\s*\)",
+            "Permit Without Deadline".to_string(),
+            "Permit-style approval takes a signature but no deadline/expiry parameter, so a \
+             leaked or intercepted signature stays valid forever"
                 .to_string(),
-            "Add deadline parameter and verify block.timestamp <= deadline".to_string(),
-            false,
+            "Add a `deadline` (or `expiry`) parameter, include it in the EIP-712 struct hash, \
+             and check `require(block.timestamp <= deadline)` before recovering the signer"
+                .to_string(),
+            true,
         )
         .unwrap(),
 
@@ -2420,60 +2554,30 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         // EIPAnalyzer checks explicit success-only validation stubs instead of
         // treating the standard interface itself as an access-control flaw.
 
-        // CREATE2 with attacker-controlled salt
-        VulnerabilityRule::new(
-            VulnerabilityCategory::ArbitraryExternalCall,
-            VulnerabilitySeverity::High,
-            r"create2\s*\([^,]*,\s*\w+\s*,",
-            "CREATE2 Predictable Address Attack".to_string(),
-            "CREATE2 with user-controlled salt enables address prediction attacks".to_string(),
-            "Use msg.sender in salt computation to prevent address hijacking".to_string(),
-            false,
-        )
-        .unwrap(),
+        // REMOVED (wrong about the opcode + presence-only): "CREATE2 Predictable Address
+        // Attack" claimed to inspect the salt, but `create2(value, offset, length, salt)`
+        // puts the salt LAST -- the pattern's captured argument is the memory offset. It
+        // therefore reported High on every `create2` regardless of where the salt came from,
+        // which needs data-flow analysis the regex cannot do.
 
-        // ERC-2612 permit without deadline validation
-        VulnerabilityRule::new(
-            VulnerabilityCategory::SignatureReplay,
-            VulnerabilitySeverity::High,
-            r"function\s+permit\s*\([^)]*deadline[^)]*\)",
-            "ERC-2612 Permit Implementation".to_string(),
-            "Permit function requires deadline validation before processing".to_string(),
-            "Add require(block.timestamp <= deadline, 'Permit expired') at function start"
-                .to_string(),
-            false,
-        )
-        .unwrap(),
+        // REMOVED (false positive by construction): "ERC-2612 Permit Implementation" fired
+        // on `function permit(.. deadline ..)` -- a permit that DOES take a deadline, i.e.
+        // the compliant implementation. Replaced by the "Permit Without Deadline" rule above.
 
-        // Fee-on-transfer token handling
-        VulnerabilityRule::new(
-            VulnerabilityCategory::InputValidationFailure,
-            VulnerabilitySeverity::High,
-            r"transferFrom\s*\([^)]*amount[^)]*\).*=.*amount",
-            "Fee-on-Transfer Token Vulnerability".to_string(),
-            "Assuming received amount equals transferred amount fails with fee tokens".to_string(),
-            "Check actual received: uint256 received = balanceAfter - balanceBefore".to_string(),
-            false,
-        )
-        .unwrap(),
+        // REMOVED (dead pattern): "Fee-on-Transfer Token Vulnerability" needed
+        // `transferFrom(.. amount ..) ... = amount` on ONE line; the balance-delta idiom it
+        // was meant to catch always spans statements. The `FeeOnTransferAssumption`
+        // analyzer covers the real shape.
 
         // REMOVED: "Rebasing Token Balance Tracking" flagged ALL balance increments (balance += x).
         // This is standard accounting code. Rebasing token issues require semantic analysis
         // of token types, not pattern matching on balance updates.
 
-        // Self-destruct in proxy implementation
-        VulnerabilityRule::new(
-            VulnerabilityCategory::UnprotectedProxyUpgrade,
-            VulnerabilitySeverity::Critical,
-            r"selfdestruct\s*\(|suicide\s*\(",
-            "Self-Destruct in Implementation Contract".to_string(),
-            "Self-destruct in proxy implementation destroys the logic contract permanently"
-                .to_string(),
-            "Remove selfdestruct or protect with onlyOwner AND verify not called via delegatecall"
-                .to_string(),
-            false,
-        )
-        .unwrap(),
+        // REMOVED (duplicate): `selfdestruct(` was reported three times for one line -- here
+        // (UnprotectedProxyUpgrade/Critical), by "Deprecated selfdestruct Usage (EIP-6780)"
+        // (SelfdestructDeprecation/High) and by the version-specific "Unprotected
+        // Selfdestruct" (AccessControl/Critical). This rule also asserted a proxy context
+        // that it never checked for. The EIP-6780 rule is the precise one and is kept.
 
         // REMOVED: Flagging ALL IERC20/721/1155 casts is too noisy. Interface casting is
         // standard Solidity practice. ERC-165 checks are only needed for unknown addresses,
@@ -2483,7 +2587,10 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         VulnerabilityRule::new(
             VulnerabilityCategory::BadPRNG,
             VulnerabilitySeverity::High,
-            r"block\.number\s*%|block\.number\s*\^|keccak256.*block\.number",
+            // `keccak256.*block\.number` is dropped: the "Weak Randomness Source" rule matches
+            // exactly that shape, so hashing the block number produced two High findings on one
+            // line. Only the arithmetic forms this rule uniquely covers remain.
+            r"block\.number\s*%|block\.number\s*\^",
             "Block Number Based Randomness".to_string(),
             "Block number is predictable and manipulable by miners/validators".to_string(),
             "Use Chainlink VRF, commit-reveal, or other secure randomness sources".to_string(),
@@ -2506,25 +2613,24 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         // abi.encode pads arguments to 32 bytes preventing collisions.
         // abi.encodePacked is the one with collision risk (already detected above).
 
-        // Unprotected callback functions
-        VulnerabilityRule::new(
-            VulnerabilityCategory::CallbackReentrancy,
-            VulnerabilitySeverity::High,
-            r"function\s+(onERC721Received|onERC1155Received|tokensReceived)\s*\(",
-            "Callback Function Exposure".to_string(),
-            "Token callback functions can be exploited for reentrancy attacks".to_string(),
-            "Add ReentrancyGuard and validate the callback source (operator/from)".to_string(),
-            false,
-        )
-        .unwrap(),
+        // REMOVED (presence-only + duplicate): "Callback Function Exposure" reported
+        // CallbackReentrancy/High for the mere DECLARATION of onERC721Received /
+        // onERC1155Received / tokensReceived, with no look at what the hook does. The
+        // EIP-721/1155 rules in eip_analyzer.rs report the same declarations and do check
+        // the body (a hook that only returns the selector is a conforming receiver, not a
+        // re-entry surface), and the ERC-777 rule covers tokensReceived/tokensToSend.
 
         // REMOVED: Duplicate of "Hardcoded Gas Value" rule at line ~1101
 
-        // Incorrect use of address(0) checks
+        // Incorrect use of address(0) checks.
+        // The operand must not be a mapping/array slot: `require(_tokenOwner[k] ==
+        // address(0), "exists")` is the standard not-yet-registered (uniqueness) check, and
+        // `!=` there would be the bug. `[^\]\s]\s*==` pins the character before `==` (past
+        // any whitespace) to something other than `]`.
         VulnerabilityRule::new(
             VulnerabilityCategory::InputValidationFailure,
             VulnerabilitySeverity::Medium,
-            r"require\s*\([^)]*==\s*address\(0\)",
+            r"require\s*\([^)]*[^\]\s]\s*==\s*address\(0\)",
             "Inverted Zero Address Check".to_string(),
             "Requiring address equals zero may be inverted logic (should be !=)".to_string(),
             "Verify the check is intentional - most cases should be != address(0)".to_string(),
@@ -2532,21 +2638,12 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         )
         .unwrap(),
 
-        // Unsafe downcasting without checks.
-        // Categorised as UnsafeDowncast, not ArithmeticIssues: truncation is a distinct
-        // bug from overflow, and filing it under the math group made deduplication
-        // collapse it together with genuine overflow findings on the same line.
-        VulnerabilityRule::new(
-            VulnerabilityCategory::UnsafeDowncast,
-            VulnerabilitySeverity::High,
-            r"uint8\s*\(\w+\)|uint16\s*\(\w+\)|uint32\s*\(\w+\)|uint64\s*\(\w+\)|uint128\s*\(\w+\)",
-            "Unsafe Integer Downcast".to_string(),
-            "Downcasting without bounds check can silently truncate values".to_string(),
-            "Use SafeCast library or add require(value <= type(uintX).max) before casting"
-                .to_string(),
-            false,
-        )
-        .unwrap(),
+        // REMOVED (duplicate): a narrower "Unsafe Integer Downcast" rule
+        // (uint8/16/32/64/128 only, UnsafeDowncast/High) reported a SECOND finding with the
+        // same category and the same title on the same line as the wider Unsafe Integer
+        // Downcast rule further down -- which also covers 24/48/96/160/192/224 and the signed
+        // types -- and a THIRD came from detect_unsafe_downcast_patterns(). The wider rule is
+        // the single catalogue producer now.
 
         // Note: Missing receive/fallback detection requires AST analysis
         // and is handled in advanced_analysis.rs for contracts receiving ETH
@@ -2560,27 +2657,14 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         // FLASH LOAN ATTACK PATTERNS (OWASP #4 - $33.8M)
         // ===========================================
 
-        // Flash loan callback without validation
-        VulnerabilityRule::new(
-            VulnerabilityCategory::FlashLoanAttack,
-            VulnerabilitySeverity::Critical,
-            r"function\s+(executeOperation|onFlashLoan|uniswapV2Call|uniswapV3FlashCallback|pancakeCall)\s*\(",
-            "Flash Loan Callback Function".to_string(),
-            "Flash loan callback detected - verify proper validation of loan initiator and amount".to_string(),
-            "Verify msg.sender is the lending pool, validate initiator == address(this), check amounts match".to_string(),
-            false,
-        ).unwrap(),
-
-        // Flash loan amount not validated - match within a single function (limit search window)
-        VulnerabilityRule::new(
-            VulnerabilityCategory::FlashLoanAttack,
-            VulnerabilitySeverity::Critical,
-            r"function\s+\w*(flashLoan|executeOperation|onFlashLoan)\w*\s*\([^)]*uint\w*\s+(amount|loanAmount)",
-            "Flash Loan Amount Manipulation Risk".to_string(),
-            "Flash loan amount passed to critical logic without validation enables price manipulation".to_string(),
-            "Validate flash loan amounts against protocol limits and check price impact".to_string(),
-            false,
-        ).unwrap(),
+        // REMOVED (presence-only Critical, x2, duplicates): "Flash Loan Callback Function"
+        // and "Flash Loan Amount Manipulation Risk" both fired on the DECLARATION of a
+        // flash-loan callback -- two Criticals for implementing the standard interface,
+        // whether or not the callback validated anything. `detect_flash_loan_callbacks()` in
+        // advanced_analysis.rs reports the real gap ("Flash Loan Callback Missing Initiator
+        // Check") after looking for the caller and initiator checks; it is the single
+        // producer now. The version-specific "Flash Loan Attack Surface" rule (a third
+        // Critical on the same line) is gone as well.
 
         // Price calculation using spot reserves (vulnerable to flash loans)
         VulnerabilityRule::new(
@@ -2664,7 +2748,12 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         VulnerabilityRule::new(
             VulnerabilityCategory::MetaTransactionVulnerability,
             VulnerabilitySeverity::Critical,
-            r"MinimalForwarder|MinimalForwarderUpgradeable|TrustedForwarder",
+            // `TrustedForwarder` as a bare substring matched OpenZeppelin's
+            // `isTrustedForwarder()` / `_trustedForwarder` / `trustedForwarder()` -- i.e.
+            // every ERC2771Context consumer got a Critical. The file's own comments below
+            // say those OZ members were deliberately NOT flagged; keeping the substring
+            // reintroduced them. Anchor on the contract NAME only.
+            r"\bMinimalForwarder(?:Upgradeable)?\b",
             "CRITICAL: MinimalForwarder Pattern (KiloEx $7.4M)".to_string(),
             "MinimalForwarder detected - exact pattern from KiloEx $7.4M exploit".to_string(),
             "Verify execute() validates signatures against provided data, check trustedForwarder list".to_string(),
@@ -2693,26 +2782,34 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         // UNCHECKED MATH OPERATIONS (Cetus $223M style)
         // ===========================================
 
-        // Custom overflow check implementation
-        VulnerabilityRule::new(
-            VulnerabilityCategory::UncheckedMathOperation,
-            VulnerabilitySeverity::Critical,
-            r"function\s+\w*(checked|safe)\w*(Mul|Add|Sub|Div|Shl|Shr)\w*\(",
-            "Custom Safe Math Implementation (Cetus Pattern)".to_string(),
-            "Custom overflow checks detected - Cetus $223M exploit used flawed checked_shlw".to_string(),
-            "Prefer OpenZeppelin SafeMath or Solidity 0.8+ built-in checks over custom implementations".to_string(),
-            false,
-        ).unwrap(),
-
-        // Bit shift operations with variable shift amount (potential overflow)
-        // Only flag variable-amount shifts; constant shifts like << 1 are safe and common
+        // Custom overflow check implementation.
+        // Narrowed to SHIFT helpers: a hand-rolled `safeAdd`/`safeMul` is ordinary
+        // pre-0.8 SafeMath, not a vulnerability, and reporting Critical on it flagged every
+        // legacy token. The Cetus $223M bug was specifically a flawed checked *shift*
+        // (`checked_shlw`), where truncation is silent even under 0.8 checked arithmetic.
         VulnerabilityRule::new(
             VulnerabilityCategory::UncheckedMathOperation,
             VulnerabilitySeverity::High,
-            r"<<\s*[a-zA-Z_]\w*|>>\s*[a-zA-Z_]\w*",
-            "Variable Bit Shift Operation (Cetus Pattern)".to_string(),
-            "Bit shifts with variable amounts don't revert on overflow in Solidity".to_string(),
-            "Validate shift amount < 256, check for overflow BEFORE shift operation".to_string(),
+            r"function\s+\w*(?:checked|safe)_?(?:Shl|Shr|shl|shr)\w*\s*\(",
+            "Custom Safe Shift Implementation (Cetus Pattern)".to_string(),
+            "Hand-rolled checked shift helper - the Cetus $223M exploit used a flawed `checked_shlw` whose overflow guard was off by one bit".to_string(),
+            "Prefer well-audited fixed-point libraries; assert the shift amount and verify the result can be shifted back without loss".to_string(),
+            false,
+        ).unwrap(),
+
+        // Left shift with a variable shift amount.
+        //
+        // `>>` was removed: a right shift discards low bits and CANNOT overflow, so the
+        // rule's own description was false for half of what it matched. The shift amount
+        // must also start lowercase -- `<< SHIFT_BITS` / `<< RESOLUTION` are compile-time
+        // constants, which the audited author has already bounded.
+        VulnerabilityRule::new(
+            VulnerabilityCategory::UncheckedMathOperation,
+            VulnerabilitySeverity::High,
+            r"<<\s*[a-z]\w*",
+            "Variable Left Shift Operation (Cetus Pattern)".to_string(),
+            "`x << n` with a runtime shift amount truncates silently -- checked arithmetic does not cover shifts, so high bits are discarded without reverting".to_string(),
+            "Validate the shift amount (< 256) and verify `(x << n) >> n == x` before relying on the result".to_string(),
             false,
         )
         .unwrap(),
@@ -2721,7 +2818,8 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         VulnerabilityRule::new(
             VulnerabilityCategory::UncheckedMathOperation,
             VulnerabilitySeverity::Critical,
-            r"unchecked\s*\{[^}]*((<<|>>)\s*[a-zA-Z_]|\*\*|\bsqrt\s*\(|\bexp\s*\()",
+            // `>>` dropped here too: it cannot overflow.
+            r"unchecked\s*\{[^}]*(<<\s*[a-z]|\*\*|\bsqrt\s*\(|\bexp\s*\()",
             "Unchecked Complex Math Operation".to_string(),
             "Complex math in unchecked block - bit shifts and exponents don't revert on overflow"
                 .to_string(),
@@ -2735,7 +2833,11 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         VulnerabilityRule::new(
             VulnerabilityCategory::UncheckedMathOperation,
             VulnerabilitySeverity::Critical,
-            r"liquidity\s*=.*sqrt|deltaLiquidity|getLiquidity.*<<",
+            // The bare `deltaLiquidity` alternative made the mere PRESENCE of that
+            // identifier a Critical (and it is also matched by the advanced analyzer's
+            // Cetus rule, so one line produced two findings). Only the two shapes that
+            // actually carry the bug -- sqrt-based and shift-based liquidity math -- remain.
+            r"liquidity\s*=[^;]*\bsqrt\s*\(|deltaLiquidity\s*=[^;]*(?:<<|\bsqrt\s*\()|getLiquidity[^;]*<<",
             "AMM Liquidity Calculation (Cetus Pattern)".to_string(),
             "Liquidity calculation with sqrt/shifts - exact pattern from Cetus $223M exploit".to_string(),
             "Validate inputs before calculation, add bounds checking, use well-audited math libraries".to_string(),
@@ -2771,18 +2873,9 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         )
         .unwrap(),
 
-        // Quorum not checked
-        VulnerabilityRule::new(
-            VulnerabilityCategory::GovernanceAttack,
-            VulnerabilitySeverity::Medium,
-            r"function\s+execute.*proposal|function\s+queue.*proposal",
-            "Governance Proposal Execution".to_string(),
-            "Proposal execution detected - verify quorum and vote threshold are checked"
-                .to_string(),
-            "Add require(quorumReached(proposalId) && voteSucceeded(proposalId))".to_string(),
-            false,
-        )
-        .unwrap(),
+        // REMOVED (duplicate + presence-only): "Governance Proposal Execution" matched
+        // `function execute…proposal`, the same line as "Governance Execution Without
+        // Timelock" above, and said only "verify quorum is checked" without looking for one.
 
         // ===========================================
         // LIQUIDITY MANIPULATION PATTERNS
@@ -2855,33 +2948,15 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
             false,
         ).unwrap(),
 
-        // LayerZero/Wormhole/Axelar integration
-        VulnerabilityRule::new(
-            VulnerabilityCategory::BridgeVulnerability,
-            VulnerabilitySeverity::High,
-            r"lzReceive|_nonblockingLzReceive|receiveWormholeMessages|_execute.*axelar",
-            "Cross-Chain Protocol Integration".to_string(),
-            "Cross-chain protocol integration detected - verify proper source validation"
-                .to_string(),
-            "Validate srcChainId, srcAddress against trusted remotes, implement replay protection"
-                .to_string(),
-            false,
-        )
-        .unwrap(),
+        // REMOVED (presence-only High): "Cross-Chain Protocol Integration" reported High for
+        // the mere appearance of `lzReceive` / `receiveWormholeMessages`, i.e. for using a
+        // bridge at all, and said "verify proper source validation" without looking for one.
+        // The LayerZero / CCIP / Wormhole detectors in advanced_analysis.rs do check the
+        // endpoint and peer validation and report the actual gap.
 
-        // Bridge relayer trust
-        VulnerabilityRule::new(
-            VulnerabilityCategory::BridgeVulnerability,
-            VulnerabilitySeverity::High,
-            r"mapping.*relayer|onlyRelayer|trustedRelayer",
-            "Bridge Relayer Trust Pattern".to_string(),
-            "Trusted relayer pattern - single relayer compromise breaks bridge security"
-                .to_string(),
-            "Implement multi-relayer consensus, fraud proofs, or optimistic verification"
-                .to_string(),
-            false,
-        )
-        .unwrap(),
+        // REMOVED (presence-only High): "Bridge Relayer Trust Pattern" reported High for the
+        // words `onlyRelayer` / `trustedRelayer` -- i.e. for HAVING relayer access control.
+        // A permissioned relayer is a design choice, not a vulnerability.
 
         // ===========================================
         // ENHANCED ACCESS CONTROL (OWASP #1 - $953M)
@@ -2915,17 +2990,12 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         )
         .unwrap(),
 
-        // tx.origin for authentication
-        VulnerabilityRule::new(
-            VulnerabilityCategory::AccessControl,
-            VulnerabilitySeverity::Critical,
-            r"require\s*\(\s*tx\.origin\s*==|if\s*\(\s*tx\.origin\s*==",
-            "tx.origin Authentication (Phishing Risk)".to_string(),
-            "Using tx.origin for authentication enables phishing attacks".to_string(),
-            "Use msg.sender instead of tx.origin for all authentication checks".to_string(),
-            false,
-        )
-        .unwrap(),
+        // REMOVED (duplicate): `require(tx.origin == owner)` produced three findings -- this
+        // AccessControl/Critical rule, the version-specific "tx.origin Authentication"
+        // AccessControl/High rule, and the TxOriginAuth detector in advanced_analysis.rs.
+        // The detector is the precise one (SWC-115 category, handles `assert`/`!=`, and
+        // excludes the `tx.origin == msg.sender` EOA check, which is a different issue), so
+        // it is the single producer now and carries this title.
 
         // Missing two-step ownership transfer
         VulnerabilityRule::new(
@@ -2952,7 +3022,18 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
             // Top-level `|` made the second branch stand alone, matching any
             // `.balance == x` anywhere and rendering the first branch dead. Also
             // `[^)]*` could not reach past the `)` of `address(this).balance`.
-            r"(?:require|assert|if|while)\s*\([^;{}]*\.balance\s*==\s*\w+",
+            //
+            // Restricting the comparison to `require|assert|if|while(` then went too far.
+            // The two duplicate IncorrectEquality rules deleted above (see the comment by
+            // "State Variable Shadowing") also covered the bare forms
+            // `bool settled = address(this).balance == expectedTotal;` and
+            // `return address(this).balance == target;`, which are the same
+            // selfdestruct-forced-ETH bypass and were left reported by nothing. The second
+            // branch adds them: after a `return` or an assignment `=`, with no further `=`
+            // before the `.balance` so a comparison already covered by the first branch is
+            // not a separate start. Both branches live in ONE rule, so a line matching both
+            // is still reported once.
+            r"(?:require|assert|if|while)\s*\([^;{}]*\.balance\s*==\s*\w+|(?:\breturn\b|=)\s*[^;{}=]*\.balance\s*==\s*\w+",
             "Strict Balance Equality Check (SWC-132)".to_string(),
             "Using strict equality (==) for balance checks can be bypassed via selfdestruct"
                 .to_string(),
@@ -2961,19 +3042,9 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         )
         .unwrap(),
 
-        // Misleading Data Location - Table I from paper
-        // Incorrect storage/memory type can lead to data corruption
-        VulnerabilityRule::new(
-            VulnerabilityCategory::MisleadingDataLocation,
-            VulnerabilitySeverity::High,
-            r"function\s+\w+\([^)]*\w+\[\]\s+storage\s+\w+[^)]*\)\s+(external|public)",
-            "Storage Parameter in External Function".to_string(),
-            "External/public functions cannot use storage parameters - data location mismatch"
-                .to_string(),
-            "Use memory or calldata for external function array parameters".to_string(),
-            false,
-        )
-        .unwrap(),
+        // REMOVED (dead pattern): "Storage Parameter in External Function" -- its own
+        // description says external/public functions CANNOT take storage parameters. That is
+        // a compile error, so no scannable file can contain the pattern.
 
         VulnerabilityRule::new(
             VulnerabilityCategory::MisleadingDataLocation,
@@ -3003,47 +3074,41 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         // tokensReceived/tokensToSend hooks enable reentrancy
         VulnerabilityRule::new(
             VulnerabilityCategory::ERC777CallbackReentrancy,
-            VulnerabilitySeverity::Critical,
-            r"IERC777|ERC777|tokensReceived|tokensToSend|ERC777TokensSender|ERC777TokensRecipient",
-            "ERC-777 Token Integration (dForce Attack Pattern)".to_string(),
-            "ERC-777 tokens have callback hooks that can enable reentrancy attacks ($24M dForce exploit)".to_string(),
-            "Use ReentrancyGuard on all ERC-777 interactions, follow checks-effects-interactions".to_string(),
+            VulnerabilitySeverity::High,
+            // Was `IERC777|ERC777|tokensReceived|...` -- an import line or an interface name
+            // anywhere in the file produced a Critical. Only IMPLEMENTING one of the hooks
+            // gives an attacker a re-entry point into this contract, so require the
+            // declaration.
+            r"function\s+(?:tokensReceived|tokensToSend)\s*\(",
+            "ERC-777 Callback Hook Implemented (dForce Attack Pattern)".to_string(),
+            "This contract implements an ERC-777 transfer hook, which a token contract calls MID-transfer - the $24M dForce exploit re-entered through exactly this callback".to_string(),
+            "Add ReentrancyGuard to the hook and to every function that moves ERC-777 balances, and complete all state updates before the transfer".to_string(),
             false,
         ).unwrap(),
 
-        // DepositFor Reentrancy (Grim Finance $30M attack) - Section IV.3 of paper
-        // depositFor pattern with callbacks before state update
-        VulnerabilityRule::new(
-            VulnerabilityCategory::DepositForReentrancy,
-            VulnerabilitySeverity::Critical,
-            r"function\s+depositFor\s*\([^)]*address\s+\w+[^)]*\)\s+(external|public)",
-            "DepositFor Pattern (Grim Finance Attack)".to_string(),
-            "depositFor functions can be exploited via callback reentrancy ($30M Grim Finance exploit)".to_string(),
-            "Add ReentrancyGuard, validate input address, update state before external calls".to_string(),
-            false,
-        ).unwrap(),
-
+        // DepositFor Reentrancy (Grim Finance $30M attack) - Section IV.3 of paper.
+        //
+        // The two previous rules were presence-only: `function depositFor(address ..)` (OZ
+        // ERC20Wrapper's canonical signature) and `function deposit(.. address receiver ..)`
+        // (every ERC-4626 vault) were reported Critical/High. Grim Finance's actual bug was
+        // a deposit entry point that takes the TOKEN/VAULT to pull from as a parameter: the
+        // attacker passes a contract of their own, so `transferFrom` hands them control
+        // before the share accounting is finished. Require that shape.
         VulnerabilityRule::new(
             VulnerabilityCategory::DepositForReentrancy,
             VulnerabilitySeverity::High,
-            r"function\s+deposit\s*\([^)]*address\s+(to|recipient|receiver|beneficiary)\w*[^)]*\)",
-            "Deposit Function with Recipient Address".to_string(),
-            "Deposit function with external recipient can be exploited via callback if recipient is contract".to_string(),
-            "Add nonReentrant modifier and validate recipient address".to_string(),
+            r"function\s+\w*(?:deposit|Deposit)\w*\s*\([^)]*\b(?:address|IERC20|IERC4626|IVault)\s+\w*(?:token|Token|vault|Vault|strategy|Strategy|pool|Pool)\w*\b[^)]*\)\s*(?:external|public)",
+            "Caller-Supplied Token in Deposit (Grim Finance Attack)".to_string(),
+            "The deposit entry point takes the token/vault to pull funds from as a parameter, so a caller can supply a contract they control and re-enter during transferFrom ($30M Grim Finance exploit)".to_string(),
+            "Pull only from a fixed, immutable asset address (or an owner-curated allowlist), and add nonReentrant".to_string(),
             false,
         ).unwrap(),
 
-        // Double Claiming Attack (Popsicle Finance $25M) - Section IV.5 of paper
-        // Only flag external/public claim functions (not internal helpers)
-        VulnerabilityRule::new(
-            VulnerabilityCategory::DoubleClaiming,
-            VulnerabilitySeverity::High,
-            r"function\s+\w*(claim|harvest|getReward|collectFees)\w*\s*\([^)]*\)\s+(external|public)",
-            "Reward Claiming Function (Popsicle Finance Pattern)".to_string(),
-            "Reward claiming without transfer lockout can enable double-claiming attacks ($25M Popsicle Finance)".to_string(),
-            "Track claimed amounts per address, use claimable mapping that resets on transfer".to_string(),
-            false,
-        ).unwrap(),
+        // REMOVED (presence-only High): "Reward Claiming Function (Popsicle Finance Pattern)"
+        // fired on every external `claim`/`harvest`/`getReward`/`collectFees` -- having a
+        // claim function is not a finding. The double-claim shape (reward math over a LIVE
+        // balance, which a transfer between claims inflates) is the rule just below, and
+        // detect_double_claiming() in advanced_analysis.rs checks the claimed-amount tracking.
 
         VulnerabilityRule::new(
             VulnerabilityCategory::DoubleClaiming,
@@ -3120,7 +3185,10 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
             r"isContract\s*\(\s*(?:msg\.sender|tx\.origin)\s*\)|(?:msg\.sender|tx\.origin)\.code\.length\s*(==|>)\s*0|extcodesize\s*\(\s*(?:caller\(\)|msg\.sender|tx\.origin)\s*\)",
             "Contract Check Bypassable During Construction".to_string(),
             "isContract()/extcodesize returns 0 during constructor execution - attacker contracts can bypass this check".to_string(),
-            "Do not rely on isContract() for security. Use msg.sender == tx.origin for EOA checks or implement whitelisting".to_string(),
+            // `msg.sender == tx.origin` is NOT recommended here: since EIP-7702 an EOA can
+            // carry delegated code, so the comparison no longer proves "not a contract",
+            // and 41S-062 flags that very idiom. Recommend an allowlist instead.
+            "Do not rely on isContract()/extcodesize for security -- it returns 0 while the caller is still in its constructor, and since EIP-7702 `msg.sender == tx.origin` does not prove the caller has no code either. Use an explicit allowlist, or drop the EOA requirement.".to_string(),
             false,
         ).unwrap(),
 
@@ -3204,7 +3272,10 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         VulnerabilityRule::new(
             VulnerabilityCategory::MissingSwapDeadline,
             VulnerabilitySeverity::Medium,
-            r"function\s+\w*(?:swap|Swap)\w*\s*\([^)]*\)\s*(?:external|public)",
+            // A trade moves an AMOUNT: require a numeric/array parameter so Gnosis Safe's
+            // `swapOwner(address prev, address old, address new)` -- an owner rotation, not a
+            // trade -- stops drawing a swap finding.
+            r"function\s+\w*(?:swap|Swap)\w*\s*\([^)]*\b(?:uint\d*|int\d*|address\[\]|uint\d*\[\])\s[^)]*\)\s*(?:external|public)",
             "Missing Deadline Parameter in Swap Function".to_string(),
             "Swap functions without a deadline parameter allow transactions to sit in the mempool indefinitely and be executed at an unfavorable time.".to_string(),
             "Add a `uint256 deadline` parameter and validate with `require(block.timestamp <= deadline)`.".to_string(),
@@ -3253,7 +3324,10 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         VulnerabilityRule::new(
             VulnerabilityCategory::MissingEvents,
             VulnerabilitySeverity::Low,
-            r"function\s+(set|update|change|modify)\w+\s*\([^)]*\)\s+(?:external|public)",
+            // `set\w+` matched the English words `settle`, `settlement`, `setoff` -- the same
+            // trap the access-control rule documents. Require a mixedCase/`_`/digit boundary
+            // after `set` (or the `setup` prefix), as that rule does.
+            r"function\s+(set(?:up\w*|[A-Z_0-9]\w*)|(?:update|change|modify)\w+)\s*\([^)]*\)\s+(?:external|public)",
             "Missing Event Emission on State Change".to_string(),
             "State-changing function may not emit an event, making off-chain monitoring and auditing difficult.".to_string(),
             "Emit an event at the end of every state-changing function for transparency and monitoring.".to_string(),
@@ -3276,16 +3350,16 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
             true,
         ).unwrap(),
 
-        // 41S-079: EIP-1271 isValidSignature without replay/nonce
-        VulnerabilityRule::new(
-            VulnerabilityCategory::EIP1271SignatureReplay,
-            VulnerabilitySeverity::High,
-            r"function\s+isValidSignature\s*\([^)]*bytes(?:32)?[^)]*,\s*bytes[^)]*\)\s+(?:external|public)\s+view",
-            "EIP-1271 Signature Without Nonce Tracking".to_string(),
-            "Smart-wallet isValidSignature returning MAGICVALUE without nonce or used-hash tracking allows the same signature to authorize repeat actions across protocols.".to_string(),
-            "Track consumed signature hashes (mapping(bytes32 => bool)) and require deadlines. Bind sigs to chainId+verifyingContract via EIP-712.".to_string(),
-            false,
-        ).unwrap(),
+        // REMOVED 41S-079 (advice is impossible to follow): "EIP-1271 Signature Without
+        // Nonce Tracking" matched every conforming `isValidSignature(bytes32, bytes)
+        // external view` -- the signature EIP-1271 MANDATES -- and then told the author to
+        // write a `mapping(bytes32 => bool)` of consumed hashes inside it. A `view` function
+        // cannot write storage, so no implementation could ever satisfy the rule, and the
+        // pattern's `view` requirement meant it only ever matched spec-compliant wallets.
+        // Replay protection for EIP-1271 belongs to the CONSUMER of the signature (mark the
+        // hash used before acting on it); that is what the SignatureReplay rules cover.
+        // NOTE: the `EIP1271SignatureReplay` category variant is kept -- cvss.rs,
+        // attack_path.rs and exploit_db.rs still match on it.
 
         // 41S-080: Permit2 with unlimited (type(uint).max / max uint160) approval
         // Use a wider span; the call site may include nested address(this), commas, etc.
@@ -3351,11 +3425,18 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         // When a contract clears both a persistent and a transient variable of the same
         // type via the IR pipeline, the shared Yul clearing helper collides and the
         // compiler emits the wrong opcode (sstore<->tstore swap). Solidity blog 2026-02-18.
-        // Heuristic: affected pragma range + any `transient` state variable declaration.
+        // Heuristic: a `transient` state variable declaration, which by itself pins the
+        // compiler to >= 0.8.28 (the release that introduced the keyword). The rule used to
+        // require the PRAGMA TEXT to spell out 0.8.28-0.8.33, so the common `^0.8.24` /
+        // `>=0.8.20` floating pragma -- which resolves to an affected compiler as soon as the
+        // file uses `transient` at all -- was missed. Either the pragma names an affected
+        // version, or the file uses `transient` under a floating/lower bound (in which case
+        // the resolved compiler is >= 0.8.28 and inside the affected range unless the author
+        // pinned >= 0.8.34).
         VulnerabilityRule::new(
             VulnerabilityCategory::TransientStorageCompilerBug,
             VulnerabilitySeverity::High,
-            r"pragma\s+solidity\s*[^;]*0\.8\.(?:2[89]|3[0-3])\b[^;]*;[\s\S]*?\btransient\s+\w+\s*;",
+            r"(?:pragma\s+solidity\s*[^;]*0\.8\.(?:2[89]|3[0-3])\b[^;]*;|pragma\s+solidity\s*(?:\^|>=)\s*0\.8\.(?:[0-9]|[12][0-9]|3[0-3])\b[^;]*;)[\s\S]*?\btransient\s+\w+\s*;",
             "Transient Storage Clearing Bug (solc 0.8.28-0.8.33)".to_string(),
             "Compilers 0.8.28-0.8.33 with the IR pipeline emit the wrong opcode (sstore instead of tstore, or vice versa) when a persistent and a transient variable of the same type are both cleared - the generated Yul clearing helpers share a name and one overwrites the other. State can silently corrupt or transient locks can persist.".to_string(),
             "Upgrade to solc >= 0.8.34 (fixed release), or avoid clearing persistent and transient variables of the same type in one contract. Verify with the Solidity 2026-02-18 security advisory.".to_string(),
@@ -3372,16 +3453,21 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         VulnerabilityRule::new(
             VulnerabilityCategory::EIP7702DelegateStorageCollision,
             VulnerabilitySeverity::High,
-            // The two branches are DELIBERATELY asymmetric, and the grouping below makes
-            // that explicit so the precedence is not misread as a bug:
-            //   1. `require(msg.sender == address(this)` -- a complete self-execution guard.
-            //      Self-sufficient: the idiom alone is the finding (see the description),
-            //      and the ERC-7201 context filter in scanner.rs is what suppresses it.
+            // `require(msg.sender == address(this))` ALONE is not a 7702 delegate: it is also
+            // the ordinary "only this contract may call me" guard used by governors,
+            // timelocks and internal-dispatch helpers, and matching it on its own made
+            // 41S-086 fire on every one of them. What identifies a delegate is that the
+            // self-auth guard protects a generic DISPATCH entry point (`execute`,
+            // `executeBatch`, ...) which then runs arbitrary calldata in the account's own
+            // storage context. Require both, with the guard inside that function's body.
+            //
+            // The two spellings of the guard remain asymmetric on purpose:
+            //   1. `require(msg.sender == address(this)` -- a complete authorisation check;
             //   2. the bare comparison in any other spelling (`if (...)`, `assert(...)`),
-            //      which needs a nearby `revert` to show it is an authorisation check.
-            // Do NOT hoist the `revert` clause out onto branch 1: that silences 41S-086 on
-            // the canonical delegate shape (test_contracts/test_2026_midyear_exploits.sol).
-            r"(?:require\s*\(\s*msg\.sender\s*==\s*address\s*\(\s*this\s*\))|(?:msg\.sender\s*==\s*address\s*\(\s*this\s*\)\s*(?:,|\))[\s\S]{0,600}?revert)",
+            //      which needs a nearby `revert` to show it IS an authorisation check.
+            // The ERC-7201 context filter in scanner.rs suppresses the finding when the
+            // contract uses namespaced storage.
+            r"function\s+\w*(?:execute|Execute|dispatch|Dispatch)\w*\s*\([^)]*\)[^{;]*\{[\s\S]{0,400}?(?:require\s*\(\s*msg\.sender\s*==\s*address\s*\(\s*this\s*\)|msg\.sender\s*==\s*address\s*\(\s*this\s*\)\s*(?:,|\))[\s\S]{0,300}?revert)",
             "EIP-7702 Delegate Uses Raw Storage Slots".to_string(),
             "This contract authenticates via msg.sender == address(this), the EIP-7702 delegate self-execution idiom. Delegates execute in the EOA's own storage; when the EOA re-delegates to another implementation with a different layout, slot-0 state (owners, nonces, guards) is reinterpreted by the new code - a storage collision that can brick or hijack the account.".to_string(),
             "Use ERC-7201 namespaced storage (@custom:storage-location erc7201:...) for all delegate state so independent implementations cannot collide. Include a storage-version marker and validate it on initialization.".to_string(),
@@ -3389,14 +3475,14 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         ).unwrap(),
 
         // 41S-087: LayerZero V2 OApp secured by a single required DVN.
-        // Kelp DAO lost $293M (April 2026) when its 1-of-1 verifier was isolated via DDoS
+        // Kelp DAO lost $293M (November 2025) when its 1-of-1 verifier was isolated via DDoS
         // and fed forged cross-chain messages. Flag explicit single-DVN configurations.
         VulnerabilityRule::new(
             VulnerabilityCategory::LayerZeroSingleDVN,
             VulnerabilitySeverity::High,
             r"(?i)requiredDVNs?\s*=\s*new\s+address\[\]\(\s*1\s*\)|requiredDVNCount\s*=\s*1\b|confirmations?\s*:\s*1\s*,\s*requiredDVN",
             "LayerZero Single Required DVN".to_string(),
-            "The OApp security stack requires only one DVN to verify cross-chain messages. A single verifier is a single point of failure: Kelp DAO's 1-of-1 DVN was isolated with DDoS and fed forged messages, authorizing a $293M mint (April 2026).".to_string(),
+            "The OApp security stack requires only one DVN to verify cross-chain messages. A single verifier is a single point of failure: Kelp DAO's 1-of-1 DVN was isolated with DDoS and fed forged messages, authorizing a $293M mint (November 2025).".to_string(),
             "Require at least 2 independent DVNs (requiredDVNs) plus optional DVNs with a threshold. Prefer DVNs operated by unrelated infrastructure providers and monitor DVN liveness.".to_string(),
             false,
         ).unwrap(),
@@ -3693,6 +3779,13 @@ impl VulnerabilityCategory {
             VulnerabilityCategory::ERC7201NamespaceMismatch => "ERC-7201 Namespace Slot Mismatch",
             VulnerabilityCategory::TransientStateNotCleared => "Transient State Not Cleared",
             VulnerabilityCategory::EIP7825GasCapExceeded => "EIP-7825 Transaction Gas Cap Exceeded",
+            VulnerabilityCategory::OneWayRegistryFlag => "Allowlist Entry Can Never Be Removed",
+            VulnerabilityCategory::DerivedFieldFormulaDrift => {
+                "Inconsistent Derived-Field Recalculation"
+            }
+            VulnerabilityCategory::SettlementUsesLiveParameter => {
+                "Fee Read at Settlement Instead of Fixed at Creation"
+            }
         }
     }
 }
@@ -3702,7 +3795,9 @@ impl VulnerabilityCategory {
 /// additional known compiler bug checks, and cross-version attack patterns are added.
 pub fn create_version_specific_rules(version: &CompilerVersion) -> Vec<VulnerabilityRule> {
     // Same rules, same order; the regexes are compiled on several threads at once.
-    deferred_compile::build_rules(|| build_version_specific_rules(version))
+    let mut rules = deferred_compile::build_rules(|| build_version_specific_rules(version));
+    stamp_catalogue_ids(&mut rules, RuleGate::Version(version.clone()));
+    rules
 }
 
 /// Rule definitions for [`create_version_specific_rules`].
@@ -3819,10 +3914,19 @@ fn build_version_specific_rules(version: &CompilerVersion) -> Vec<VulnerabilityR
         .unwrap(),
     );
 
-    // Precision loss in division
+    // Precision loss in division.
+    //
+    // Category was ArithmeticIssues, which made this rule invisible on every 0.8+ file:
+    // the ArithmeticIssues context filter treats any title that is not "Unchecked
+    // Arithmetic"/"Fee-on-Transfer" as an overflow claim and drops it once the compiler
+    // checks overflow. Integer TRUNCATION is not overflow -- `a / b * c` loses the
+    // remainder on 0.8.30 exactly as it did on 0.4.24 -- so the rule was silent on the
+    // 847 of 874 pragmas in this repo that are 0.8+. Same defect, and same fix, as
+    // "Compounded Division Truncation" below: PrecisionLoss is the category that carries
+    // the other integer-division rules and dedups into the same math group.
     rules.push(
         VulnerabilityRule::new(
-            VulnerabilityCategory::ArithmeticIssues,
+            VulnerabilityCategory::PrecisionLoss,
             VulnerabilitySeverity::Medium,
             r"(\w+)\s*/\s*(\d+)\s*\*\s*(\d+)",
             "Precision Loss in Division".to_string(),
@@ -3833,19 +3937,11 @@ fn build_version_specific_rules(version: &CompilerVersion) -> Vec<VulnerabilityR
         .unwrap(),
     );
 
-    // Percentage calculation issues
-    rules.push(
-        VulnerabilityRule::new(
-            VulnerabilityCategory::ArithmeticIssues,
-            VulnerabilitySeverity::Medium,
-            r"\*\s*(\d+)\s*/\s*100\b",
-            "Percentage Calculation Precision Loss".to_string(),
-            "Integer division in percentage calculation loses precision".to_string(),
-            "Use basis points (10000) instead of percentages for better precision".to_string(),
-            false,
-        )
-        .unwrap(),
-    );
+    // REMOVED (flagged the CORRECT idiom): "Percentage Calculation Precision Loss" matched
+    // `* n / 100`, i.e. multiply-then-divide -- exactly the ordering the neighbouring
+    // "Precision Loss in Division" rule tells the author to use. Basis points buy resolution,
+    // they do not remove integer truncation, so there was nothing to fix and nothing to
+    // report.
 
     // Version-specific constructor patterns
     if version == &CompilerVersion::V04 {
@@ -3863,19 +3959,10 @@ fn build_version_specific_rules(version: &CompilerVersion) -> Vec<VulnerabilityR
         );
     }
 
-    // tx.origin authentication (all versions but especially problematic in older versions)
-    rules.push(
-        VulnerabilityRule::new(
-            VulnerabilityCategory::AccessControl,
-            VulnerabilitySeverity::High,
-            r"require\s*\(\s*tx\.origin\s*==",
-            "tx.origin Authentication".to_string(),
-            "Using tx.origin for authentication is vulnerable to phishing attacks".to_string(),
-            "Use msg.sender instead of tx.origin for authentication".to_string(),
-            false,
-        )
-        .unwrap(),
-    );
+    // REMOVED (duplicate): the third producer for `require(tx.origin == owner)`. See the
+    // note in build_vulnerability_rules -- detect_tx_origin_auth() in advanced_analysis.rs is
+    // the single producer (SWC-115 category, handles `assert`/`if`/`!=`, and excludes the
+    // `tx.origin == msg.sender` EOA check, which is a different, EIP-7702-specific issue).
 
     // Selfdestruct issues (version-specific naming)
     match version {
@@ -4002,10 +4089,18 @@ fn build_version_specific_rules(version: &CompilerVersion) -> Vec<VulnerabilityR
         _ => {}
     }
 
-    // Unsafe type conversions
+    // Unsafe type conversions.
+    //
+    // Same miscategorisation as "Precision Loss in Division" above: an explicit
+    // `uint64(uint256 x)` truncates silently, and 0.8's checked arithmetic does not cover
+    // explicit conversions, so the ArithmeticIssues overflow-claim suppression hid the
+    // rule on every 0.8+ contract. UnsafeDowncast carries its own context filter (SafeCast
+    // in scope, view/pure, literal casts, financial-looking operand only), which is the
+    // filtering this rule actually wants, and it is a separate dedup group from the math
+    // findings so a truncating cast and a wrapping addition on one line stay distinct.
     rules.push(
         VulnerabilityRule::new(
-            VulnerabilityCategory::ArithmeticIssues,
+            VulnerabilityCategory::UnsafeDowncast,
             VulnerabilitySeverity::High,
             r"uint64\s*\([^)]*uint256",
             "Unsafe Type Downcast".to_string(),
@@ -4031,15 +4126,46 @@ fn build_version_specific_rules(version: &CompilerVersion) -> Vec<VulnerabilityR
         .unwrap(),
     );
 
-    // Rounding errors in calculations
+    // Rounding errors in calculations.
+    // The description claimed "multiple divisions", but the pattern `a * b / c * d` contains
+    // exactly ONE division -- and it is a mul-before-div, the recommended ordering. The real
+    // compounding case is a second division AFTER the first (`a / b * c / d` or `a / b / c`),
+    // where each truncation feeds the next.
+    //
+    // Two further corrections:
+    //   * `\w+/\w+/\w+` with no context also describes a PATH: the bare shape matched
+    //     `import "@openzeppelin/contracts/token/ERC20/IERC20.sol";` at
+    //     `contracts/token/ERC20` (strip_comments blanks comments but keeps string
+    //     literals, so import paths reach the rule). Every path segment is introduced by
+    //     `/`, `"`, `@` or `.`, never by an operator or whitespace, so requiring the first
+    //     operand to follow one of `= ( , + *` or whitespace keeps arithmetic and drops
+    //     paths and URLs. Rust's regex crate has no lookbehind, so that leading character
+    //     is part of the match; only the line number is reported, so the wider span is
+    //     invisible in the output.
+    //
+    //     `-` was in that class and had to come out: a path segment IS introduced by a
+    //     hyphen, so `@openzeppelin/contracts-upgradeable/access/Ownable.sol`,
+    //     `forge-std/interfaces/IERC20.sol` and
+    //     `@redstone-oracles-monorepo/packages/evm-connector/...` all matched at the
+    //     hyphen -- 18 false positives on a single 91-file repository, and the rule fired
+    //     on this repository's own `fix_uups_guarded_hook.sol` import. Moving the rule to
+    //     `PrecisionLoss` removed the 0.8+ suppression that had been hiding them. The only
+    //     arithmetic lost is an UNSPACED subtraction feeding a compound division
+    //     (`a-b/c/d`); the spaced form still matches on the whitespace branch.
+    //   * the category was ArithmeticIssues, whose context filter drops every title that
+    //     does not mention "Unchecked Arithmetic"/"Fee-on-Transfer" on Solidity 0.8+ as an
+    //     overflow claim the compiler already checks. Truncation is not overflow and 0.8
+    //     does not check it, so this rule was silent on exactly the contracts it is for.
+    //     PrecisionLoss is the category that already carries the other integer-division
+    //     rules, and it dedups into the same math group.
     rules.push(
         VulnerabilityRule::new(
-            VulnerabilityCategory::ArithmeticIssues,
+            VulnerabilityCategory::PrecisionLoss,
             VulnerabilitySeverity::Medium,
-            r"(\w+)\s*\*\s*(\w+)\s*/\s*(\w+)\s*\*\s*(\w+)",
-            "Complex Division Chain".to_string(),
-            "Multiple divisions can compound rounding errors".to_string(),
-            "Minimize division operations and consider using fixed-point math libraries"
+            r"[=(,+*\s]\s*\w+\s*/\s*\w+\s*(?:\*\s*\w+\s*)?/\s*\w+",
+            "Compounded Division Truncation".to_string(),
+            "Two divisions in one expression: the first truncation is fed into the second, so the relative error compounds".to_string(),
+            "Reorder so all multiplications happen first, or use a fixed-point library (mulDiv) that keeps the intermediate product at full width"
                 .to_string(),
             false,
         )
@@ -4066,48 +4192,20 @@ fn add_compiler_vulnerabilities(rules: &mut Vec<VulnerabilityRule>, version: &Co
                 false,
             ).unwrap());
 
-            // Function modifier order vulnerability (0.4.x)
-            rules.push(VulnerabilityRule::new(
-                VulnerabilityCategory::AccessControl,
-                VulnerabilitySeverity::Critical,
-                r"function\s+\w+\([^)]*\)\s+public\s+payable",
-                "Function Modifier Order Vulnerability".to_string(),
-                "In Solidity 0.4.x, function modifier order affects visibility and can cause security issues".to_string(),
-                "Carefully check modifier order and upgrade to 0.8.x where order is enforced".to_string(),
-                false,
-            ).unwrap());
-
-            // Constructor with contract name vulnerability
-            rules.push(
-                VulnerabilityRule::new(
-                    VulnerabilityCategory::AccessControl,
-                    VulnerabilitySeverity::Critical,
-                    r"function\s+[A-Z]\w*\s*\([^)]*\)\s*(public|internal|private)?",
-                    "Constructor Naming Vulnerability".to_string(),
-                    "Using contract name as constructor can be exploited if contract is renamed"
-                        .to_string(),
-                    "Use constructor() keyword introduced in 0.4.22 to prevent this vulnerability"
-                        .to_string(),
-                    false,
-                )
-                .unwrap(),
-            );
-
-            // Uninitialized storage pointer (0.4.x)
-            rules.push(
-                VulnerabilityRule::new(
-                    VulnerabilityCategory::StateVariable,
-                    VulnerabilitySeverity::Critical,
-                    r"struct\s+\w+\s+\w+;",
-                    "Uninitialized Storage Pointer".to_string(),
-                    "Uninitialized storage pointers in 0.4.x can overwrite arbitrary storage slots"
-                        .to_string(),
-                    "Always initialize storage pointers or upgrade to 0.5.0+ where this is fixed"
-                        .to_string(),
-                    false,
-                )
-                .unwrap(),
-            );
+            // REMOVED (no such compiler bug): "Function Modifier Order Vulnerability" claimed
+            // that in 0.4.x the ORDER of `public payable` changes visibility. It does not --
+            // visibility and state mutability are independent specifiers in every Solidity
+            // version -- and the pattern reported Critical on every payable function.
+            //
+            // REMOVED (duplicate + unbounded): "Constructor Naming Vulnerability" duplicated
+            // "Constructor as Function Name (0.4.x)" in build_version_specific_rules, and its
+            // visibility group was optional, so `function [A-Z]\w*(...)` reported Critical on
+            // EVERY capitalised function name including library and interface members.
+            //
+            // REMOVED (dead pattern): "Uninitialized Storage Pointer" looked for
+            // `struct Name var;`. A struct variable is declared `Name var;` -- the `struct`
+            // keyword only appears on the type DEFINITION, which is followed by `{`. The
+            // pattern cannot match any compilable source.
         }
 
         CompilerVersion::V05 => {
@@ -4121,20 +4219,12 @@ fn add_compiler_vulnerabilities(rules: &mut Vec<VulnerabilityRule>, version: &Co
                 false,
             ).unwrap());
 
-            // ABI encoder v1 vulnerabilities
-            rules.push(
-                VulnerabilityRule::new(
-                    VulnerabilityCategory::UnsafeExternalCalls,
-                    VulnerabilitySeverity::High,
-                    r"abi\.encode\(|abi\.encodePacked\(",
-                    "ABI Encoder V1 Vulnerabilities".to_string(),
-                    "Solidity 0.5.x uses ABI encoder v1 which has hash collision vulnerabilities"
-                        .to_string(),
-                    "Upgrade to 0.8.0+ which uses ABI encoder v2 by default".to_string(),
-                    false,
-                )
-                .unwrap(),
-            );
+            // REMOVED (false claim about the compiler): "ABI Encoder V1 Vulnerabilities"
+            // reported High for every `abi.encode(` / `abi.encodePacked(` under a 0.5 pragma,
+            // on the premise that encoder v1 "has hash collision vulnerabilities". v1 and v2
+            // encode identically for the types both accept; the ambiguity of `encodePacked`
+            // with adjacent dynamic types is a property of the PACKED encoding in every
+            // version, and is reported by "Hash Collision Attack Risk" instead.
         }
 
         CompilerVersion::V06 => {
@@ -4152,35 +4242,16 @@ fn add_compiler_vulnerabilities(rules: &mut Vec<VulnerabilityRule>, version: &Co
                 .unwrap(),
             );
 
-            // Array bounds check bypass (0.6.x)
-            rules.push(
-                VulnerabilityRule::new(
-                    VulnerabilityCategory::ArithmeticIssues,
-                    VulnerabilitySeverity::Critical,
-                    r"\[\s*\w+\s*\]",
-                    "Array Bounds Check Bypass (0.6.x)".to_string(),
-                    "Solidity 0.6.x has vulnerabilities in array bounds checking".to_string(),
-                    "Upgrade to 0.8.0+ and always validate array indices manually".to_string(),
-                    false,
-                )
-                .unwrap(),
-            );
-
-            // Try-catch with dangerous external calls
-            rules.push(
-                VulnerabilityRule::new(
-                    VulnerabilityCategory::UnsafeExternalCalls,
-                    VulnerabilitySeverity::High,
-                    r"try\s+\w+\.",
-                    "Try-Catch External Call Risk".to_string(),
-                    "try-catch in 0.6.x can mask failures and create security vulnerabilities"
-                        .to_string(),
-                    "Carefully handle try-catch exceptions and validate all external call results"
-                        .to_string(),
-                    false,
-                )
-                .unwrap(),
-            );
+            // REMOVED (no such compiler bug): "Array Bounds Check Bypass (0.6.x)" reported
+            // Critical/100 for the pattern `[ w ]` -- EVERY array or mapping access in the
+            // file -- claiming 0.6.x "has vulnerabilities in array bounds checking". No such
+            // entry exists in the shipped Solidity bug list (data/solidity-bugs.json); index
+            // access has reverted on out-of-bounds since 0.4.x. Real compiler bugs come from
+            // the pinned advisory list via compiler_advisories.rs.
+            //
+            // REMOVED (no such compiler bug): "Try-Catch External Call Risk" reported High on
+            // every `try x.` under a 0.6 pragma. try/catch was INTRODUCED in 0.6.0 as the safe
+            // way to handle a failing external call; using it is not a weakness.
         }
 
         CompilerVersion::V07 => {
@@ -4199,19 +4270,10 @@ fn add_compiler_vulnerabilities(rules: &mut Vec<VulnerabilityRule>, version: &Co
                 .unwrap(),
             );
 
-            // Inline assembly return data size bug (0.7.x)
-            rules.push(
-                VulnerabilityRule::new(
-                    VulnerabilityCategory::UnsafeExternalCalls,
-                    VulnerabilitySeverity::High,
-                    r"assembly\s*\{[^}]*returndatasize",
-                    "Inline Assembly Return Data Bug".to_string(),
-                    "Solidity 0.7.x has bugs with returndatasize in inline assembly".to_string(),
-                    "Avoid using returndatasize in assembly or upgrade to 0.8.4+".to_string(),
-                    true,
-                )
-                .unwrap(),
-            );
+            // REMOVED (no such compiler bug): "Inline Assembly Return Data Bug" claimed 0.7.x
+            // miscompiles `returndatasize` in inline assembly. No such advisory exists;
+            // `returndatasize()` is the standard idiom for bubbling up revert data, and the
+            // rule flagged every correct use of it.
 
             // Free memory pointer corruption (0.7.x)
             rules.push(
@@ -4236,7 +4298,11 @@ fn add_compiler_vulnerabilities(rules: &mut Vec<VulnerabilityRule>, version: &Co
                 VulnerabilityRule::new(
                     VulnerabilityCategory::PragmaIssues,
                     VulnerabilitySeverity::Info,
-                    r"pragma\s+solidity\s+0\.8\.[0-6]\b",
+                    // Was `pragma solidity 0\.8\.[0-6]`, which required an EXACT pin: the far
+                    // more common `^0.8.4` / `>=0.8.0` forms never matched, so the rule was
+                    // silent on precisely the contracts that MAY be compiled with an
+                    // affected version.
+                    r"pragma\s+solidity\s*[\^>=<~\s]*0\.8\.[0-6]\b",
                     "Early 0.8.x Version Vulnerabilities".to_string(),
                     "Early Solidity 0.8.x versions (0.8.0-0.8.6) have known bugs".to_string(),
                     "Upgrade to Solidity 0.8.19+ for the most stable and secure version"
@@ -4251,7 +4317,8 @@ fn add_compiler_vulnerabilities(rules: &mut Vec<VulnerabilityRule>, version: &Co
                 VulnerabilityRule::new(
                     VulnerabilityCategory::PragmaIssues,
                     VulnerabilitySeverity::High,
-                    r"pragma\s+solidity\s+0\.8\.1[3-6]\b",
+                    // Same floating-pragma blindness as the rule above.
+                    r"pragma\s+solidity\s*[\^>=<~\s]*0\.8\.1[3-6]\b",
                     "Optimizer Bug (0.8.13-0.8.16)".to_string(),
                     "Solidity 0.8.13-0.8.16 have optimizer bugs affecting certain code patterns"
                         .to_string(),
@@ -4262,27 +4329,12 @@ fn add_compiler_vulnerabilities(rules: &mut Vec<VulnerabilityRule>, version: &Co
                 .unwrap(),
             );
 
-            // ABI encoder v2 struct bug (0.8.0-0.8.6)
-            rules.push(
-                VulnerabilityRule::new(
-                    VulnerabilityCategory::UnsafeExternalCalls,
-                    VulnerabilitySeverity::Critical,
-                    // `.*struct` under `(?s)` fired on ANY 0.8.0-0.8.6 file containing
-                    // the word `struct` and spanned pragma -> last `struct` in the file,
-                    // i.e. a whole-file Critical annotation in SARIF. The bug only bites
-                    // when a struct crosses an ABI boundary, so require the evidence the
-                    // recommendation already names: an external/public function taking a
-                    // user-defined (capitalised) type in calldata/memory. Only structs
-                    // and struct arrays can carry a data location, so this is precise.
-                    r"pragma\s+solidity\s+0\.8\.[0-6]\b[\s\S]{0,4000}?\bfunction\s+\w+\s*\([^)]*\b[A-Z]\w*(?:\[\])?\s+(?:calldata|memory)\b[^)]*\)[^;{]*\b(?:external|public)\b",
-                    "ABI Encoder Struct Bug (0.8.0-0.8.6)".to_string(),
-                    "Solidity 0.8.0-0.8.6 have critical bugs in ABI encoding of structs"
-                        .to_string(),
-                    "URGENT: Upgrade to 0.8.7+ if using structs in external interfaces".to_string(),
-                    true,
-                )
-                .unwrap(),
-            );
+            // REMOVED (not in the pinned Solidity bug list): "ABI Encoder Struct Bug
+            // (0.8.0-0.8.6)" asserted a Critical ABI-encoding bug for structs in that range.
+            // data/solidity-bugs.json (the upstream bug list this scanner ships) has no such
+            // entry, and compiler_advisories.rs already reports every real advisory for the
+            // resolved version range. Deleted rather than tightened: a bug that does not
+            // exist has no true-positive population.
         }
     }
 
@@ -4293,51 +4345,35 @@ fn add_compiler_vulnerabilities(rules: &mut Vec<VulnerabilityRule>, version: &Co
 /// Add rules for attack patterns that span multiple Solidity versions
 /// (e.g., abi.encodePacked hash collisions, constructor confusion in 0.4.x).
 fn add_cross_version_attacks(rules: &mut Vec<VulnerabilityRule>, version: &CompilerVersion) {
-    // Hash collision attacks (all versions with abi.encodePacked)
-    rules.push(
-        VulnerabilityRule::new(
-            VulnerabilityCategory::UnsafeExternalCalls,
-            VulnerabilitySeverity::Medium,
-            r"(keccak256|sha256)\s*\(\s*abi\.encodePacked\s*\([^)]*,\s*[^)]*\)",
-            "Hash Collision Attack Risk".to_string(),
-            "abi.encodePacked with multiple dynamic types can cause hash collisions when hashed"
-                .to_string(),
-            "Use abi.encode() instead of abi.encodePacked() or add fixed separators".to_string(),
-            false,
-        )
-        .unwrap(),
-    );
+    // MOVED (regex could not express the shape): "Hash Collision Attack Risk".
+    //
+    // A packed encoding is ambiguous only where two ADJACENT DYNAMIC values meet:
+    // `encodePacked("a","bc")` and `encodePacked("ab","c")` produce identical bytes. With
+    // fixed-size operands (`address`, `uint256`, `bytes32`, ...) the field widths are known
+    // and no collision exists -- the canonical EIP-712 digest
+    // `keccak256(abi.encodePacked(bytes2(0x1901), domainSeparator, structHash))` is safe.
+    //
+    // The evidence for "dynamic" lives in the enclosing function's parameter list. As a
+    // `[\s\S]{0,400}?` multiline rule that binding was not enforced -- the two dynamic
+    // parameters and the `abi.encodePacked` were free to come from DIFFERENT functions --
+    // and a multiline finding is reported at the line its match STARTS on, i.e. the
+    // function signature instead of the hash. Both need brace matching and an argument
+    // walk, so the rule now lives in
+    // `AdvancedAnalyzer::detect_packed_hash_collision` (analyze_classic_patterns), which
+    // resolves the packed arguments against that same function's dynamic parameters and
+    // reports on the hash.
 
     // REMOVED: Duplicate and too broad - catches ANY mention of CREATE2 including
     // comments and imports. The specific create2 rule in main rules handles real issues.
 
-    // Front-running attacks
-    rules.push(
-        VulnerabilityRule::new(
-            VulnerabilityCategory::FrontRunning,
-            VulnerabilitySeverity::High,
-            r"block\.timestamp.*==.*now|now.*==.*block\.timestamp",
-            "Front-running Attack Vulnerability".to_string(),
-            "Exact timestamp comparisons enable front-running attacks".to_string(),
-            "Use time ranges instead of exact timestamp matches".to_string(),
-            false,
-        )
-        .unwrap(),
-    );
+    // REMOVED (dead pattern + false premise): "Front-running Attack Vulnerability" matched
+    // `block.timestamp == now`. `now` was an ALIAS for `block.timestamp` until it was removed
+    // in 0.7.0, so the comparison is either a tautology or a compile error -- never real code.
 
-    // MEV attacks
-    rules.push(
-        VulnerabilityRule::new(
-            VulnerabilityCategory::FrontRunning,
-            VulnerabilitySeverity::High,
-            r"function\s+\w*swap\w*\([^)]*\)\s+(external|public)",
-            "MEV Attack Surface".to_string(),
-            "Public swap functions are vulnerable to MEV (sandwich attacks)".to_string(),
-            "Implement MEV protection like commit-reveal or use private mempools".to_string(),
-            false,
-        )
-        .unwrap(),
-    );
+    // REMOVED (presence-only High + duplicate): "MEV Attack Surface" reported High on every
+    // public function whose name contains `swap`. Having a swap entry point is not a finding,
+    // and the same line already draws MissingSwapDeadline, MissingSlippageProtection and the
+    // MEVExploitable sandwich detector, which check for the missing guard instead of the name.
 
     // Storage collision attacks in upgradeable contracts
     rules.push(
@@ -4358,29 +4394,29 @@ fn add_cross_version_attacks(rules: &mut Vec<VulnerabilityRule>, version: &Compi
         .unwrap(),
     );
 
-    // Flash loan attack patterns
-    rules.push(
-        VulnerabilityRule::new(
-            VulnerabilityCategory::UnsafeExternalCalls,
-            VulnerabilitySeverity::Critical,
-            r"function\s+\w*(flash|Flash)\w*\([^)]*\).*external",
-            "Flash Loan Attack Surface".to_string(),
-            "Flash loan functions can be exploited for price manipulation attacks".to_string(),
-            "Implement proper oracle validation and reentrancy protection".to_string(),
-            false,
-        )
-        .unwrap(),
-    );
+    // REMOVED (presence-only Critical + duplicate): "Flash Loan Attack Surface" reported
+    // Critical for any function whose name contains `flash` -- including a lender's own
+    // `flashLoan()`, which is its product. It was the third Critical on a flash-loan callback
+    // declaration; detect_flash_loan_callbacks() in advanced_analysis.rs is the single
+    // producer now.
 
-    // Oracle manipulation attacks
+    // Deprecated Chainlink aggregator API.
+    //
+    // REMOVED from this rule: `.latestRoundData()`. Reporting Critical "vulnerable to price
+    // manipulation" on it was wrong -- a Chainlink feed is an off-chain aggregated median and
+    // is not movable by a flash loan; the real risks are STALENESS and decimals, which
+    // the dedicated "Chainlink Staleness Check Missing" / "Chainlink Decimals Not Checked"
+    // detectors report where they apply. `latestAnswer()` keeps a finding of its own because
+    // it returns the price WITHOUT `updatedAt`/`answeredInRound`, so a consumer cannot check
+    // staleness at all.
     rules.push(
         VulnerabilityRule::new(
             VulnerabilityCategory::UnsafeExternalCalls,
-            VulnerabilitySeverity::Critical,
-            r"\.latestRoundData\(\)|\.latestAnswer\(\)",
-            "Oracle Manipulation Attack Risk".to_string(),
-            "Single oracle calls are vulnerable to price manipulation attacks".to_string(),
-            "Use multiple oracles, time-weighted averages, and validate price changes".to_string(),
+            VulnerabilitySeverity::Medium,
+            r"\.latestAnswer\s*\(\s*\)|\.latestTimestamp\s*\(\s*\)|\.latestRound\s*\(\s*\)",
+            "Deprecated Chainlink Aggregator API".to_string(),
+            "latestAnswer()/latestTimestamp()/latestRound() are the deprecated V2 aggregator calls: they return a price with no round metadata, so the consumer cannot detect a stale or incomplete round".to_string(),
+            "Use latestRoundData() and validate `updatedAt` against a maximum age (and that `answer > 0`) before using the price".to_string(),
             false,
         )
         .unwrap(),

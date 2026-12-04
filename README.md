@@ -5,8 +5,8 @@
 
 <p align="center">
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.85%2B-orange.svg" alt="Rust"></a>
-  <img src="https://img.shields.io/badge/version-0.13.0-blue.svg" alt="Version">
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.87%2B-orange.svg" alt="Rust"></a>
+  <img src="https://img.shields.io/badge/version-0.14.0-blue.svg" alt="Version">
   <img src="https://img.shields.io/badge/offline-100%25-green.svg" alt="Offline">
   <img src="https://img.shields.io/badge/CVSS_3.1-scoring-blueviolet.svg" alt="CVSS 3.1">
 </p>
@@ -109,6 +109,18 @@ across the inheritance chain, which is how proxy/implementation slot collisions 
 An unresolved dependency is never fatal: resolution degrades to the previous single-file
 heuristics.
 
+`--project-analysis` uses the same custom rules, analysis switches, library-trust settings,
+and file-size limit as an ordinary scan. Its project report and exit status reflect those
+settings.
+
+`--watch` rebuilds the analysis state for each rescan, including imported modifiers and
+storage layouts. It watches the enclosing project for source edits, additions, removals,
+and remapping changes, including imported files with nonstandard extensions and dependencies
+excluded from the report. Scanner configuration and baseline changes are reloaded too.
+During a watch session, an invalid policy or unreadable source is reported as an incomplete
+scan; repairing it triggers another scan. Rescans currently analyze the full selected directory.
+Ongoing writes to unrelated files, such as build logs, do not delay a queued source rescan.
+
 ---
 
 ## Optional network features
@@ -122,12 +134,21 @@ Both are strictly opt-in. Nothing is contacted unless you pass the flag.
 # AI review pass: verifies findings and cuts false positives
 41 contracts/ --ai                      # Claude (needs ANTHROPIC_API_KEY)
 41 contracts/ --ai --provider ollama    # local, fully offline
-41 contracts/ --ai --ai-deep            # also hunt business-logic bugs
+41 contracts/ --ai --ai-deep            # also hunt business-logic bugs, one file at a time
+41 contracts/ --ai --ai-deep --ai-scope protocol --ai-rounds 3
+                                        # whole protocol in one prompt: context pass,
+                                        # 3 hunting rounds, then an AI judge (costs more)
 ```
 
 The AI layer is additive: if it fails for any reason, the offline findings are returned
-unchanged. It has a hard spend cap (`--ai-max-cost`, default $1.00), caches verdicts, and
-records every finding it removed. See `docs/AI_REVIEW.md`.
+unchanged. It has a hard spend cap (`--ai-max-cost`, default $1.00; a negative value is
+rejected rather than treated as uncapped), caches verdicts, and records every finding it
+removed — including under `-q`, where AI errors still go to stderr so an INCOMPLETE review
+is never mistaken for a clean one. The verdict cache lives under the user's cache directory
+(normally `~/.cache/41swara`), outside the scanned checkout; disable it with `--no-ai-cache`.
+`--ai-scope protocol` re-sends every scanned file once per round plus a
+context pass and judge calls, so it costs several times a per-file deep pass; the cost estimate
+it prints is a worst case, and the `--ai-max-cost` cap still stops it. See `docs/AI_REVIEW.md`.
 
 ---
 
@@ -144,6 +165,87 @@ scripts/benchmark.sh --update-baseline  # deliberate, reviewed baseline change
 It scans a clean corpus (every finding is a suspected false positive) and a vulnerable
 corpus (a missing finding is a false negative), and fails on regression. See
 `docs/BENCHMARKING.md`.
+
+---
+
+## What's New in v0.14.0
+
+A verified audit of the whole codebase (three read-only tracks: engine, rule catalogue,
+CLI) found 94 defects; this release fixes them. The headline is that the scanner no longer
+hides findings from you.
+
+### The engine no longer suppresses real findings
+
+Every "is this already mitigated?" judgement used to be made by searching the **raw** file,
+comments included, and usually across the **whole** file. That produced silent false
+negatives that were invisible in the output:
+
+| What used to happen | Now |
+| --- | --- |
+| A comment saying "this contract is Tested by CI", or `contract Vault is Testable`, or a commented-out `hardhat/console.sol` import, produced **zero findings** for the file | Test detection is word-boundaried and reads stripped code; a test file loses only Low/Info and 40 points of confidence |
+| A NatSpec mention of `ERC1967`, `_disableInitializers()`, `SafeCast`, `Pausable` or a Governor timelock silenced Critical findings | Mitigations are read from stripped code, scoped to the finding's own contract |
+| Reachability **deleted** findings it could not reach: callees used only from a modifier, multi-line headers, `fallback(bytes calldata)`, abstract bases, bodies over 100 lines, a `}` in a comment, and every library-internal finding | Unreachable costs 25 confidence points and nothing more; modifiers, all fallback/receive forms and abstract/library members are entry points |
+| Any modifier in the file counted as access control, so `validAddr(o)` on `setOwner` hid the Critical, and a no-op `modifier onlyOwner() { _; }` was credited by name | A modifier counts only if its body actually checks the caller |
+| Lookahead windows of 15-30 lines ran into the next function, so a `deposit()` below `withdrawFees()` hid the latter's Critical | Windows stop at the end of the enclosing function |
+| Deduplication merged unrelated bugs, and a contract-level finding could swallow one 15 lines away | Merging requires the same function and an explicit equivalence table |
+
+### Rules that were wrong about Solidity
+
+Sixteen rules were deleted because the thing they assert is not true: a fabricated
+"0.6.x Array Bounds Check Bypass" that flagged **every** array index at Critical, seven
+sibling invented compiler bugs, right-shift "overflow", Chainlink `latestRoundData()` as
+flash-manipulable, advice to track nonces inside a `view` EIP-1271 function, metamorphic
+contracts after EIP-6780, and eight rules whose pattern could never match. Twenty more were
+reshaped (access control no longer flags every `transferFrom`; `require(block.timestamp <=
+deadline)` is no longer "time dependency"; flash-loan callbacks identify the initiator by
+parameter position per standard). Ten clusters that reported the same thing two or three
+times on one line were collapsed.
+
+### Flags that did nothing
+
+`--diff-output` never printed a label; `--show-fixes` was never read; `[[overrides]]` in
+`.41swara.toml` matched rule *titles* that never contain an id, so severity overrides never
+applied; `--fast` silently disabled the false-positive filter and reported **more** than a
+default scan; `--audit`, `--report` and `--project-analysis` always exited 0 and bypassed
+every filter. All fixed.
+
+### Security
+
+The Etherscan API key could reach stderr inside a transport error's URL. The AI verdict
+cache lived in the working directory with attacker-computable keys, so a committed
+`.41swara_ai_cache.json` could mark every finding a false positive and mute the report
+without a single request; it now lives under `~/.cache/41swara`, is ignored unless owned by
+you and not world-writable, and its values are range-checked. `x-api-key` no longer follows
+redirects, a key is never sent over cleartext HTTP to a remote host, a remote
+`--ai-base-url` now counts as off-site, `--fetch-out` refuses to follow symlinks, and
+redaction covers bearer tokens, JWTs, credentialed URLs, PEM blocks and your home path.
+
+### Performance and robustness
+
+A file with many external calls made the CFG emit a finding per (call, write) pair: 26 KB
+took 28 s and 80 KB never finished. It is one finding per call now (1,500 pairs: 4.9 s).
+A non-ASCII character near an import crashed the file's scan silently. Taint findings
+differed between runs. A Critical pragma finding scored CVSS 0.0 and sorted last.
+
+### On the numbers
+
+On OpenZeppelin Contracts 5.4.0, Critical+High on production code drops from 20 to 18.
+Findings inside `mocks/` rise, because mock files are no longer zeroed out — they carry
+35-75 confidence against 85-100 for production code, so `--confidence-threshold 80`
+separates them. Info rises because the per-file compiler-advisory list (the only place
+`SOL-*` ids appear) and the PUSH0 note no longer swallow each other.
+
+### Breaking changes
+
+- `--abi -f json` emits the standard scan envelope instead of a bare array, and exits
+  1/2/3 on findings instead of always 0.
+- Exit code 10 (scan error) now wins over finding codes; `--fetch` failures moved from 2
+  to 10; a bad `--baseline`, `--export-baseline`, exclude glob or SWC id is now 10.
+- `--cache` defaults to `~/.cache/41swara/<key>` instead of a directory inside the scanned
+  tree; `--generate-poc` writes to `./41swara-poc/` instead of `<target>/test/poc/`.
+- Baseline files are v2 (they now carry the file path); v1 files still load.
+- SARIF rule ids for unmapped categories changed from `41S-<Category>` to
+  `category/<slug>`, which no longer collide with the real `41S-0xx` namespace.
 
 ---
 
@@ -190,6 +292,20 @@ its modifiers, body and in-file callees), matches on comment/string-masked sourc
 zero findings on OpenZeppelin 5.4.0. Every rule ships with a vulnerable fixture that fires
 and a safe twin that stays silent.
 
+### Coverage: state-relationship detections (41S-105 .. 41S-107, `src/state_relations.rs`)
+
+Most bugs auditors report are about how several functions treat the same state, not about
+one dangerous line. These rules compare functions against each other. Each one was
+missing from the SecondSwap recall benchmark (`scripts/recall_benchmark.py`).
+
+| ID | Detection | Severity |
+|---|---|---|
+| 41S-105 | Admin allowlist (`mapping(K => bool)` gating a `require`) that is only ever set to `true`: a bad entry can never be withdrawn | Medium |
+| 41S-106 | A derived field (`releaseRate`) recomputed from a strict subset of the inputs another computation of it uses: a forgotten term | Medium |
+| 41S-107 | Settling a timestamped record (a listing) charges a fee read from mutable config now, and the record stores no fee snapshot | Medium |
+
+They add zero findings on OpenZeppelin v5.0.2, solmate v7, solady v0.0.201 and the in-repo corpora.
+
 ### Robustness
 
 - **Deterministic output.** Identical runs used to differ (`HashMap` iteration order); output
@@ -198,8 +314,12 @@ and a safe twin that stays silent.
   Markdown report stamped "v0.8.1"). Machine formats write nothing else: `-f json` / `-f sarif`
   no longer auto-save a Markdown report under `reports/` (only the text format does).
 - One file can no longer take down a scan: analyzer panics are contained per file, reported
-  on stderr and in the JSON `errors[]`, and reflected in the exit code (**0** clean,
-  **1** findings at/above `--fail-on`, **10** scan error).
+  on stderr and in the JSON `errors[]`, and reflected in the exit code (see
+  [Exit codes](#exit-codes)).
+- Every mode derives its exit code the same way. `--audit`, `--report` and
+  `--project-analysis` used to return 0 unconditionally and to bypass `--min-severity`,
+  `--include-swc`/`--exclude-swc`, the baseline and the threat-model suppression; they now
+  apply the same filters and honour `-o`, `-q` and `--fail-on`.
 - Non-UTF-8 bytes, BOMs and lone-CR line endings are decoded instead of dropping the file;
   binaries and UTF-16 are refused with a reason. `files_scanned` now counts every scanned
   file; `files_with_findings`, `files_errored` and `errors[]` are new (additive) JSON fields.
@@ -321,12 +441,14 @@ The `--audit` report now generates:
 41 . -f sarif -o results.sarif        # SARIF for GitHub Code Scanning
 41 . --audit --project "MyDApp"       # Professional audit report
 41 . --fail-on high -q                # Exit 1 if high/critical found (CI)
-41 . -j 8 --fast                      # 8 threads, regex-only (fastest)
+41 . -j 8 --fast                      # 8 threads, regex-only (fastest; FP filter stays on)
 41 . --show-threat-model              # Include STRIDE threat model findings
 41 . --no-fp-filter                   # Disable false positive filtering
 41 . --no-eip-analysis                # Disable EIP-specific checks
 41 . --config rules.toml              # Load custom rules from TOML
-41 . --baseline prev.json             # Diff against previous scan
+41 . --baseline prev.json             # Suppress findings already in the baseline
+41 . --baseline prev.json --diff-output   # Label [NEW]/[KNOWN] and list [RESOLVED]
+41 . --generate-poc --poc-out ../pocs # Foundry PoCs, written outside the scanned tree
 41 --dynamic-list-tools               # Show supported fuzz/symbolic/formal/monitoring tools
 41 . --dynamic-analysis --dynamic-dry-run
 41 . --dynamic-analysis --dynamic-tool echidna,forge-fuzz,halmos
@@ -383,14 +505,24 @@ Service integrations such as Tenderly, Defender, Forta, and Phalcon are reported
 
 ```json
 {
-  "version": "0.13.0",
+  "version": "0.14.0",
   "files_discovered": 319,
   "files_scanned": 319,
   "files_with_findings": 137,
   "files_errored": 0,
   "errors": [],
   "scan_complete": true,
+  "total_vulnerabilities": 412,
+  "min_severity_filter": "Info",
   "results": [{
+    "file": "contracts/Vault.sol",
+    "compiler_info": {
+      "pragma": "pragma solidity ^0.8.20;",
+      "version": "0.8.20",
+      "is_floating": true,
+      "age": "Recent",
+      "known_compiler_advisories": 0
+    },
     "vulnerabilities": [{
       "severity": "Critical",
       "category": "Reentrancy",
@@ -400,7 +532,9 @@ Service integrations such as Tenderly, Defender, Forta, and Phalcon are reported
       "exploit_references": ["The DAO ($60M, 2016-06)", "Curve ($62M, 2023-07)"],
       "attack_path": "1. Attacker deploys malicious contract...",
       "line_number": 15,
-      "confidence": 95
+      "swc_id": {"id": "SWC-107", "title": "Reentrancy", "cwe_id": "CWE-841"},
+      "confidence": "High",
+      "confidence_percent": 95
     }]
   }],
   "dynamic_analysis": {
@@ -416,9 +550,39 @@ Service integrations such as Tenderly, Defender, Forta, and Phalcon are reported
 }
 ```
 
+`compiler_info` is reported per entry in `results[]` (single-file scans also keep it at the
+top level for compatibility). With `--diff-output` a `diff` object reports `new`, `known`
+and `resolved`.
+
+> **Breaking change in 0.14.0 — `--abi -f json`.** ABI scans now emit the same envelope as
+> a source scan (`version`, `files_scanned`, `scan_complete`, `errors[]`,
+> `total_vulnerabilities`, `results[{file, vulnerabilities}]`, plus an `abi` block with the
+> detected `contract_type`, function/event counts and security score) instead of a bare
+> array of findings, and they exit 1/2/3 on findings like every other mode instead of
+> always 0. A consumer that indexed the top-level array must read
+> `results[0].vulnerabilities` instead. The bare array could not distinguish "no findings"
+> from "the scan never ran".
+
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | No findings, and every discovered file was analysed |
+| 1 | Critical/High findings, or any finding at or above `--fail-on` |
+| 2 | Medium findings only |
+| 3 | Low/Info findings only |
+| 10 | The scan did not complete: a file was skipped/unreadable/crashed an analyzer, an output or baseline path was unwritable, a `--config`/`--baseline` file failed to load, an exclude glob or SWC id was invalid, or `--fetch` failed |
+
+10 wins over every finding code: a scan that skipped a file is never reported as clean or
+as merely low-severity, however many findings it produced.
+
 ### SARIF 2.1.0
 
-Includes CVSS scores in the `security-severity` property for GitHub Code Scanning severity mapping.
+CVSS scores are reported per result in `properties.security-severity` (the rule-level value
+describes the whole category), rule ids are the finding's SWC/41S id or a stable
+`category/<name>` key, each result carries `ruleIndex` and
+`partialFingerprints.primaryLocationLineHash`, and `$schema` points at the published
+(errata01) SARIF 2.1.0 schema.
 
 ### Audit Report (`--audit`)
 
@@ -448,6 +612,20 @@ rule_id = "41S-058"
 enabled = false           # Disable .transfer() gas warning
 ```
 
+`[[overrides]]` are applied to the finished finding list, keyed by the id the finding
+reports (`swc_id.id`) — so they also reach analyzer and version-specific findings, which
+never pass through the regex rule table. A custom `[[rules]]` entry is matched by its own
+`id`, and a finding's title is used only as a last-resort fallback. A severity override
+recomputes the CVSS score and the P1/P2/P3 priority. Ids that match nothing in a scan are
+reported on stderr, so a stale config is visible rather than silently inert.
+
+A custom rule's `id`, `swc_id` and `confidence` are carried into its findings, so
+`--include-swc PROJ-001` selects them and `[[overrides]] rule_id = "PROJ-001"` applies to
+them.
+
+`[settings] exclude` globs are matched against both the walked path and the path relative
+to the scan root, so `test/**` works as well as `**/test/**`.
+
 ---
 
 ## CI/CD
@@ -465,8 +643,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo install --git https://github.com/41swara/smart-contract-scanner
+      # --cache stores entries under the user cache dir (~/.cache/41swara), keyed by the
+      # scanned path; persist it across runs or drop the flag.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/41swara
+          key: 41swara-${{ hashFiles('contracts/**/*.sol') }}
       - run: 41 contracts/ --fail-on high -f sarif --cache -o results.sarif
-      - uses: github/codeql-action/upload-sarif@v3
+      # Upload the SARIF even when the gate failed (exit 1) or the scan was incomplete (10).
+      - if: always()
+        uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: results.sarif
 ```
@@ -478,7 +664,12 @@ security-scan:
   stage: test
   script:
     - cargo install --git https://github.com/41swara/smart-contract-scanner
-    - 41 contracts/ --fail-on critical -f json --cache
+    - 41 contracts/ --fail-on critical -f json -o results.json
+  cache:
+    # --cache writes to the user cache dir, never into the scanned tree.
+    paths: [.cache/41swara]
+  variables:
+    XDG_CACHE_HOME: "$CI_PROJECT_DIR/.cache"
 ```
 
 ---

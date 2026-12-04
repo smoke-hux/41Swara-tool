@@ -27,7 +27,8 @@ import sys
 from datetime import datetime, timezone
 from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+SEVERITIES = ("Critical", "High", "Medium", "Low", "Info")
 
 # ``// EXPECT: Category`` or ``// EXPECT: CatA, CatB`` in a vuln-corpus file.
 EXPECT_RE = re.compile(r"^\s*//\s*EXPECT:\s*(.+?)\s*$")
@@ -63,40 +64,98 @@ def summarise(raw_path: str, corpus_dir: str) -> dict[str, Any]:
     with open(raw_path, "r", encoding="utf-8") as handle:
         report = extract_json_object(handle.read())
 
+    files = sorted(
+        name for name in os.listdir(corpus_dir)
+        if name.endswith(".sol") and os.path.isfile(os.path.join(corpus_dir, name))
+    )
+    if not files:
+        raise ValueError(f"corpus contains no Solidity files: {corpus_dir}")
+    # Clean files are intentionally omitted from `results`. The explicit scan count
+    # is what distinguishes that from silently skipping a file with no findings.
+    scanned = report.get("files_scanned")
+    if type(scanned) is not int or scanned != len(files):
+        raise ValueError(
+            f"{corpus_dir}: expected {len(files)} scanned files, got {scanned!r}"
+        )
+    entries = report.get("results")
+    if not isinstance(entries, list):
+        raise ValueError("scanner report must contain a results array")
+
     categories: dict[str, int] = {}
-    per_file: dict[str, int] = {}
-    per_file_categories: dict[str, list[str]] = {}
+    per_file: dict[str, int] = dict.fromkeys(files, 0)
+    per_file_categories: dict[str, list[str]] = {name: [] for name in files}
+    per_file_category_severities: dict[str, dict[str, dict[str, int]]] = {
+        name: {} for name in files
+    }
     severities: dict[str, int] = {}
     total = 0
+    reported: set[str] = set()
 
-    for entry in report.get("results", []):
-        rel = os.path.relpath(entry.get("file", ""), corpus_dir)
-        vulns = entry.get("vulnerabilities") or []
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("file"), str):
+            raise ValueError("scanner result must name its source file")
+        rel = os.path.relpath(entry["file"], corpus_dir)
+        if rel not in per_file:
+            raise ValueError(f"scanner reported a file outside this corpus: {entry['file']}")
+        if rel in reported:
+            raise ValueError(f"scanner reported the same file twice: {rel}")
+        reported.add(rel)
+        vulns = entry.get("vulnerabilities")
+        if vulns is None:
+            vulns = []
+        if not isinstance(vulns, list):
+            raise ValueError(f"{rel}: vulnerabilities must be an array")
         per_file[rel] = len(vulns)
         seen: set[str] = set()
         for vuln in vulns:
+            if not isinstance(vuln, dict):
+                raise ValueError(f"{rel}: finding must be an object")
             category = category_name(vuln.get("category"))
             categories[category] = categories.get(category, 0) + 1
-            severity = str(vuln.get("severity", "Unknown"))
+            severity = vuln.get("severity")
+            if severity not in SEVERITIES:
+                raise ValueError(f"{rel}: unknown finding severity {severity!r}")
             severities[severity] = severities.get(severity, 0) + 1
+            counts = per_file_category_severities[rel].setdefault(category, {})
+            counts[severity] = counts.get(severity, 0) + 1
             seen.add(category)
             total += 1
         per_file_categories[rel] = sorted(seen)
 
-    # A file the scanner skipped entirely still belongs in the summary at 0, so
-    # that deleting a detection and deleting a file look different.
-    for name in sorted(os.listdir(corpus_dir)):
-        if name.endswith(".sol"):
-            per_file.setdefault(name, 0)
-            per_file_categories.setdefault(name, [])
+    # An incomplete scan invalidates the comparison: a file the scanner skipped or
+    # crashed on contributes zero findings, which reads as an improvement on the clean
+    # corpus and as a regression on the vuln corpus. Carried through so `main()` can
+    # refuse to compare (the harness used to ignore both fields entirely).
+    errors = report.get("errors")
+    if errors is None:
+        errors = []
+    if not isinstance(errors, list) or any(not isinstance(entry, dict) for entry in errors):
+        raise ValueError("scanner report errors must be an array of objects")
+    scan_errors = [
+        {
+            "file": entry.get("file", "?"),
+            "kind": entry.get("kind", "?"),
+            "error": entry.get("error", ""),
+        }
+        for entry in errors
+    ]
 
     return {
+        "scan_complete": report.get("scan_complete") is True and not scan_errors,
+        "scan_errors": scan_errors,
         "files": len(per_file),
         "total": total,
         "categories": dict(sorted(categories.items())),
         "severities": dict(sorted(severities.items())),
         "per_file": dict(sorted(per_file.items())),
         "per_file_categories": dict(sorted(per_file_categories.items())),
+        "per_file_category_severities": {
+            name: {
+                category: dict(sorted(counts.items()))
+                for category, counts in sorted(by_category.items())
+            }
+            for name, by_category in sorted(per_file_category_severities.items())
+        },
     }
 
 
@@ -153,6 +212,113 @@ def diff_rows(baseline: dict[str, int], current: dict[str, int]) -> list[tuple[s
     return rows
 
 
+def severity_increases(before: dict[str, int], after: dict[str, int]) -> list[str]:
+    """Compare cumulative severity bands, so a downgrade is not new noise.
+
+    Comparing High alone would call Critical -> High a regression. Comparing
+    Critical, then Critical+High, and so on catches escalation while allowing
+    genuine downgrades and removals.
+    """
+    old_count = new_count = 0
+    increases = []
+    for severity in SEVERITIES:
+        old_count += before.get(severity, 0)
+        new_count += after.get(severity, 0)
+        if new_count > old_count:
+            increases.append(f"{severity}+ {old_count} -> {new_count}")
+    return increases
+
+
+def clean_bucket_regressions(baseline: dict[str, Any], current: dict[str, Any]) -> list[str]:
+    """Do not let a removed false positive pay for new noise elsewhere."""
+    failures = []
+    old_details = baseline.get("per_file_category_severities")
+    if old_details is not None:
+        for name, categories in current["per_file_category_severities"].items():
+            for category, counts in categories.items():
+                before = old_details.get(name, {}).get(category, {})
+                increases = severity_increases(before, counts)
+                if increases:
+                    failures.append(
+                        f"FALSE POSITIVE DRIFT: {name} / {category}: " + "; ".join(increases)
+                    )
+        return failures
+
+    # Schema 1 did not record joint file/category/severity counts. Preserve all
+    # the checks its information supports, and warn in main about the remaining
+    # blind spot rather than inventing historical detail from today's findings.
+    for label, key in (("file", "per_file"), ("category", "categories")):
+        for name, before, after, delta in diff_rows(baseline.get(key, {}), current[key]):
+            if delta > 0:
+                failures.append(f"FALSE POSITIVE DRIFT: {label} {name}: {before} -> {after}")
+    for name, categories in current["per_file_categories"].items():
+        new_categories = set(categories) - set(baseline.get("per_file_categories", {}).get(name, []))
+        for category in sorted(new_categories):
+            failures.append(f"FALSE POSITIVE DRIFT: {name} newly reports {category}")
+    increases = severity_increases(baseline.get("severities", {}), current["severities"])
+    if increases:
+        failures.append("FALSE POSITIVE SEVERITY DRIFT: " + "; ".join(increases))
+    return failures
+
+
+def validate_baseline(baseline: Any) -> None:
+    """Reject malformed/unknown baselines instead of silently weakening a gate."""
+    if not isinstance(baseline, dict) or baseline.get("schema_version") not in (1, SCHEMA_VERSION):
+        raise ValueError("baseline schema_version must be 1 or 2")
+    tolerance = baseline.get("tolerance", {})
+    if not isinstance(tolerance, dict):
+        raise ValueError("baseline tolerance must be an object")
+    limit = tolerance.get("clean_total_increase", 0)
+    if type(limit) is not int or limit < 0:
+        raise ValueError("baseline clean_total_increase must be a non-negative integer")
+    if not isinstance(baseline.get("scan_options", {}), dict):
+        raise ValueError("baseline scan_options must be an object")
+
+    def counts(value: Any, label: str) -> None:
+        if not isinstance(value, dict) or any(
+            not isinstance(key, str) or type(count) is not int or count < 0
+            for key, count in value.items()
+        ):
+            raise ValueError(f"{label} must map names to non-negative integer counts")
+
+    for label in ("clean", "vuln"):
+        summary = baseline.get(label)
+        if not isinstance(summary, dict):
+            raise ValueError(f"baseline has no {label} summary")
+        for key in ("categories", "severities", "per_file"):
+            counts(summary.get(key), f"{label}.{key}")
+        total = summary.get("total")
+        if type(total) is not int or total < 0 or any(
+            sum(summary[key].values()) != total
+            for key in ("categories", "severities", "per_file")
+        ):
+            raise ValueError(f"{label}: file, category and severity counts must agree with total")
+        categories = summary.get("per_file_categories")
+        if not isinstance(categories, dict) or any(
+            not isinstance(names, list) or any(not isinstance(name, str) for name in names)
+            for names in categories.values()
+        ):
+            raise ValueError(f"{label}.per_file_categories must map files to category arrays")
+        if set(categories) != set(summary["per_file"]):
+            raise ValueError(f"{label} file inventories disagree")
+        details = summary.get("per_file_category_severities")
+        if details is None and baseline["schema_version"] == 1:
+            continue
+        if not isinstance(details, dict) or set(details) != set(summary["per_file"]):
+            raise ValueError(f"{label}.per_file_category_severities must cover every corpus file")
+        for name, by_category in details.items():
+            if not isinstance(by_category, dict):
+                raise ValueError(f"{label}.{name}: expected category counts")
+            if set(by_category) != set(categories[name]):
+                raise ValueError(f"{label}.{name}: detailed categories disagree with the file categories")
+            for category, by_severity in by_category.items():
+                counts(by_severity, f"{label}.{name}.{category}")
+                if any(severity not in SEVERITIES for severity in by_severity):
+                    raise ValueError(f"{label}.{name}.{category}: unknown severity")
+            if sum(sum(values.values()) for values in by_category.values()) != summary["per_file"][name]:
+                raise ValueError(f"{label}.{name}: detailed counts disagree with the file total")
+
+
 def render_table(title: str, rows: list[tuple[str, int, int, int]], stream) -> None:
     print(f"\n{title}", file=stream)
     if not rows:
@@ -194,6 +360,8 @@ def main() -> int:
     parser.add_argument("--update-baseline", action="store_true")
     parser.add_argument("--json", action="store_true", help="machine-readable output on stdout")
     args = parser.parse_args()
+    if args.tolerance is not None and args.tolerance < 0:
+        parser.error("--tolerance must be non-negative")
 
     # Human-readable narration goes to stderr in --json mode so that stdout
     # stays a single parseable document.
@@ -206,7 +374,29 @@ def main() -> int:
         print(f"error: could not read scanner output: {exc}", file=sys.stderr)
         return 2
 
-    expectations = read_expectations(args.vuln_dir)
+    # Refuse to compare an incomplete scan against the baseline.
+    incomplete = [
+        (label, summary)
+        for label, summary in (("clean", clean), ("vuln", vuln))
+        if not summary.get("scan_complete", True)
+    ]
+    if incomplete:
+        for label, summary in incomplete:
+            print(
+                f"error: the {label} corpus scan did not complete "
+                f"({len(summary.get('scan_errors', []))} file(s) not scanned); "
+                f"the comparison would be meaningless",
+                file=sys.stderr,
+            )
+            for entry in summary.get("scan_errors", [])[:10]:
+                print(f"  [{entry['kind']}] {entry['file']}: {entry['error']}", file=sys.stderr)
+        return 2
+
+    try:
+        expectations = read_expectations(args.vuln_dir)
+    except OSError as exc:
+        print(f"error: could not read corpus expectations: {exc}", file=sys.stderr)
+        return 2
 
     # --- false negatives: an expected category vanished from its file --------
     false_negatives = []
@@ -258,6 +448,7 @@ def main() -> int:
     try:
         with open(args.baseline, "r", encoding="utf-8") as handle:
             baseline = json.load(handle)
+        validate_baseline(baseline)
     except OSError as exc:
         print(
             f"error: baseline not found at {args.baseline} ({exc}).\n"
@@ -268,12 +459,18 @@ def main() -> int:
     except json.JSONDecodeError as exc:
         print(f"error: baseline is not valid JSON: {exc}", file=sys.stderr)
         return 2
+    except ValueError as exc:
+        print(f"error: invalid baseline: {exc}", file=sys.stderr)
+        return 2
 
     base_clean = baseline.get("clean", {})
     base_vuln = baseline.get("vuln", {})
     tolerance = args.tolerance
     if tolerance is None:
         tolerance = int(baseline.get("tolerance", {}).get("clean_total_increase", 0))
+    if tolerance < 0:
+        print("error: baseline clean_total_increase must be non-negative", file=sys.stderr)
+        return 2
 
     failures: list[str] = []
     warnings: list[str] = []
@@ -290,6 +487,18 @@ def main() -> int:
             f"scanner version changed since the baseline "
             f"({baseline.get('scanner_version')} -> {args.scanner_version})"
         )
+    if "per_file_category_severities" not in base_clean:
+        warnings.append(
+            "legacy baseline lacks joint file/category/severity counts; only separate "
+            "file, category, and severity gates are available. Review a "
+            "--update-baseline run to enable the full gate."
+        )
+    for label, before, after in (("clean", base_clean, clean), ("vuln", base_vuln, vuln)):
+        for name in sorted(set(before["per_file"]) - set(after["per_file"])):
+            failures.append(
+                f"CORPUS FILE REMOVED: {label}/{name} was in the baseline; "
+                "restore it or deliberately review the corpus change"
+            )
 
     # --- rule 1: false-positive drift on the clean corpus ---------------------
     clean_base_total = int(base_clean.get("total", 0))
@@ -306,9 +515,11 @@ def main() -> int:
         )
     elif clean_delta < 0:
         warnings.append(
-            f"clean corpus findings FELL by {-clean_delta} -- a false-positive fix. "
-            f"Re-run with --update-baseline to lock the improvement in."
+            f"clean corpus findings FELL by {-clean_delta} overall. Review per-file "
+            "regressions before updating the baseline to lock in the improvement."
         )
+    # The total tolerance never permits new local noise or severity escalation.
+    failures.extend(clean_bucket_regressions(base_clean, clean))
 
     # --- rule 2: a planted vulnerability stopped being detected --------------
     for item in false_negatives:
@@ -340,6 +551,7 @@ def main() -> int:
     print(f"baseline taken  : {baseline.get('generated_at', 'unknown')}", file=out)
     print(f"min-severity    : {args.min_severity}", file=out)
     print(f"clean tolerance : +{tolerance} total findings", file=out)
+    print("local tolerance : +0 per file/category/severity band", file=out)
 
     render_table(
         f"CLEAN CORPUS  (every finding is a suspected FALSE POSITIVE)   "
@@ -396,14 +608,18 @@ def main() -> int:
                     "current_total": clean["total"],
                     "delta": clean_delta,
                     "categories": clean["categories"],
+                    "severities": clean["severities"],
                     "per_file": clean["per_file"],
+                    "per_file_category_severities": clean["per_file_category_severities"],
                 },
                 "vuln": {
                     "baseline_total": base_vuln.get("total", 0),
                     "current_total": vuln["total"],
                     "delta": vuln_delta,
                     "categories": vuln["categories"],
+                    "severities": vuln["severities"],
                     "per_file": vuln["per_file"],
+                    "per_file_category_severities": vuln["per_file_category_severities"],
                 },
             },
             sys.stdout,

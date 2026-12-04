@@ -103,38 +103,38 @@ pub fn analyze(raw: &str, stripped: &str) -> Vec<Vulnerability> {
 // Source model: masked code + lazily parsed functions and modifiers
 // ---------------------------------------------------------------------------
 
-struct Func {
-    name: String,
+pub(crate) struct Func {
+    pub(crate) name: String,
     /// 1-based line of the `function` keyword.
-    line: usize,
+    pub(crate) line: usize,
     /// Text between the parameter-list parentheses.
-    params: String,
+    pub(crate) params: String,
     /// Text between the parameter list and the body: visibility, modifiers, returns.
-    header: String,
+    pub(crate) header: String,
     /// Text between the outermost body braces.
-    body: String,
+    pub(crate) body: String,
     /// Byte offset of the body's first character in `Source::code`.
-    body_off: usize,
+    pub(crate) body_off: usize,
 }
 
 impl Func {
-    fn is_externally_callable(&self) -> bool {
+    pub(crate) fn is_externally_callable(&self) -> bool {
         has_word(&self.header, "external") || has_word(&self.header, "public")
     }
 }
 
-struct Source<'a> {
+pub(crate) struct Source<'a> {
     raw_lines: Vec<&'a str>,
     /// Comments and string literals blanked; line structure preserved relative to
     /// `stripped` (every offset used below is an offset into `code` itself).
-    code: String,
+    pub(crate) code: String,
     raw: &'a str,
     funcs: once_cell::unsync::OnceCell<Vec<Func>>,
     modifiers: once_cell::unsync::OnceCell<HashMap<String, String>>,
 }
 
 impl<'a> Source<'a> {
-    fn new(raw: &'a str, stripped: &'a str) -> Self {
+    pub(crate) fn new(raw: &'a str, stripped: &'a str) -> Self {
         Self {
             raw_lines: raw.lines().collect(),
             // String-literal contents blanked (quotes kept; comments are already gone, and
@@ -147,33 +147,33 @@ impl<'a> Source<'a> {
         }
     }
 
-    fn funcs(&self) -> &[Func] {
+    pub(crate) fn funcs(&self) -> &[Func] {
         self.funcs.get_or_init(|| parse_functions(&self.code))
     }
 
-    fn modifiers(&self) -> &HashMap<String, String> {
+    pub(crate) fn modifiers(&self) -> &HashMap<String, String> {
         self.modifiers.get_or_init(|| parse_modifiers(&self.code))
     }
 
-    fn line_of(&self, offset: usize) -> usize {
+    pub(crate) fn line_of(&self, offset: usize) -> usize {
         line_of(&self.code, offset)
     }
 
-    fn snippet(&self, line: usize) -> String {
+    pub(crate) fn snippet(&self, line: usize) -> String {
         self.raw_lines
             .get(line.saturating_sub(1))
             .map(|l| l.trim().to_string())
             .unwrap_or_default()
     }
 
-    fn func_named(&self, name: &str) -> Option<&Func> {
+    pub(crate) fn func_named(&self, name: &str) -> Option<&Func> {
         self.funcs().iter().find(|f| f.name == name)
     }
 
     /// The function body plus the bodies of the in-file functions it calls (one
     /// level). Guards are routinely factored into `_check*` helpers; evidence of
     /// absence has to look there too.
-    fn body_with_callees(&self, func: &Func) -> String {
+    pub(crate) fn body_with_callees(&self, func: &Func) -> String {
         let mut text = func.body.clone();
         let mut seen: HashSet<&str> = HashSet::new();
         for caps in CALL_IDENT.captures_iter(&func.body) {
@@ -191,7 +191,7 @@ impl<'a> Source<'a> {
 
     /// True when the function restricts who may call it: an access-control
     /// modifier, a `msg.sender` comparison in the body, or a guard helper.
-    fn has_caller_guard(&self, func: &Func) -> bool {
+    pub(crate) fn has_caller_guard(&self, func: &Func) -> bool {
         if self.has_guard_modifier(func) {
             return true;
         }
@@ -206,7 +206,7 @@ impl<'a> Source<'a> {
         })
     }
 
-    fn has_guard_modifier(&self, func: &Func) -> bool {
+    pub(crate) fn has_guard_modifier(&self, func: &Func) -> bool {
         modifier_names(&func.header).iter().any(|name| {
             match self.modifiers().get(name.as_str()) {
                 // Defined here: it is a caller guard only if it inspects the caller.
@@ -279,7 +279,7 @@ fn line_of(text: &str, offset: usize) -> usize {
 
 /// Index of the delimiter closing the one at `open_idx`. Input is masked, so no
 /// comment or string handling is needed.
-fn match_delim(bytes: &[u8], open_idx: usize, open: u8, close: u8) -> Option<usize> {
+pub(crate) fn match_delim(bytes: &[u8], open_idx: usize, open: u8, close: u8) -> Option<usize> {
     let mut depth = 0usize;
     for (i, &b) in bytes.iter().enumerate().skip(open_idx) {
         if b == open {
@@ -374,7 +374,7 @@ fn is_ident_byte(b: u8) -> bool {
 }
 
 /// Byte index of `word` as a whole identifier in `text`.
-fn find_word(text: &str, word: &str) -> Option<usize> {
+pub(crate) fn find_word(text: &str, word: &str) -> Option<usize> {
     if word.is_empty() {
         return None;
     }
@@ -393,13 +393,13 @@ fn find_word(text: &str, word: &str) -> Option<usize> {
     None
 }
 
-fn has_word(text: &str, word: &str) -> bool {
+pub(crate) fn has_word(text: &str, word: &str) -> bool {
     find_word(text, word).is_some()
 }
 
 /// The statement containing byte `idx`: from the previous `;`/`{`/`}` to the next
 /// `;`/`{`/`}`. For `if (cond) {` this yields `if (cond)`.
-fn statement_around(text: &str, idx: usize) -> &str {
+pub(crate) fn statement_around(text: &str, idx: usize) -> &str {
     let bytes = text.as_bytes();
     let is_sep = |b: u8| b == b';' || b == b'{' || b == b'}';
     let start = bytes[..idx]
@@ -432,7 +432,7 @@ fn has_sender_check(text: &str) -> bool {
 }
 
 /// Splits a parameter list on top-level commas.
-fn split_params(list: &str) -> Vec<&str> {
+pub(crate) fn split_params(list: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0i32;
     let mut start = 0;
@@ -468,7 +468,7 @@ fn param_parts(param: &str) -> (String, Option<String>) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finding(
+pub(crate) fn finding(
     severity: VulnerabilitySeverity,
     category: VulnerabilityCategory,
     confidence: u8,
@@ -820,7 +820,17 @@ fn detect_lz_compose(src: &Source<'_>, out: &mut Vec<Vulnerability>) {
             out.push(lz_from_finding(src, func, "the (unnamed) first parameter"));
             continue;
         };
-        if !has_word(&src.body_with_callees(func), &from_name) {
+        // Merely MENTIONING the parameter is not validation: `emit Composed(_from, guid)`
+        // and `abi.encode(_from, ...)` both satisfied `has_word` while leaving the origin
+        // unchecked. Require it to take part in a comparison, a revert-guard, or a
+        // validation helper / trusted-peer lookup.
+        let body = src.body_with_callees(func);
+        let esc = regex::escape(&from_name);
+        let validated = crate::advanced_analysis::cached_regex(&format!(
+            r"\b{esc}\b\s*(?:==|!=)|(?:==|!=)\s*{esc}\b|(?i:require|assert|revert|if)\s*\([^;]*\b{esc}\b|(?i:_?(?:check|assert|valid|verify|ensure|only)\w*)\s*\([^;]*\b{esc}\b|(?i:trusted|peer|allowed|authoriz)\w*\s*\[\s*{esc}\s*\]"
+        ))
+        .is_some_and(|re| re.is_match(&body));
+        if !validated {
             out.push(lz_from_finding(src, func, &format!("`{from_name}`")));
         }
     }
@@ -1015,7 +1025,11 @@ static ERC7201_FORMULA: Lazy<Regex> = Lazy::new(|| {
         .expect("ERC7201_FORMULA")
 });
 static MINUS_ONE: Lazy<Regex> = Lazy::new(|| Regex::new(r"-\s*1\b").expect("MINUS_ONE"));
-static MASK_FF: Lazy<Regex> = Lazy::new(|| Regex::new(r"&\s*~").expect("MASK_FF"));
+/// The `& ~bytes32(uint256(0xff))` mask, in either spelling. `&\s*~` alone missed the
+/// equivalent hand-written literal `& 0xff..ff00` (62 `f` nibbles then `00`), so a correct
+/// formula was reported as "mask missing".
+static MASK_FF: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"&\s*~|&\s*(?:bytes32\s*\(\s*)?0x[fF]{62}00").expect("MASK_FF"));
 
 static SLOT_NAME: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)storage|slot|location|namespace|position").expect("SLOT_NAME"));
@@ -1070,14 +1084,19 @@ fn detect_erc7201_mismatch(src: &Source<'_>, out: &mut Vec<Vulnerability>) {
             if present.contains(slot.as_str()) {
                 continue;
             }
-            // Nearest following constant that is not the correct slot of some other
-            // annotation. No such constant => the slot is computed or lives in
-            // another file; nothing to compare.
-            let candidate = constants.iter().find(|(line, name, value)| {
+            // Nearest following slot constant. No such constant => the slot is computed or
+            // lives in another file; nothing to compare.
+            //
+            // The filter `!expected.contains(value)` used to exempt a constant that equals
+            // some OTHER annotation's correct slot -- which is exactly the copy-paste bug
+            // this detector exists to find (module B keeps module A's constant, and the two
+            // structs silently share storage). Note that a constant matching THIS
+            // annotation's own slot is already handled above by the `present` check, so
+            // dropping the filter cannot flag a correct pairing.
+            let candidate = constants.iter().find(|(line, name, _value)| {
                 (SLOT_NAME.is_match(name) || slot_pointers.contains(name.as_str()))
                     && *line > *ann_line
                     && *line <= ann_line + ERC7201_PAIRING_WINDOW
-                    && !expected.contains(value.as_str())
                     && !claimed.contains(line)
             });
             let Some((line, name, value)) = candidate else {
@@ -1086,7 +1105,11 @@ fn detect_erc7201_mismatch(src: &Source<'_>, out: &mut Vec<Vulnerability>) {
             claimed.insert(*line);
 
             let inner = keccak256(id.as_bytes());
-            let diagnosis = if *value == hex(&inner) {
+            let diagnosis = if expected.contains(value.as_str()) {
+                " The constant is the correct ERC-7201 slot of a DIFFERENT namespace \
+                 annotated in this file - a copy-paste that makes the two structs share \
+                 storage."
+            } else if *value == hex(&inner) {
                 " The constant is the plain `keccak256(id)` - the `- 1`, the second hash and \
                  the `& ~0xff` mask are all missing."
             } else if *value == hex(&keccak256(&minus_one(inner))) {
@@ -1261,8 +1284,7 @@ fn sponge256(input: &[u8], domain: u8) -> [u8; 32] {
 
     let mut padded = input.to_vec();
     padded.push(domain);
-    // `usize::is_multiple_of` needs Rust 1.87; the crate's MSRV is 1.85.
-    while padded.len() % RATE != 0 {
+    while !padded.len().is_multiple_of(RATE) {
         padded.push(0x00);
     }
     let last = padded.len() - 1;
@@ -1313,6 +1335,26 @@ static ZERO_LIKE: Lazy<Regex> = Lazy::new(|| {
 });
 static LOCKISH: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)lock|entered|reentran|guard|status|mutex").expect("LOCKISH"));
+/// A declaration of a LOCAL variable with an initialiser, e.g. `uint256 lock = 0;` or
+/// `address prev = ctx;`. Used to tell a local that shadows a transient state variable's
+/// name from a real write to that state variable.
+static LOCAL_DECL: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?:^|[;{}])\s*(?:(?:u?int\d*|bool|address|bytes\d*|string)|[A-Za-z_$][\w$.]*)(?:\s+payable)?\s+(?:memory\s+|calldata\s+|storage\s+|payable\s+)?([A-Za-z_$][\w$]*)\s*=[^=]",
+    )
+    .expect("LOCAL_DECL")
+});
+
+/// Is the assignment at `at` in fact a local variable DECLARATION of `name`?
+///
+/// Scans back to the start of the statement and checks whether `name` is preceded by a type.
+fn is_local_declaration(code: &str, at: usize, name: &str) -> bool {
+    let start = code[..at].rfind([';', '{', '}']).unwrap_or(0);
+    let stmt = &code[start..code[at..].find(';').map_or(code.len(), |i| at + i + 1)];
+    LOCAL_DECL
+        .captures(stmt)
+        .is_some_and(|caps| caps.get(1).is_some_and(|m| m.as_str() == name))
+}
 
 /// Transient storage lives for the whole TRANSACTION, not the call. A transient
 /// variable that is set and never reset is still set when the contract is called
@@ -1353,6 +1395,12 @@ fn detect_transient_not_cleared(src: &Source<'_>, out: &mut Vec<Vulnerability>) 
     for caps in ASSIGNMENT.captures_iter(&src.code) {
         let name = caps.get(1).expect("name").as_str();
         let rhs = caps.get(2).expect("rhs").as_str().trim();
+        // A LOCAL of the same name is a different variable. `uint256 lock = 0;` in some
+        // unrelated function used to mark the transient `lock` as cleared and silence the
+        // finding; a local initialised to a non-zero value used to mark it as set.
+        if is_local_declaration(&src.code, caps.get(0).expect("group 0").start(), name) {
+            continue;
+        }
         if ZERO_LIKE.is_match(rhs) || saved_copies.contains(&(name, rhs)) {
             cleared.insert(name);
         } else {

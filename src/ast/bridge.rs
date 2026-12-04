@@ -39,10 +39,16 @@ impl ASTAnalysisBridge {
         let mut taint_analyzer = DataFlowAnalyzer::new();
         let taint_results = taint_analyzer.analyze(&ast);
 
-        // Convert dangerous taint flows to vulnerability findings
+        // Convert dangerous taint flows to vulnerability findings. One per (title, line):
+        // a sink reached by several taint sources is one bug with one fix, and emitting it
+        // once per source multiplied the finding count (and the cost of every later
+        // de-duplication pass) by the number of parameters in scope.
+        let mut seen: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
         for result in taint_results {
             if let Some(vuln) = self.taint_to_vulnerability(&result, &lines) {
-                findings.push(vuln);
+                if seen.insert((vuln.title.clone(), vuln.line_number)) {
+                    findings.push(vuln);
+                }
             }
         }
 
@@ -59,6 +65,8 @@ impl ASTAnalysisBridge {
                 for (call_line, write_line) in reentrancy_patterns {
                     let snippet = get_line_content(&lines, call_line);
                     findings.push(Vulnerability {
+                        // Structural CFG analysis, not a catalogue regex rule.
+                        rule_id: None,
                         severity: VulnerabilitySeverity::High,
                         category: VulnerabilityCategory::Reentrancy,
                         title: "CFG-Confirmed: State Change After External Call".to_string(),
@@ -147,6 +155,8 @@ impl ASTAnalysisBridge {
         let snippet = get_line_content(lines, result.sink_line);
 
         Some(Vulnerability {
+            // Taint analysis, not a catalogue regex rule.
+            rule_id: None,
             severity,
             category,
             title,

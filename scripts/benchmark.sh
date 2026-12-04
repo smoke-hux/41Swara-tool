@@ -5,7 +5,7 @@
 # The scanner's dominant failure mode is false-positive drift: a rule gets added
 # or loosened, and nobody notices that findings on known-clean code exploded.
 # This harness pins that down by scanning two vendored corpora and comparing the
-# per-category finding counts against a committed baseline.
+# per-file/category/severity counts against a committed baseline.
 #
 #   tests/corpus/clean/  code believed correct -> every finding is a suspected
 #                        FALSE POSITIVE, so the total must not grow.
@@ -71,6 +71,7 @@ Options:
                       as non-comparable.
   --tolerance N       Allowed increase in TOTAL clean-corpus findings before the
                       run fails. Defaults to the value stored in the baseline.
+                      Does not relax the per-file/category/severity gates.
   --baseline PATH     Use a different baseline file.
   --no-build          Reuse an already-built release binary.
   -h, --help          This message.
@@ -120,7 +121,7 @@ TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 if [[ ${SKIP_BUILD} -eq 0 ]]; then
     command -v cargo >/dev/null 2>&1 || die "cargo not found; install Rust or pass --no-build"
     log "==> building scanner (release)"
-    ( cd "${REPO_ROOT}" && cargo build --release --bin 41swara ) >&3 2>&3
+    ( cd "${REPO_ROOT}" && cargo build --locked --release --bin 41swara ) >&3 2>&3
 fi
 
 SCANNER="${TARGET_DIR}/release/41swara"
@@ -144,6 +145,7 @@ trap cleanup EXIT
 # directory regardless so nothing can litter the repository.
 scan_corpus() {
     local corpus_dir="$1" out_file="$2" label="$3"
+    local status=0
     log "==> scanning ${label} corpus: ${corpus_dir}"
     (
         cd "${WORK_DIR}"
@@ -153,11 +155,32 @@ scan_corpus() {
             --no-color \
             --min-severity "${MIN_SEVERITY}" \
             --output "${out_file}"
-    ) || {
-        # A non-zero exit is normal here only if --fail-on were set; it is not,
-        # so treat it as a real failure unless the JSON still parsed.
-        [[ -s "${out_file}" ]] || die "scanner failed on the ${label} corpus"
-    }
+    ) || status=$?
+
+    # Findings are expected here, so 1/2/3 are fine. Anything else means the scan did not
+    # complete (10 = skipped/unreadable file, analyzer panic, unwritable output; >125 =
+    # signal). A panicking corpus file used to produce fewer findings and still PASS,
+    # because the harness accepted any exit code as long as some JSON existed.
+    case "${status}" in
+        0|1|2|3) ;;
+        *) die "scanner exited ${status} on the ${label} corpus: the scan did not complete" ;;
+    esac
+    [[ -s "${out_file}" ]] || die "scanner produced no output for the ${label} corpus"
+
+    # An incomplete scan is a failed benchmark even when the exit code was a finding code.
+    python3 - "${out_file}" "${label}" <<'PY' >&3 || die "incomplete scan on the ${label} corpus"
+import json, sys
+path, label = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as handle:
+    report = json.load(handle)
+errors = report.get("errors") or []
+complete = report.get("scan_complete", True)
+if errors or not complete:
+    print(f"    {label}: scan_complete={complete}, {len(errors)} file(s) not scanned")
+    for entry in errors[:10]:
+        print(f"        [{entry.get('kind')}] {entry.get('file')}: {entry.get('error')}")
+    sys.exit(1)
+PY
 }
 
 CLEAN_RAW="${WORK_DIR}/clean.json"

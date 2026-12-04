@@ -17,7 +17,8 @@ static CONTRACT_NAME_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"contract\s+(\w+
 fn generate_attack_path(vuln: &Vulnerability, content: &str) -> Option<String> {
     let fn_name =
         extract_nearby_function(content, vuln.line_number).unwrap_or("targetFunction".to_string());
-    let contract_name = extract_contract_name(content).unwrap_or("Contract".to_string());
+    let contract_name =
+        extract_contract_name(content, vuln.line_number).unwrap_or("Contract".to_string());
 
     match &vuln.category {
         VulnerabilityCategory::Reentrancy
@@ -237,7 +238,7 @@ fn generate_attack_path(vuln: &Vulnerability, content: &str) -> Option<String> {
              2. Attacker DDoSes / isolates that DVN's RPC nodes so honest verification stalls\n\
              3. Attacker feeds the isolated verifier a forged cross-chain message\n\
              4. The single DVN attests the forged message as valid\n\
-             5. {contract_name} releases/mints funds to the attacker (Kelp DAO, $293M, 2026-04)"
+             5. {contract_name} releases/mints funds to the attacker (Kelp DAO, $293M, 2025-11)"
         )),
         VulnerabilityCategory::EIP7702DelegateStorageCollision => Some(format!(
             "1. User's EOA delegates (EIP-7702) to {contract_name}, which uses raw slot-0 storage\n\
@@ -308,10 +309,19 @@ fn extract_nearby_function(content: &str, line_number: usize) -> Option<String> 
     None
 }
 
-/// Extract the contract name from source.
-fn extract_contract_name(content: &str) -> Option<String> {
+/// Extract the name of the contract that CONTAINS `line_number`.
+///
+/// This used to be the first `contract\s+\w+` anywhere in the file, matched on raw text: in
+/// a multi-contract file every narrative named contract #1, and a sentence such as
+/// "// the contract Vault below" named a contract that does not exist. Falls back to the
+/// first declaration in CODE only when the line is inside no contract at all.
+fn extract_contract_name(content: &str, line_number: usize) -> Option<String> {
+    let index = crate::false_positive_filter::SourceIndex::for_source(content);
+    if let Some(name) = index.contract_name_at(line_number) {
+        return Some(name.to_string());
+    }
     CONTRACT_NAME_RE
-        .captures(content)
+        .captures(&index.masked_source())
         .map(|caps| caps[1].to_string())
 }
 

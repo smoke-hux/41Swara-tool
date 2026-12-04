@@ -6,8 +6,8 @@ gets added or loosened, the test suite still passes because no test asserts
 multiply until reviewers stop reading the output.
 
 `scripts/benchmark.sh` exists to make that visible. It scans two small vendored
-corpora, records per-category finding counts, and compares them against a
-committed baseline. A run that produces more noise than the baseline allows —
+corpora, records finding counts by file, category, and severity, and compares
+them against a committed baseline. A run that produces more noise than the baseline allows —
 or that loses a detection it used to have — fails.
 
 It is wired into CI as the `benchmark` job, which gates merges.
@@ -124,7 +124,7 @@ Full option list: `scripts/benchmark.sh --help`.
 | `--json` | Emit a result document on stdout; narration goes to stderr. |
 | `--with-upstream` | Additionally benchmark pinned upstream libraries. Off by default; advisory only. |
 | `--min-severity S` | `info`/`low`/`medium`/`high`/`critical`. Default `low`. Must match the baseline. |
-| `--tolerance N` | Allowed increase in **total** clean-corpus findings. Defaults to the baseline's stored value. |
+| `--tolerance N` | Non-negative allowance for **total** clean-corpus findings. Defaults to the baseline's stored value; does not relax the local gates. |
 | `--baseline PATH` | Compare against a different baseline file. |
 | `--no-build` | Skip `cargo build --release`. |
 
@@ -193,14 +193,200 @@ RESULT: FAIL
 ### What makes a run fail
 
 1. **False-positive drift.** Total clean-corpus findings exceed
-   `baseline.clean.total + tolerance`.
+   `baseline.clean.total + tolerance`, or findings increase in any individual
+   file/category/severity band. A removed false positive cannot pay for a new
+   one elsewhere, even when the total decreases.
 2. **False negative.** A `// EXPECT:` category is not reported on its own file.
 3. **Lost detection.** A category that had a non-zero count on the vuln corpus
    in the baseline now has zero.
 4. **Non-comparable options.** The run's `--min-severity` differs from the
    baseline's.
+5. **Removed corpus files.** A file recorded in either baseline corpus has
+   disappeared. Removing a fixture must be an explicit corpus review, not a
+   way to remove its expectation or make the clean count fall.
+
+Incomplete scans are setup errors (exit 2), including a false `scan_complete`,
+reported file errors, or a `files_scanned` count that differs from the number
+of `.sol` corpus files. Files without findings are absent from the scanner's
+`results` array, so that count is necessary to distinguish clean files from
+silently skipped files. Duplicate and out-of-corpus result paths are rejected.
+
+Severity bands are cumulative: Critical, Critical+High, through all severities.
+Escalating one Medium finding to High fails even when the finding count is
+unchanged; downgrading Critical to High passes. The check applies independently
+to each file/category combination, so a downgrade in one file cannot conceal
+an escalation in another. The JSON result includes `severities` and
+`per_file_category_severities` for inspection.
+
+New baselines use schema 2 and include the joint counts. Schema 1 baselines
+remain readable: when joint counts are absent, the harness checks separate
+file counts, category counts, category presence per file, and aggregate severity
+bands, and prints a warning about the missing detail. It never reconstructs
+historical severity allocation from current output. A reviewed
+`--update-baseline` run writes the full schema. These checks still measure
+regression, not precision or root-cause recall; category-presence expectations
+do not prove that the intended defect was identified. Different findings in
+the same file/category/severity band can still offset each other; detecting
+those substitutions requires expectations for specific detectors and locations.
+
+The committed schema-1 baseline includes clean-corpus joint counts added from a
+verified release run. These are reviewed current limits, not a reconstruction
+of the historical report. Every older summary and threshold is preserved;
+the detailed severity limits are tighter after earlier severity downgrades.
 
 A change in the scanner's own version is a warning, not a failure.
+
+The comparator itself has offline regression tests, including offsetting false
+positives, severity escalation and downgrade, skipped or deleted files, legacy
+baselines, and refused baseline updates:
+
+```bash
+python3 scripts/test_bench_compare.py
+```
+
+---
+
+## What the count harness cannot see: rule liveness
+
+Everything above compares **counts** against a committed baseline. That makes
+regressions in what the scanner already detects visible, and it is structurally
+blind to what the scanner *never* detected.
+
+Consider a rule whose regex cannot match Solidity, or whose category is always
+suppressed by a filter, or which a better sibling finding always dedups away.
+It reports nothing, on any file, ever:
+
+- the **clean corpus** total does not move — the rule adds no false positive;
+- the **vuln corpus** total does not move either, because the corpus contains no
+  instance of the shape;
+- the **`// EXPECT:` markers** do not help. They assert that a *category* is
+  reported on a file, and a dead rule's category is almost always still produced
+  by some other rule, so the marker stays green.
+
+A rule that never fires is indistinguishable from a clean codebase. Eleven of
+them reached v0.14.0 in exactly that state — a regex that could never match, a
+category whose filter always suppressed it, a guard that treated the rule's own
+premise as its excuse — and not one of them moved a single number in this
+harness.
+
+### The liveness test
+
+`src/scanner.rs`, test module `rule_liveness_tests`, test
+`every_declared_rule_fires_on_something`. It runs on every `cargo test`.
+
+It lives in-crate rather than under `tests/` because the catalogue is built by a
+private function; only an in-crate test can enumerate it alongside the scanner
+that consumes it. It sits next to `line_prefilter_tests`, which walks the same
+fixtures for a different invariant.
+
+What it does:
+
+1. **Enumerates the catalogue** — `create_vulnerability_rules()` plus
+   `create_version_specific_rules()` for all five compiler generations. Rules are
+   grouped by title for the report and the allowlist, and each also carries its
+   `RuleId`: the catalogue it came from and its index within it. 144 rules at the
+   time of writing.
+2. **Scans every `.sol` file** under `tests/corpus/vuln/`, `tests/corpus/clean/`,
+   `tests/contracts/` (recursively) and `test_contracts/` — close to 300 files —
+   with the scanner in its **default configuration**. The full pipeline, not the
+   raw regexes: a rule that matches and is then filtered, reachability-dropped or
+   merged away has not fired, and that is the point.
+3. **Records the `RuleId` carried by every finding that survived**, and requires
+   each declared title to have at least one of its positions among them. A title
+   declared in several rule sets is alive if any of them fired — a rule gated to
+   0.4 is not dead merely because the 0.8 corpus cannot reach it.
+
+Liveness is keyed on that `RuleId`, not on the finding's title, because titles are
+not unique across subsystems. `Unchecked Low-Level Call` and `Flash Loan Price
+Manipulation Vector` are each declared by a regex rule in `src/vulnerabilities.rs`
+**and** emitted independently by `src/advanced_analysis.rs`. For as long as the
+sweep matched on the title string, either regex rule could have been broken
+without the sweep noticing, because the analyzer's same-named finding kept
+answering for it — the exact failure this module exists to catch, occurring inside
+the module itself.
+
+Keying on the identity the finding carries also removed a step. Reported titles
+are not always the rule's title verbatim: an analyzer layer can prefix a bracketed
+tag (`[EIP-3156] `, `[Threat Model] `, `[Slither] `) and some findings append the
+contract or function they were found in after a colon
+(`Unprotected Critical Function: withdraw`). The sweep used to strip both forms
+back off before comparing, and skipping that was not a small error — its first run
+reported 18 dead rules, all 18 of them prefixes. A `RuleId` is unaffected by
+decoration, so that normalisation is gone.
+
+Two properties hold the scheme up, and the sweep cannot notice losing either, so
+`catalogue_ids_are_distinct_and_stable_across_builds` asserts them directly.
+**Distinct**: every catalogue position must stamp a different id, because ids
+shared between rules would let one rule's firing mark every rule sharing it alive
+— green while guarding nothing. **Stable**: both builders must produce the same
+rules in the same order on every call, because the sweep and the scanner each
+build their own copy and compare ids across them.
+
+### The allowlist
+
+Some rules are legitimately unexercised — the corpus simply has no instance of
+the shape. `UNEXERCISED_RULES` in the same module lists them, **each with a
+one-line reason**, and it is as much the deliverable as the test is. It converts
+an invisible hole into a reviewed list: every entry is a rule that nothing in the
+suite guards, stated out loud, with a standing invitation to write the fixture
+and delete the line.
+
+The test asserts the list in **both directions**, so it cannot rot:
+
+| Failure | Meaning | What to do |
+| --- | --- | --- |
+| A declared rule fired on nothing and is not listed | The rule is dead, or the corpus lacks its shape | Fix the rule, add a fixture, or add an entry with a reason |
+| A listed rule fired | The rule is alive again | Delete the entry — while it is listed, the test does not guard that rule |
+| A listed title is not in the catalogue | The rule was renamed or deleted | Drop the entry, or correct the title |
+
+Entries marked `// pending: pre-0.8 corpus` are gated to compiler generations the
+corpus barely contains; they are expected to disappear as pre-0.8 fixtures land.
+
+### Reading a failure
+
+Each dead rule is reported with its category, whether it is single-line or
+multiline, which rule sets declare it, and a diagnosis that separates the two
+causes you must tell apart:
+
+```
+  * Withdrawal Balance Update Logic
+      category LogicError | multiline | applies to: base
+      pattern matches NOTHING in the corpus -> the corpus lacks the shape, or the
+      pattern cannot match Solidity at all
+
+  * Unprotected Selfdestruct
+      category AccessControl | single-line | applies to: 0.6, 0.7, 0.8
+      pattern matches 4 file(s) but no finding survived -> a filter, a dedup group,
+      or a version gate removed it; first match at
+      tests/contracts/modern/phase6_modern_vulnerabilities.sol:38 selfdestruct(payable(msg.sender));
+```
+
+The first form means **write a fixture** (or the pattern is broken — check it
+against real Solidity). The second means the shape *is* in the corpus and
+something downstream removed the finding: usually a false-positive filter or a
+deduplication group, occasionally a rule that can never outrank its sibling. The
+second form is the more interesting failure; it is where the eleven dead rules of
+v0.14.0 were hiding.
+
+The diagnosis pass only runs when the test is failing, so a green run pays
+nothing for it.
+
+### Cost and scope
+
+The sweep scans the whole fixture set in parallel and takes roughly 10–13 seconds
+in a debug build. That is the price of the guarantee — a subset would leave the
+un-sampled fixtures unable to keep any rule alive — and it is paid once per
+`cargo test`, not per test.
+
+The sweep covers the regex rule catalogue in `src/vulnerabilities.rs`. The EIP
+analyzer keeps its own catalogue of titled patterns in `src/eip_analyzer.rs`
+(`EIPAnalyzer::create_eip_vulnerabilities`), which is private to that module and
+therefore out of reach; extending the sweep to it needs that constructor, or the
+`eip_vulnerabilities` field, made `pub(crate)`. The same applies to the titled
+detections in `advanced_analysis.rs`, `detections_2026.rs` and the DeFi
+analyzers, which build findings inline rather than from an enumerable list. Their
+findings carry no `RuleId`, which is also what stops them vouching for a catalogue
+rule that happens to share their title.
 
 ---
 
@@ -355,13 +541,99 @@ Important properties of this mode:
 
 ---
 
+## Recall: does it find real audit bugs?
+
+Everything above measures *noise* on small, planted cases. It cannot tell you
+whether the scanner finds the bugs professional auditors find in real code.
+`scripts/recall_benchmark.py` measures that: it scans a real protocol whose
+confirmed bugs are public and counts how many of them the scanner reports.
+
+```bash
+scripts/recall_benchmark.py                        # build, fetch, scan, score
+scripts/recall_benchmark.py --no-build --json      # scored result on stdout
+scripts/recall_benchmark.py --verify-only          # check the ground truth against the source
+scripts/recall_benchmark.py --from-json report.json --ground-truth benchmarks/recall/secondswap.json
+scripts/recall_benchmark.py -- --ai --ai-deep      # everything after `--` goes to the scanner
+```
+
+Arguments after `--` go to the scanner unchanged, so the same benchmark
+compares offline mode with the AI passes. **Runs with `--ai` make paid API
+calls.** Use `--save-report` to keep the raw report and re-score it later with
+`--from-json` without paying again.
+
+### Ground truth
+
+Each file in `benchmarks/recall/` pins an upstream repository at the audited
+commit and lists every confirmed High and Medium from the published report,
+with the line ranges the report cites. Only the scanned directory is fetched
+(sparse, blob-filtered) into `.bench-cache/recall/<name>/`; the upstream code
+is never vendored. Before scoring, the script checks that every cited location
+exists in the fetched source, and refuses to score if one does not.
+
+| Benchmark | Source | Bugs |
+| --- | --- | --- |
+| `secondswap` | Code4rena 2024-12, commit `214849c3` | 3 High, 20 Medium |
+
+Observed on `secondswap`, offline mode, 0.14.0 plus the SecondSwap false-positive
+fixes: 0 `MATCH`, 1 `LOCATION`, 22 `MISS`, a weighted recall of **2.2%**. The one
+`LOCATION` is a Low "Missing Event Emission" finding that happens to sit on M-04's
+lines. It does not describe M-04. Of the 39 findings, 7 are Medium or above and
+none is Critical or High. That is roughly what a pattern scanner should score on
+a business-logic contest, and it is the baseline the `--ai-scope protocol` passes
+(see `docs/AI_REVIEW.md`) are meant to raise. No AI run has been scored yet.
+
+### Scoring
+
+For each ground-truth bug the strongest finding wins:
+
+| Tier | Meaning | Weight |
+| --- | --- | ---: |
+| `MATCH` | Same file, within `--tolerance` lines (default 3) of a cited location, and the finding's title or description matches one of the bug's root-cause keywords. | 1 |
+| `LOCATION` | Right place, but the finding does not name the defect. | 0.5 |
+| `MISS` | Nothing near any cited location. | 0 |
+
+A `MATCH` two or more severity levels below the bug is demoted to `LOCATION`.
+One finding may `MATCH` several bugs, since it names each defect, but it earns
+at most one `LOCATION` credit: several bugs cite overlapping ranges in the same
+function, and a finding that names none of them should not count three times.
+A finding that already `MATCH`es a bug earns no `LOCATION` credit elsewhere.
+Keywords are matched only against what the finding *says* (title and
+description), never its code snippet: the snippet quotes the source, which
+would hand a keyword hit to any finding that merely sits on the right line.
+
+This is an automated **proxy** for grading by root cause and fix, and it leans
+generous: a keyword hit does not prove that the finding describes the same
+defect. Every hit is printed next to the finding that earned it. Read them
+before quoting a number, and treat the result as a trend line between
+versions, not an accuracy claim. The run also prints how many Medium+ findings
+sit near no known bug. That count is not proof of false positives (reports are
+not exhaustive), but it is the cheapest noise signal available.
+
+The benchmark is **advisory** and not part of CI: it needs the network and, in
+AI mode, an API budget. `--min-recall 0.25` turns it into a gate for local or
+scheduled use (exit 1 below the threshold).
+
+### Adding a benchmark
+
+Copy `benchmarks/recall/secondswap.json`. Pin the exact commit the contest
+audited, list out-of-scope files under `exclude`, give every bug the report's
+line ranges, and choose keywords that a correct finding would have to mention
+(the variable or concept at the heart of the bug, not generic words like
+"fee" when a sharper term exists). Then run `--verify-only`.
+
+---
+
 ## Files
 
 | Path | Role |
 | --- | --- |
 | `scripts/benchmark.sh` | Entry point: builds, scans, orchestrates. |
 | `scripts/bench_compare.py` | Aggregation, baseline comparison, diff table (stdlib only). |
+| `scripts/test_bench_compare.py` | Offline end-to-end tests of the comparison and baseline safeguards. |
 | `tests/corpus/clean/` | False-positive corpus. |
 | `tests/corpus/vuln/` | False-negative corpus, with `// EXPECT:` declarations. |
 | `tests/corpus/baseline.json` | Committed baseline, generated by a real run. |
+| `src/scanner.rs` | `rule_liveness_tests` — the dead-rule sweep, its allowlist, and the catalogue-id invariants the sweep rests on. |
 | `.github/workflows/ci.yml` | The `benchmark` job that gates merges. |
+| `scripts/recall_benchmark.py` | Recall against real audit findings (advisory, stdlib only). |
+| `benchmarks/recall/*.json` | Pinned ground truth for the recall benchmark. |

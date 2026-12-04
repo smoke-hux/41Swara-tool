@@ -664,9 +664,21 @@ impl DependencyAnalyzer {
 
         // Check for different ERC20 implementations. Ordered set: the names are printed
         // into the description, and a HashSet's `{:?}` order differed between runs.
+        //
+        // Only an IMPLEMENTATION counts: a file whose name starts with `ERC20` (`ERC20.sol`,
+        // `ERC20Upgradeable.sol`, `ERC20Permit.sol`, solmate/solady `tokens/ERC20.sol`).
+        // The substring test counted any path containing "ERC20", so a project's own
+        // `interface/IERC20.sol` next to OpenZeppelin's `SafeERC20.sol` -- an interface and
+        // a call-wrapper library, neither of which implements a token -- was reported as
+        // two conflicting ERC20 implementations.
         let erc20_sources: BTreeSet<_> = imports
             .iter()
-            .filter(|i| i.path.contains("ERC20"))
+            .filter(|i| {
+                i.path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|file| file.starts_with("ERC20"))
+            })
             .map(|i| {
                 if i.path.contains("openzeppelin") {
                     "OpenZeppelin"
@@ -811,5 +823,30 @@ mod tests {
         assert!(advisories[0]
             .description
             .contains("Import/version evidence does not establish exploitability"));
+    }
+
+    fn multiple_erc20(source: &str) -> bool {
+        DependencyAnalyzer::new()
+            .analyze(source)
+            .iter()
+            .any(|finding| finding.title == "Multiple ERC20 Implementations")
+    }
+
+    #[test]
+    fn interfaces_and_safe_erc20_are_not_erc20_implementations() {
+        // SecondSwap Marketplace: a local interface plus OpenZeppelin's call wrapper.
+        assert!(!multiple_erc20(
+            "import \"./interface/IERC20.sol\";\nimport \"@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol\";\ncontract M {}"
+        ));
+        assert!(!multiple_erc20(
+            "import \"@openzeppelin/contracts/token/ERC20/IERC20.sol\";\nimport \"solmate/utils/SafeTransferLib.sol\";\nimport \"./IERC20Metadata.sol\";\ncontract M {}"
+        ));
+    }
+
+    #[test]
+    fn two_erc20_implementations_are_still_reported() {
+        assert!(multiple_erc20(
+            "import \"@openzeppelin/contracts/token/ERC20/ERC20.sol\";\nimport \"solmate/tokens/ERC20.sol\";\ncontract M {}"
+        ));
     }
 }
