@@ -4127,13 +4127,13 @@ fn scan_abi_file(path: &PathBuf, args: &Args, ctx: &ScanContext) -> i32 {
     let abi_content = match std::fs::read_to_string(path) {
         Ok(content) => content,
         Err(e) => {
+            eprintln!("{} Failed to read file: {}", "Error:".red().bold(), e);
             let mut errors = ctx.input_errors.clone();
             errors.push(FileScanError {
                 file: path.to_string_lossy().to_string(),
                 kind: "unreadable",
                 error: format!("Failed to read ABI file: {e}"),
             });
-            report_scan_errors(&errors, 1, args.verbose);
             emit_failed_scan_document(args, &errors, 1, 0);
             return EXIT_SCAN_ERROR;
         }
@@ -4141,13 +4141,13 @@ fn scan_abi_file(path: &PathBuf, args: &Args, ctx: &ScanContext) -> i32 {
     let analysis = match abi_scanner.parse_abi(&abi_content) {
         Ok(analysis) => analysis,
         Err(e) => {
+            eprintln!("{} Failed to parse ABI: {}", "Error:".red().bold(), e);
             let mut errors = ctx.input_errors.clone();
             errors.push(FileScanError {
                 file: path.to_string_lossy().to_string(),
                 kind: "parse",
                 error: format!("Failed to parse ABI: {e}"),
             });
-            report_scan_errors(&errors, 1, args.verbose);
             emit_failed_scan_document(args, &errors, 1, 0);
             return EXIT_SCAN_ERROR;
         }
