@@ -668,6 +668,9 @@ impl AiSession {
                     vulns[idx].severity = VulnerabilitySeverity::Info;
                     vulns[idx].confidence = VulnerabilityConfidence::Low;
                     vulns[idx].confidence_percent = 20;
+                    // Reporting and SARIF rank by CVSS as well as severity. A
+                    // downgraded false positive must not retain its old risk score.
+                    crate::cvss::enrich_with_cvss(std::slice::from_mut(&mut vulns[idx]));
                     annotate(
                         &mut vulns[idx],
                         "AI-FalsePositive",
@@ -1715,6 +1718,35 @@ mod tests {
         assert!(out[0].title.starts_with("[AI-FalsePositive]"));
         assert!(report.dropped.is_empty());
         assert_eq!(report.downgraded, 1);
+    }
+
+    #[test]
+    fn false_positive_downgrades_refresh_cvss_score_and_vector() {
+        for policy in [FpPolicy::Downgrade, FpPolicy::Drop] {
+            let mock = MockProvider::new(vec![MockProvider::ok(
+                r#"{"verdicts":[{"id":0,"verdict":"false_positive","confidence":0.8,"reasoning":"guarded"}]}"#,
+            )]);
+            let mut config = cfg();
+            config.fp_policy = policy;
+            let session = session(mock, config);
+            let mut finding = vuln("Reentrancy", VulnerabilitySeverity::Critical, 5);
+            crate::cvss::enrich_with_cvss(std::slice::from_mut(&mut finding));
+            assert!(finding.cvss_score.unwrap() >= 9.0);
+
+            let (out, report) =
+                session.review_file(&PathBuf::from("Vault.sol"), SOURCE, vec![finding]);
+
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].severity, VulnerabilitySeverity::Info);
+            assert_eq!(out[0].confidence_percent, 20);
+            assert_eq!(out[0].cvss_score, Some(0.0));
+            assert!(out[0]
+                .cvss_vector
+                .as_deref()
+                .unwrap()
+                .ends_with("/C:N/I:N/A:N"));
+            assert_eq!(report.downgraded, 1);
+        }
     }
 
     #[test]

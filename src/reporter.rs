@@ -165,7 +165,7 @@ impl VulnerabilityReporter {
         line!("**Total Vulnerabilities**: {}", vulnerabilities.len());
         line!(
             "**Analysis Date**: {}",
-            chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
+            jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S UTC")
         );
         line!();
 
@@ -706,7 +706,7 @@ impl VulnerabilityReporter {
         let mut report = String::new();
         let total_files = self.files_scanned.unwrap_or(self.results.len());
         let total_vulnerabilities: usize = self.results.values().map(|v| v.len()).sum();
-        let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC");
+        let now = jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S UTC");
 
         // Header
         report.push_str("# 41Swara Smart Contract Security Report\n\n");

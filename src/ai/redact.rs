@@ -82,9 +82,10 @@ static API_KEY: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
         r"(?x)
         sk-ant-[A-Za-z0-9_\-]{16,}
-      | sk-[A-Za-z0-9]{24,}
+      | sk-[A-Za-z0-9_\-]{24,}
       | AKIA[0-9A-Z]{16}
       | gh[pousr]_[A-Za-z0-9]{20,}
+      | github_pat_[A-Za-z0-9_]{20,}
       | xox[baprs]-[A-Za-z0-9\-]{10,}
       | AIza[0-9A-Za-z_\-]{30,}
     ",
@@ -206,29 +207,68 @@ pub fn redact(input: &str) -> Redacted {
 #[cfg(test)]
 mod tests {
 
-    // The strings below are fake credentials whose only purpose is to give the
-    // redactor something to strip. Source-text secret scanners (GitGuardian, in CI)
-    // flag them regardless, so each is split across a `concat!` and rejoined at
-    // compile time: `redact` still receives byte-for-byte what it always did.
+    // Build deliberately unsigned, synthetic shapes at runtime. These fixtures
+    // exercise the redactor without copying credentials or complete token literals
+    // into repository history. The JWT-shaped header is not valid JSON and its
+    // signature is intentionally too short to be an HS256 signature.
     #[test]
     fn removes_bearer_tokens_jwts_and_credentialed_urls() {
-        let key = concat!("sk-", "abc123DEF456ghi789");
-        let jwt = concat!(
-            "eyJhbGciOiJIUzI1NiJ9.",
-            "eyJzdWIiOiIxMjM0NTYifQ.",
-            "dBjftJeZ4CVPmB92K27u"
+        let key = format!("fixture_{}", "x".repeat(32));
+        let jwt = format!(
+            "{}{}.{}.{}",
+            "eyJ",
+            "A".repeat(12),
+            "B".repeat(16),
+            "C".repeat(8)
         );
-        let project = concat!("abcd1234", "efgh");
+        let project = format!("project_fixture_{}", "x".repeat(12));
         let src = format!(
-            "// curl -H 'Authorization: Bearer {key}' https://x\n\
+            "// curl -H 'Authorization: Bearer {key}' https://example.invalid\n\
              // token {jwt}\n\
-             string constant RPC = \"https://mainnet.infura.io/v3/?projectId={project}\";\n"
+             string constant RPC = \"https://example.invalid/rpc?projectId={project}\";\n"
         );
         let out = redact(&src);
-        assert!(!out.text.contains(key), "{}", out.text);
-        assert!(!out.text.contains("eyJhbGciOiJIUzI1NiJ9."), "{}", out.text);
-        assert!(!out.text.contains(project), "{}", out.text);
-        assert!(out.kinds.contains(&SecretKind::Credential));
+        assert!(!out.text.contains(&key));
+        assert!(!out.text.contains(&jwt));
+        assert!(!out.text.contains(&project));
+        assert_eq!(out.count, 3);
+        assert_eq!(out.kinds, vec![SecretKind::Credential]);
+        assert_eq!(out.text.matches("<REDACTED_CREDENTIAL>").count(), 3);
+    }
+
+    #[test]
+    fn removes_complete_scoped_provider_tokens_in_plain_text() {
+        // No secret assignment or Bearer header: the provider-token rule must
+        // remove the whole value, including hyphens and underscores in the body.
+        for prefix in ["sk-proj-", "sk-svcacct-", "github_pat_"] {
+            let token = format!("{prefix}{}_{}", "a".repeat(24), "b".repeat(24));
+            let out = redact(&format!("// deployment credential: {token}\nuint x;"));
+            assert_eq!(
+                out.text,
+                "// deployment credential: <REDACTED_API_KEY>\nuint x;"
+            );
+            assert_eq!(out.kinds, vec![SecretKind::ApiKey]);
+            assert_eq!(out.count, 1);
+        }
+    }
+
+    #[test]
+    fn credential_redaction_handles_case_and_multiple_url_parameters() {
+        let token = format!("fixture_{}+/=", "x".repeat(20));
+        let query = format!("fixture_{}", "y".repeat(20));
+        let src = format!(
+            "authorization: bEaReR {token}\nhttps://example.invalid/rpc?API_KEY={query}&network=main&access_token={query}"
+        );
+        let out = redact(&src);
+        assert!(!out.text.contains(&token));
+        assert!(!out.text.contains(&query));
+        assert!(out.text.contains("&network=main"));
+        assert_eq!(out.count, 3);
+        assert_eq!(out.kinds, vec![SecretKind::Credential]);
+        // Redaction placeholders must remain stable if a prompt is scrubbed twice.
+        let repeated = redact(&out.text);
+        assert_eq!(repeated.text, out.text);
+        assert_eq!(repeated.count, 0);
     }
 
     #[test]

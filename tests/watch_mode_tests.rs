@@ -424,3 +424,44 @@ enabled = true
     assert_eq!(fresh, SeveritySummary::default());
     assert_eq!(watched, fresh, "watch retained the disabled custom rule");
 }
+
+#[test]
+fn severity_overrides_are_applied_before_watch_selection_and_reloaded() {
+    let scratch = Scratch::new();
+    scratch.write(
+        "src/Marker.sol",
+        "pragma solidity 0.8.24;\ncontract Marker {\nuint256 public marker;\n}\n",
+    );
+    let policy = r#"[[rules]]
+id = "WATCH-OVERRIDE"
+title = "Watch severity override marker"
+description = "A custom rule for the watch fixture"
+severity = "Low"
+pattern = "uint256 public marker"
+recommendation = "Review fixture only"
+
+[[overrides]]
+rule_id = "WATCH-OVERRIDE"
+severity = "High"
+"#;
+    scratch.write(".41swara.toml", policy);
+    let mut watch = ScannerProcess::spawn(&scratch.0, true);
+    assert_eq!(
+        watch.wait_for_scan(0),
+        SeveritySummary {
+            total: 1,
+            critical: 0,
+            high: 1
+        },
+        "the Low finding must be promoted before the High severity floor"
+    );
+
+    scratch.write(
+        ".41swara.toml",
+        &policy.replace("severity = \"High\"", "severity = \"Info\""),
+    );
+    assert_eq!(watch.wait_for_scan(1), SeveritySummary::default());
+
+    scratch.write(".41swara.toml", policy);
+    assert_eq!(watch.wait_for_scan(2), fresh_summary(&scratch.0));
+}

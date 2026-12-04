@@ -2,14 +2,13 @@
 name = "solidity_scanner"
 version = "0.14.0"
 edition = "2021"
-# Matches the CI msrv job and the README badge; lets clippy flag post-1.85 std APIs.
-rust-version = "1.85"
+# Matches CI and README; git2 0.21's security fixes require Rust 1.87.
+rust-version = "1.87"
 default-run = "41swara"
 description = "High-performance smart contract vulnerability scanner for Ethereum Foundation and blockchain security researchers"
 authors = ["41Swara Security Team"]
 license = "MIT"
 readme = "README.md"
-homepage = "https://github.com/41swara/smart-contract-scanner"
 repository = "https://github.com/41swara/smart-contract-scanner"
 keywords = ["solidity", "security", "smart-contracts", "blockchain", "audit"]
 categories = ["development-tools", "command-line-utilities"]
@@ -31,14 +30,14 @@ colored = "2.1"
 walkdir = "2.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-chrono = { version = "0.4", features = ["serde"] }
+jiff = { version = "0.2.26", default-features = false, features = ["std"] }
 
 # Performance improvements
 rayon = "1.8"                 # Parallel file scanning (4-10x speedup)
 once_cell = "1.19"            # Lazy static regex compilation for better performance
 
 # Git integration
-git2 = "0.20"                 # Git diff mode for incremental scanning
+git2 = "0.21"                 # Local Git diff mode; network transports are unnecessary
 
 # File watching
 notify = "6.1"                # Watch mode for continuous scanning

@@ -28,6 +28,30 @@ const MAX_FILES: usize = 512;
 const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024; // 32 MiB
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Scanner-owned cleanup metadata. Provider source paths must never occupy it.
+pub(crate) const FETCH_MANIFEST: &str = ".41swara-fetch.json";
+
+fn reject_fetch_metadata_path(root: &Path, path: &Path) -> Result<(), OnchainError> {
+    let reserved = path
+        .strip_prefix(root)
+        .ok()
+        .and_then(|relative| relative.components().next())
+        .and_then(|component| component.as_os_str().to_str())
+        .is_some_and(|name| {
+            // Reserve the aliases Windows resolves to the same filename too,
+            // so a bundle cannot become dangerous when used on another platform.
+            name.trim_end_matches(['.', ' '])
+                .eq_ignore_ascii_case(FETCH_MANIFEST)
+        });
+    if reserved {
+        return Err(OnchainError::UnsafePath(format!(
+            "{} occupies reserved scanner metadata {FETCH_MANIFEST}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Supported chains for verified-source lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chain {
@@ -407,36 +431,52 @@ impl SourceFetcher {
                     self.max_total_bytes
                 )));
             }
-            let dest = sanitize_relative_path(out_dir, &f.path)?;
+            let dest = sanitize_relative_path(Path::new(""), &f.path)?;
+            reject_fetch_metadata_path(Path::new(""), &dest)?;
             resolved.push((dest, &f.content));
         }
 
         // `sanitize_relative_path` rejects `..`/absolute/drive paths LEXICALLY, which is
         // not enough on its own: a symlinked directory already present inside `out_dir`
         // would be followed and the write would land outside it. So the root is resolved
-        // once and every parent directory is re-checked against it after creation, and the
-        // file itself is created with `create_new` so an existing symlink is never
-        // followed.
+        // once and parents are resolved ONE component at a time. Calling
+        // `create_dir_all` before checking containment can create new directories
+        // through an existing symlink outside the root. The file itself is created
+        // with `create_new` so an existing symlink is never followed.
         std::fs::create_dir_all(out_dir).map_err(|e| OnchainError::Io(e.to_string()))?;
         let root = out_dir
             .canonicalize()
             .map_err(|e| OnchainError::Io(e.to_string()))?;
 
         let mut written = Vec::with_capacity(resolved.len());
-        for (dest, content) in resolved {
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| OnchainError::Io(e.to_string()))?;
-                let real_parent = parent
-                    .canonicalize()
-                    .map_err(|e| OnchainError::Io(e.to_string()))?;
-                if !real_parent.starts_with(&root) {
-                    return Err(OnchainError::UnsafePath(format!(
-                        "{} resolves outside {}",
-                        dest.display(),
-                        root.display()
-                    )));
+        for (relative, content) in resolved {
+            let mut parent = root.clone();
+            if let Some(dirs) = relative.parent() {
+                for component in dirs.components() {
+                    let next = parent.join(component.as_os_str());
+                    // An internal directory alias can resolve back to the root.
+                    // Check before creating a directory in the manifest's place.
+                    reject_fetch_metadata_path(&root, &next)?;
+                    match std::fs::create_dir(&next) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(OnchainError::Io(e.to_string())),
+                    }
+                    parent = next
+                        .canonicalize()
+                        .map_err(|e| OnchainError::Io(e.to_string()))?;
+                    if !parent.starts_with(&root) {
+                        return Err(OnchainError::UnsafePath(format!(
+                            "{} resolves outside {}",
+                            next.display(),
+                            root.display()
+                        )));
+                    }
                 }
             }
+            // Sanitisation guarantees a final normal component and no traversal.
+            let dest = parent.join(relative.file_name().expect("sanitised source filename"));
+            reject_fetch_metadata_path(&root, &dest)?;
             let mut handle = match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -859,6 +899,162 @@ mod tests {
         assert!(written[0].starts_with(root.canonicalize().unwrap()));
         assert_eq!(std::fs::read_to_string(&written[0]).unwrap(), "// vault");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_sources_never_creates_directories_through_an_outside_symlink() {
+        for target_exists in [false, true] {
+            let temp = crate::cache::tests::TestDirectory::new();
+            let out = temp.0.join("out");
+            let outside = temp.0.join("outside");
+            std::fs::create_dir(&out).unwrap();
+            if target_exists {
+                std::fs::create_dir(&outside).unwrap();
+            }
+            std::os::unix::fs::symlink(&outside, out.join("contracts")).unwrap();
+            let files = [SourceFile {
+                path: "contracts/new/nested/Escape.sol".into(),
+                content: "// escaped".into(),
+            }];
+
+            assert!(SourceFetcher::default()
+                .write_sources(&out, &files)
+                .is_err());
+            assert!(!outside.join("new").exists());
+            assert_eq!(outside.exists(), target_exists);
+            if target_exists {
+                assert_eq!(std::fs::read_dir(outside).unwrap().count(), 0);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_sources_resolves_internal_aliases_and_explicit_output_symlinks() {
+        let temp = crate::cache::tests::TestDirectory::new();
+        let out = temp.0.join("out");
+        let alias = temp.0.join("alias");
+        std::fs::create_dir_all(out.join("actual")).unwrap();
+        std::os::unix::fs::symlink(&out, &alias).unwrap();
+        std::os::unix::fs::symlink(out.join("actual"), out.join("contracts")).unwrap();
+        let files = [SourceFile {
+            path: "contracts/new/Vault.sol".into(),
+            content: "// vault".into(),
+        }];
+
+        let written = SourceFetcher::default()
+            .write_sources(&alias, &files)
+            .unwrap();
+        assert_eq!(
+            written,
+            vec![out.canonicalize().unwrap().join("actual/new/Vault.sol")]
+        );
+        assert_eq!(std::fs::read_to_string(&written[0]).unwrap(), "// vault");
+    }
+
+    #[test]
+    fn write_sources_reserves_cleanup_manifest_before_writing_any_source() {
+        let temp = crate::cache::tests::TestDirectory::new();
+        let out = temp.0.join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("Keep.sol"), "unrelated source").unwrap();
+        std::fs::write(out.join(FETCH_MANIFEST), "[]").unwrap();
+        for path in [
+            FETCH_MANIFEST,
+            "./.41swara-fetch.json",
+            ".41SWARA-FETCH.JSON",
+            ".41swara-fetch.json.",
+            ".41swara-fetch.json ",
+            ".41swara-fetch.json/Hidden.sol",
+        ] {
+            let files = [
+                SourceFile {
+                    path: "New.sol".into(),
+                    content: "// new".into(),
+                },
+                SourceFile {
+                    path: path.into(),
+                    content: "[\"Keep.sol\"]".into(),
+                },
+            ];
+            assert!(
+                matches!(
+                    SourceFetcher::default().write_sources(&out, &files),
+                    Err(OnchainError::UnsafePath(_))
+                ),
+                "{path}"
+            );
+            assert!(
+                !out.join("New.sol").exists(),
+                "validate the entire bundle first"
+            );
+            assert_eq!(
+                std::fs::read_to_string(out.join(FETCH_MANIFEST)).unwrap(),
+                "[]"
+            );
+            assert_eq!(
+                std::fs::read_to_string(out.join("Keep.sol")).unwrap(),
+                "unrelated source"
+            );
+        }
+        // The same filename below an ordinary directory does not own root metadata.
+        let written = SourceFetcher::default()
+            .write_sources(
+                &out,
+                &[SourceFile {
+                    path: format!("nested/{FETCH_MANIFEST}"),
+                    content: "// ordinary source".into(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(out.join(FETCH_MANIFEST)).unwrap(),
+            "[]"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_sources_rejects_internal_aliases_to_cleanup_metadata() {
+        for manifest_exists in [false, true] {
+            let temp = crate::cache::tests::TestDirectory::new();
+            let out = temp.0.join("out");
+            std::fs::create_dir(&out).unwrap();
+            std::fs::write(out.join("Keep.sol"), "unrelated source").unwrap();
+            if manifest_exists {
+                std::fs::write(out.join(FETCH_MANIFEST), "[]").unwrap();
+            }
+            std::os::unix::fs::symlink(&out, out.join("alias")).unwrap();
+            for path in [
+                format!("alias/{FETCH_MANIFEST}"),
+                format!("alias/{FETCH_MANIFEST}/Hidden.sol"),
+            ] {
+                assert!(matches!(
+                    SourceFetcher::default().write_sources(
+                        &out,
+                        &[SourceFile {
+                            path,
+                            content: "[\"Keep.sol\"]".into(),
+                        }]
+                    ),
+                    Err(OnchainError::UnsafePath(_))
+                ));
+                if manifest_exists {
+                    assert_eq!(
+                        std::fs::read_to_string(out.join(FETCH_MANIFEST)).unwrap(),
+                        "[]"
+                    );
+                } else {
+                    assert!(!out.join(FETCH_MANIFEST).exists());
+                }
+                assert_eq!(
+                    std::fs::read_to_string(out.join("Keep.sol")).unwrap(),
+                    "unrelated source"
+                );
+            }
+        }
     }
 
     /// A fetch that failed part-way leaves files behind and no manifest, so the next

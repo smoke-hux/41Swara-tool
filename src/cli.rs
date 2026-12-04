@@ -1059,8 +1059,7 @@ fn apply_custom_rule_identity(
     }
 }
 
-/// Apply CLI filters (overrides, confidence threshold, SWC include/exclude, baseline,
-/// threat model) to one file's findings. Mutates the vector in place.
+/// Apply finding policy, then reporting filters, to one file's findings.
 ///
 /// `file` is the scanned path, needed because a baseline fingerprint is per file.
 fn apply_filters(
@@ -1070,16 +1069,29 @@ fn apply_filters(
     file: &Path,
     matched_overrides: &mut std::collections::BTreeSet<String>,
 ) {
-    // v0.8.0: Suppress [Threat Model] findings unless --show-threat-model is set
-    if !args.show_threat_model {
-        vulns.retain(|v| !v.title.starts_with("[Threat Model]"));
-    }
-
     // Custom-rule identity first: `--include-swc PROJ-001` and `[[overrides]]` both key
     // off the reported id.
     apply_custom_rule_identity(vulns, &ctx.custom_rules);
     ctx.overrides
         .apply(vulns, &ctx.custom_rules, matched_overrides);
+
+    apply_reporting_filters(vulns, args, ctx, file);
+}
+
+/// Select findings using their final metadata. Kept separate from overrides so an
+/// AI downgrade can be filtered without applying a configured severity twice.
+fn apply_reporting_filters(
+    vulns: &mut Vec<Vulnerability>,
+    args: &Args,
+    ctx: &ScanContext,
+    file: &Path,
+) {
+    // Overrides must run before this floor: promotions can make a finding visible,
+    // and demotions must not leave a finding below the requested severity in a report.
+    vulns.retain(|v| args.min_severity.matches(&v.severity));
+    if !args.show_threat_model {
+        vulns.retain(|v| !v.title.starts_with("[Threat Model]"));
+    }
 
     // Filter by confidence threshold
     if let Some(threshold) = args.confidence_threshold {
@@ -1799,7 +1811,7 @@ fn save_markdown_report(
                 }
             })
             .collect();
-        let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+        let timestamp = jiff::Timestamp::now().strftime("%Y%m%d_%H%M%S");
         let reports_dir = PathBuf::from("reports");
         if !reports_dir.exists() {
             let _ = std::fs::create_dir_all(&reports_dir);
@@ -2326,9 +2338,7 @@ fn process_file(args: &Args, ctx: &ScanContext, path: &PathBuf) -> i32 {
                         vulnerabilities = one.into_iter().flat_map(|(_, v)| v).collect();
                     }
 
-                    // Apply severity filter
-                    vulnerabilities.retain(|v| args.min_severity.matches(&v.severity));
-                    // Apply CLI filters (overrides, confidence, SWC, baseline)
+                    // Apply policy before reporting filters, including severity.
                     let mut matched_overrides = std::collections::BTreeSet::new();
                     apply_filters(
                         &mut vulnerabilities,
@@ -2337,7 +2347,6 @@ fn process_file(args: &Args, ctx: &ScanContext, path: &PathBuf) -> i32 {
                         path,
                         &mut matched_overrides,
                     );
-                    report_override_usage(args, ctx, &matched_overrides);
 
                     // AI review (opt-in). Strictly additive: any failure leaves
                     // `vulnerabilities` exactly as the offline scanner produced it.
@@ -2354,8 +2363,15 @@ fn process_file(args: &Args, ctx: &ScanContext, path: &PathBuf) -> i32 {
                                     est.usd
                                 );
                             }
-                            let (reviewed, mut ai_report) =
-                                session.review_file(path, &source, vulnerabilities);
+                            let (reviewed, mut ai_report) = review_ai_file(
+                                &session,
+                                path,
+                                &source,
+                                vulnerabilities,
+                                args,
+                                ctx,
+                                &mut matched_overrides,
+                            );
                             vulnerabilities = reviewed;
                             if session.protocol_scope() {
                                 let root = path.parent().unwrap_or_else(|| Path::new("."));
@@ -2366,6 +2382,8 @@ fn process_file(args: &Args, ctx: &ScanContext, path: &PathBuf) -> i32 {
                                     std::slice::from_ref(path),
                                     &mut one,
                                     args,
+                                    ctx,
+                                    &mut matched_overrides,
                                 );
                                 ai_report.merge(protocol);
                                 vulnerabilities = one.into_iter().flat_map(|(_, v)| v).collect();
@@ -2374,6 +2392,7 @@ fn process_file(args: &Args, ctx: &ScanContext, path: &PathBuf) -> i32 {
                             print_ai_report(&ai_report, args.quiet);
                         }
                     }
+                    report_override_usage(args, ctx, &matched_overrides);
 
                     // Generate Foundry PoC tests if requested
                     if args.foundry_correlate {
@@ -2419,7 +2438,7 @@ fn process_file(args: &Args, ctx: &ScanContext, path: &PathBuf) -> i32 {
 
                     // Build a reporter for both terminal output and report saving
                     let mut reporter = VulnerabilityReporter::new(&args.format);
-                    reporter.set_scan_stats(1, 0);
+                    reporter.set_scan_stats(1, ctx.input_errors.len());
                     reporter.set_show_fixes(args.show_fixes);
                     if let Some(ref info) = compiler_info {
                         reporter.set_compiler_info(path, info.clone());
@@ -2441,9 +2460,9 @@ fn process_file(args: &Args, ctx: &ScanContext, path: &PathBuf) -> i32 {
                             "files_scanned": 1,
                             "files_discovered": 1,
                             "files_with_findings": usize::from(!vulnerabilities.is_empty()),
-                            "files_errored": 0,
-                            "scan_complete": true,
-                            "errors": [],
+                            "files_errored": ctx.input_errors.len(),
+                            "scan_complete": ctx.input_errors.is_empty(),
+                            "errors": &ctx.input_errors,
                             "total_vulnerabilities": vulnerabilities.len(),
                             // Kept at the top level for backward compatibility; also
                             // inside `results[]`, where a directory scan carries it.
@@ -2463,8 +2482,11 @@ fn process_file(args: &Args, ctx: &ScanContext, path: &PathBuf) -> i32 {
                         );
                     } else if args.format == "sarif" {
                         let sarif_results = vec![(path.clone(), vulnerabilities.clone())];
-                        let sarif_report =
-                            SarifReport::new(sarif_results, env!("CARGO_PKG_VERSION"));
+                        let sarif_report = SarifReport::with_scan_errors(
+                            sarif_results,
+                            env!("CARGO_PKG_VERSION"),
+                            &sarif_scan_errors(&ctx.input_errors),
+                        );
                         machine_written = emit_machine_document(
                             args,
                             &serde_json::to_string_pretty(&sarif_report).unwrap_or_default(),
@@ -2506,10 +2528,12 @@ fn process_file(args: &Args, ctx: &ScanContext, path: &PathBuf) -> i32 {
                     )
                 }
                 Err(error) => {
-                    report_scan_errors(std::slice::from_ref(&error), 1, args.verbose);
+                    let mut errors = ctx.input_errors.clone();
+                    errors.push(error);
+                    report_scan_errors(&errors, 1, args.verbose);
                     // A machine-format consumer still gets a well-formed document that says
                     // what went wrong, instead of empty stdout it cannot parse.
-                    emit_failed_scan_document(args, &[error], 1, 0);
+                    emit_failed_scan_document(args, &errors, 1, 0);
                     EXIT_SCAN_ERROR
                 }
             }
@@ -2641,7 +2665,7 @@ fn get_git_modified_files(repo_path: &PathBuf, base_ref: &str) -> Result<Vec<Pat
             if !entry.status().is_wt_new() {
                 continue;
             }
-            let Some(rel) = entry.path().map(Path::new) else {
+            let Ok(rel) = entry.path().map(Path::new) else {
                 continue;
             };
             if rel.extension().is_none_or(|ext| ext != "sol") {
@@ -2929,7 +2953,6 @@ fn perform_quick_scan(
         };
         {
             let mut vulns = scan_result.vulnerabilities;
-            vulns.retain(|v| args.min_severity.matches(&v.severity));
             // The same reporting filters as a normal scan (confidence, SWC selection,
             // overrides, baseline, threat-model suppression), so a watch session and a
             // one-shot scan of the same tree agree.
@@ -3218,7 +3241,6 @@ fn process_directory(args: &Args, ctx: &ScanContext, dir: &PathBuf) -> i32 {
     let all_results: SharedResults<(PathBuf, Vec<Vulnerability>)> =
         Arc::new(Mutex::new(Vec::new()));
     let scan_errors: SharedResults<FileScanError> = Arc::new(Mutex::new(discovery_errors));
-    let min_severity = args.min_severity;
     let progress_ref = progress.as_ref();
 
     // Initialize cache if --cache is enabled
@@ -3267,7 +3289,7 @@ fn process_directory(args: &Args, ctx: &ScanContext, dir: &PathBuf) -> i32 {
             if let Ok(content) = std::fs::read_to_string(file_path) {
                 let path_str = file_path.to_string_lossy().to_string();
                 if cache.is_cached(&path_str, &content) {
-                    if let Some(mut vulns) = cache.get(&path_str) {
+                    if let Some(vulns) = cache.get(&path_str) {
                         // The cache holds findings only; the compiler block is re-derived
                         // so a warm scan's document matches a cold one exactly.
                         if let Some(info) = compiler_info_of(&content) {
@@ -3276,7 +3298,6 @@ fn process_directory(args: &Args, ctx: &ScanContext, dir: &PathBuf) -> i32 {
                                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                                 .insert(file_path.clone(), info);
                         }
-                        vulns.retain(|v| min_severity.matches(&v.severity));
                         if !vulns.is_empty() {
                             all_results.lock().unwrap().push((file_path.clone(), vulns));
                         }
@@ -3292,7 +3313,7 @@ fn process_directory(args: &Args, ctx: &ScanContext, dir: &PathBuf) -> i32 {
 
         match scan_file_guarded(&scanner, file_path) {
             Ok(scan_result) => {
-                let mut vulns = scan_result.vulnerabilities;
+                let vulns = scan_result.vulnerabilities;
                 if let Some(info) = scan_result.compiler_info {
                     compiler_infos
                         .lock()
@@ -3307,9 +3328,6 @@ fn process_directory(args: &Args, ctx: &ScanContext, dir: &PathBuf) -> i32 {
                         cache.put(&path_str, &content, &vulns);
                     }
                 }
-
-                // Apply severity filter
-                vulns.retain(|v| min_severity.matches(&v.severity));
 
                 if !vulns.is_empty() {
                     all_results.lock().unwrap().push((file_path.clone(), vulns));
@@ -3385,7 +3403,6 @@ fn process_directory(args: &Args, ctx: &ScanContext, dir: &PathBuf) -> i32 {
     for (path, vulns) in &mut results {
         apply_filters(vulns, args, ctx, path, &mut matched_overrides);
     }
-    report_override_usage(args, ctx, &matched_overrides);
     // AI review (opt-in). One session for the whole scan, so the spend cap and the
     // verdict cache are shared across every file.
     if let Some(session) = build_ai_session(args) {
@@ -3394,7 +3411,15 @@ fn process_directory(args: &Args, ctx: &ScanContext, dir: &PathBuf) -> i32 {
             let Ok(source) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            let (reviewed, report) = session.review_file(path, &source, std::mem::take(vulns));
+            let (reviewed, report) = review_ai_file(
+                &session,
+                path,
+                &source,
+                std::mem::take(vulns),
+                args,
+                ctx,
+                &mut matched_overrides,
+            );
             *vulns = reviewed;
             ai_report.merge(report);
         }
@@ -3406,12 +3431,21 @@ fn process_directory(args: &Args, ctx: &ScanContext, dir: &PathBuf) -> i32 {
                 .filter(|f| !scan_errors.iter().any(|e| e.file == f.to_string_lossy()))
                 .cloned()
                 .collect();
-            let protocol = run_ai_protocol_pass(&session, dir, &scanned, &mut results, args);
+            let protocol = run_ai_protocol_pass(
+                &session,
+                dir,
+                &scanned,
+                &mut results,
+                args,
+                ctx,
+                &mut matched_overrides,
+            );
             ai_report.merge(protocol);
         }
         session.finish();
         print_ai_report(&ai_report, args.quiet);
     }
+    report_override_usage(args, ctx, &matched_overrides);
 
     // Remove files that ended up with no findings after filtering
     results.retain(|(_, vulns)| !vulns.is_empty());
@@ -3739,7 +3773,6 @@ fn run_project_analysis(dir: &Path, args: &Args, ctx: &ScanContext) -> i32 {
     // critical paths were computed over findings the same command had excluded.
     let mut matched_overrides = std::collections::BTreeSet::new();
     let result = match project_scanner.scan_project_with(|path, vulns| {
-        vulns.retain(|v| args.min_severity.matches(&v.severity));
         apply_filters(vulns, args, ctx, path, &mut matched_overrides);
     }) {
         Ok(result) => result,
@@ -3749,7 +3782,12 @@ fn run_project_analysis(dir: &Path, args: &Args, ctx: &ScanContext) -> i32 {
         }
     };
 
-    if !emit_text_document(args, &project_scanner.render_analysis_report(&result)) {
+    let document = format!(
+        "{}{}",
+        scan_error_report_notice(&ctx.input_errors),
+        project_scanner.render_analysis_report(&result)
+    );
+    if !emit_text_document(args, &document) {
         return EXIT_SCAN_ERROR;
     }
 
@@ -3789,7 +3827,6 @@ fn scan_file_clean_report(
     };
 
     let mut vulnerabilities = scan_result.vulnerabilities;
-    vulnerabilities.retain(|v| args.min_severity.matches(&v.severity));
     let mut matched_overrides = std::collections::BTreeSet::new();
     apply_filters(
         &mut vulnerabilities,
@@ -3802,7 +3839,12 @@ fn scan_file_clean_report(
 
     let mut reporter = VulnerabilityReporter::new("text");
     reporter.set_show_fixes(args.show_fixes);
-    if !emit_text_document(args, &reporter.render_clean_report(path, &vulnerabilities)) {
+    let document = format!(
+        "{}{}",
+        scan_error_report_notice(&ctx.input_errors),
+        reporter.render_clean_report(path, &vulnerabilities)
+    );
+    if !emit_text_document(args, &document) {
         return EXIT_SCAN_ERROR;
     }
     exit_code_for(&vulnerabilities, args, &ctx.input_errors, None)
@@ -3824,7 +3866,6 @@ fn scan_file_professional_audit(
     };
 
     let mut vulnerabilities = scan_result.vulnerabilities;
-    vulnerabilities.retain(|v| args.min_severity.matches(&v.severity));
     let mut matched_overrides = std::collections::BTreeSet::new();
     apply_filters(
         &mut vulnerabilities,
@@ -3837,7 +3878,12 @@ fn scan_file_professional_audit(
 
     let mut professional_reporter = ProfessionalReporter::new(audit_info(args));
     professional_reporter.add_vulnerabilities(vulnerabilities.clone(), &path.to_string_lossy());
-    if !emit_text_document(args, &professional_reporter.generate_professional_report()) {
+    let document = format!(
+        "{}{}",
+        scan_error_report_notice(&ctx.input_errors),
+        professional_reporter.generate_professional_report()
+    );
+    if !emit_text_document(args, &document) {
         return EXIT_SCAN_ERROR;
     }
     exit_code_for(&vulnerabilities, args, &ctx.input_errors, None)
@@ -3845,10 +3891,9 @@ fn scan_file_professional_audit(
 
 /// Audit metadata shared by the single-file and directory audit paths.
 fn audit_info(args: &Args) -> AuditInfo {
-    use chrono::Utc;
     let project_name = args.project.as_deref().unwrap_or("Smart Contract Project");
     let sponsor = args.sponsor.as_deref().unwrap_or("Unknown Sponsor");
-    let today = Utc::now().format("%B %d, %Y").to_string();
+    let today = jiff::Timestamp::now().strftime("%B %d, %Y").to_string();
     AuditInfo {
         project_name: format!("{} - Security Analysis", project_name),
         sponsor: sponsor.to_string(),
@@ -3862,27 +3907,16 @@ fn audit_info(args: &Args) -> AuditInfo {
 
 /// Generate a professional audit report scanning all .sol files in a directory.
 /// Uses parallel scanning with rayon for performance, then assembles the report sequentially.
-fn scan_directory_professional_audit(dir: &PathBuf, args: &Args, ctx: &ScanContext) -> i32 {
+fn scan_directory_professional_audit(dir: &Path, args: &Args, ctx: &ScanContext) -> i32 {
     let scanner = create_scanner(args, ctx);
 
     if !args.quiet {
         eprintln!("\n{} {}", "Scanning for audit:".green(), dir.display());
     }
 
-    let exclude_patterns = ctx.exclude.clone();
-
-    let sol_files: Vec<_> = WalkDir::new(dir)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "sol"))
-        .filter(|e| !should_exclude_file(e.path(), &ctx.root, &exclude_patterns))
-        .collect();
-
-    if sol_files.is_empty() {
-        eprintln!("{}", "No .sol files found in directory".yellow());
-        return 0;
-    }
+    let mut discovery_errors = ctx.input_errors.clone();
+    let mut excluded = 0;
+    let sol_files = discover_sol_files(dir, &ctx.exclude, &mut discovery_errors, &mut excluded);
 
     if !args.quiet {
         eprintln!(
@@ -3910,18 +3944,16 @@ fn scan_directory_professional_audit(dir: &PathBuf, args: &Args, ctx: &ScanConte
     // Parallel scan: collect (path, vulnerabilities) pairs
     let audit_results: SharedResults<(PathBuf, Vec<Vulnerability>)> =
         Arc::new(Mutex::new(Vec::new()));
-    let audit_errors: SharedResults<FileScanError> = Arc::new(Mutex::new(Vec::new()));
+    let audit_errors: SharedResults<FileScanError> = Arc::new(Mutex::new(discovery_errors));
     let progress_ref = progress.as_ref();
 
-    sol_files.par_iter().for_each(|entry| {
-        let path = entry.path().to_path_buf();
-
-        match scan_file_guarded(&scanner, &path) {
+    sol_files.par_iter().for_each(|path| {
+        match scan_file_guarded(&scanner, path) {
             Ok(scan_result) => {
                 audit_results
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push((path, scan_result.vulnerabilities));
+                    .push((path.clone(), scan_result.vulnerabilities));
             }
             Err(e) => {
                 audit_errors
@@ -3961,7 +3993,6 @@ fn scan_directory_professional_audit(dir: &PathBuf, args: &Args, ctx: &ScanConte
     // the baseline, `[[overrides]]` and the threat-model suppression were all ignored.
     let mut matched_overrides = std::collections::BTreeSet::new();
     for (path, vulns) in &mut results {
-        vulns.retain(|v| args.min_severity.matches(&v.severity));
         apply_filters(vulns, args, ctx, path, &mut matched_overrides);
     }
     report_override_usage(args, ctx, &matched_overrides);
@@ -3971,13 +4002,39 @@ fn scan_directory_professional_audit(dir: &PathBuf, args: &Args, ctx: &ScanConte
         professional_reporter.add_vulnerabilities(vulnerabilities.clone(), &relative);
     }
 
-    if !emit_text_document(args, &professional_reporter.generate_professional_report()) {
+    let document = format!(
+        "{}{}",
+        scan_error_report_notice(&audit_errors),
+        professional_reporter.generate_professional_report()
+    );
+    if !emit_text_document(args, &document) {
         return EXIT_SCAN_ERROR;
     }
 
-    audit_errors.extend(ctx.input_errors.iter().cloned());
     let all: Vec<Vulnerability> = results.into_iter().flat_map(|(_, v)| v).collect();
     exit_code_for(&all, args, &audit_errors, None)
+}
+
+/// Keep incomplete input visible inside saved reports, even when stdout/stderr
+/// and the process exit status are no longer available to the report's reader.
+fn scan_error_report_notice(errors: &[FileScanError]) -> String {
+    use std::fmt::Write as _;
+    if errors.is_empty() {
+        return String::new();
+    }
+    let mut notice = format!(
+        "> **Scan incomplete**: {} input or source error(s). Results cover only successfully analyzed inputs.\n\n",
+        errors.len()
+    );
+    for error in errors {
+        let _ = writeln!(
+            notice,
+            "- `{}` [{}]: {}",
+            error.file, error.kind, error.error
+        );
+    }
+    notice.push('\n');
+    notice
 }
 
 /// Generate a combined clean markdown report for all .sol files in a directory.
@@ -3994,26 +4051,14 @@ fn scan_directory_clean_report(
         eprintln!("\n{} {}", "Generating report for:".green(), dir.display());
     }
 
-    let sol_files: Vec<_> = WalkDir::new(dir)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "sol"))
-        .filter(|e| !should_exclude_file(e.path(), &ctx.root, &ctx.exclude))
-        .collect();
-
-    if sol_files.is_empty() {
-        eprintln!("{}", "No .sol files found".yellow());
-        return 0;
-    }
+    let mut not_scanned = ctx.input_errors.clone();
+    let mut excluded = 0;
+    let sol_files = discover_sol_files(dir, &ctx.exclude, &mut not_scanned, &mut excluded);
 
     // Ordered by path: a HashMap made the section order of this report differ between runs.
     let mut all_vulnerabilities: BTreeMap<PathBuf, Vec<Vulnerability>> = BTreeMap::new();
-    let mut not_scanned: Vec<FileScanError> = Vec::new();
-
-    for entry in &sol_files {
-        let path = entry.path().to_path_buf();
-        match scan_file_guarded(scanner, &path) {
+    for path in &sol_files {
+        match scan_file_guarded(scanner, path) {
             Ok(scan_result) => {
                 all_vulnerabilities.insert(path.clone(), scan_result.vulnerabilities);
             }
@@ -4027,7 +4072,6 @@ fn scan_directory_clean_report(
     // Same reporting filters as an ordinary scan.
     let mut matched_overrides = std::collections::BTreeSet::new();
     for (path, vulns) in all_vulnerabilities.iter_mut() {
-        vulns.retain(|v| args.min_severity.matches(&v.severity));
         apply_filters(vulns, args, ctx, path, &mut matched_overrides);
     }
     report_override_usage(args, ctx, &matched_overrides);
@@ -4037,19 +4081,13 @@ fn scan_directory_clean_report(
 
     let mut document = String::new();
     let _ = writeln!(document, "# Smart Contract Vulnerability Report\n");
+    document.push_str(&scan_error_report_notice(&not_scanned));
     let _ = writeln!(document, "**Directory**: `{}`", dir.display());
     let _ = writeln!(document, "**Files scanned**: {}", all_vulnerabilities.len());
-    if !not_scanned.is_empty() {
-        let _ = writeln!(
-            document,
-            "**Files not scanned**: {} (results are incomplete)",
-            not_scanned.len()
-        );
-    }
     let _ = writeln!(
         document,
         "**Date**: {}\n",
-        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
+        jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S UTC")
     );
 
     let total_vulns: usize = all_vulnerabilities.values().map(|v| v.len()).sum();
@@ -4068,7 +4106,6 @@ fn scan_directory_clean_report(
         return EXIT_SCAN_ERROR;
     }
 
-    not_scanned.extend(ctx.input_errors.iter().cloned());
     let all: Vec<Vulnerability> = all_vulnerabilities.into_values().flatten().collect();
     exit_code_for(&all, args, &not_scanned, None)
 }
@@ -4087,17 +4124,31 @@ fn scan_abi_file(path: &PathBuf, args: &Args, ctx: &ScanContext) -> i32 {
     // The scanner's own verbose output also goes to stdout.
     let abi_scanner = ABIScanner::new(args.verbose && !machine_format(args));
 
-    let abi_content = match std::fs::read(path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+    let abi_content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
         Err(e) => {
-            eprintln!("{} Failed to read file: {}", "Error:".red().bold(), e);
+            let mut errors = ctx.input_errors.clone();
+            errors.push(FileScanError {
+                file: path.to_string_lossy().to_string(),
+                kind: "unreadable",
+                error: format!("Failed to read ABI file: {e}"),
+            });
+            report_scan_errors(&errors, 1, args.verbose);
+            emit_failed_scan_document(args, &errors, 1, 0);
             return EXIT_SCAN_ERROR;
         }
     };
     let analysis = match abi_scanner.parse_abi(&abi_content) {
         Ok(analysis) => analysis,
         Err(e) => {
-            eprintln!("{} Failed to parse ABI: {}", "Error:".red().bold(), e);
+            let mut errors = ctx.input_errors.clone();
+            errors.push(FileScanError {
+                file: path.to_string_lossy().to_string(),
+                kind: "parse",
+                error: format!("Failed to parse ABI: {e}"),
+            });
+            report_scan_errors(&errors, 1, args.verbose);
+            emit_failed_scan_document(args, &errors, 1, 0);
             return EXIT_SCAN_ERROR;
         }
     };
@@ -4111,7 +4162,6 @@ fn scan_abi_file(path: &PathBuf, args: &Args, ctx: &ScanContext) -> i32 {
     }
 
     let mut vulnerabilities = abi_scanner.scan_abi(&analysis);
-    vulnerabilities.retain(|v| args.min_severity.matches(&v.severity));
     let mut matched_overrides = std::collections::BTreeSet::new();
     apply_filters(
         &mut vulnerabilities,
@@ -4130,9 +4180,9 @@ fn scan_abi_file(path: &PathBuf, args: &Args, ctx: &ScanContext) -> i32 {
             "files_scanned": 1,
             "files_discovered": 1,
             "files_with_findings": usize::from(!vulnerabilities.is_empty()),
-            "files_errored": 0,
-            "scan_complete": true,
-            "errors": [],
+            "files_errored": ctx.input_errors.len(),
+            "scan_complete": ctx.input_errors.is_empty(),
+            "errors": &ctx.input_errors,
             "total_vulnerabilities": vulnerabilities.len(),
             "min_severity_filter": format!("{:?}", args.min_severity),
             "abi": {
@@ -4152,13 +4202,24 @@ fn scan_abi_file(path: &PathBuf, args: &Args, ctx: &ScanContext) -> i32 {
         )
     } else if args.format == "sarif" {
         let sarif_results = vec![(path.clone(), vulnerabilities.clone())];
-        let sarif_report = SarifReport::new(sarif_results, env!("CARGO_PKG_VERSION"));
+        let sarif_report = SarifReport::with_scan_errors(
+            sarif_results,
+            env!("CARGO_PKG_VERSION"),
+            &sarif_scan_errors(&ctx.input_errors),
+        );
         emit_machine_document(
             args,
             &serde_json::to_string_pretty(&sarif_report).unwrap_or_default(),
         )
     } else {
-        emit_text_document(args, &render_abi_vulnerabilities(&vulnerabilities, path))
+        emit_text_document(
+            args,
+            &format!(
+                "{}{}",
+                scan_error_report_notice(&ctx.input_errors),
+                render_abi_vulnerabilities(&vulnerabilities, path)
+            ),
+        )
     };
 
     if !written {
@@ -4719,6 +4780,27 @@ fn ai_scope_flag_problem(args: &Args) -> Option<String> {
     None
 }
 
+/// Review already-filtered findings and apply the same policy to the file deep pass.
+fn review_ai_file(
+    session: &AiSession,
+    path: &Path,
+    source: &str,
+    vulns: Vec<Vulnerability>,
+    args: &Args,
+    ctx: &ScanContext,
+    matched_overrides: &mut std::collections::BTreeSet<String>,
+) -> (Vec<Vulnerability>, AiReport) {
+    let (mut reviewed, report) = session.review_file(path, source, vulns);
+    // review_file appends its deep-pass findings after the reviewed static findings.
+    // Only those new findings still need identity and severity overrides. Reapplying
+    // overrides to static findings here could undo the AI's false-positive downgrade.
+    let mut new = reviewed.split_off(reviewed.len().saturating_sub(report.ai_findings_added));
+    apply_reporting_filters(&mut reviewed, args, ctx, path);
+    apply_filters(&mut new, args, ctx, path, matched_overrides);
+    reviewed.extend(new);
+    (reviewed, report)
+}
+
 /// Run the protocol-scope deep pass (context, rounds, judge) over `files` and append the
 /// judged AI findings to `results`.
 ///
@@ -4730,6 +4812,8 @@ fn run_ai_protocol_pass(
     files: &[PathBuf],
     results: &mut Vec<(PathBuf, Vec<Vulnerability>)>,
     args: &Args,
+    ctx: &ScanContext,
+    matched_overrides: &mut std::collections::BTreeSet<String>,
 ) -> AiReport {
     let mut unreadable = Vec::new();
     let sources: Vec<(PathBuf, String)> = files
@@ -4784,9 +4868,8 @@ fn run_ai_protocol_pass(
     report.errors.extend(unreadable);
 
     for ((path, _), mut new) in sources.iter().zip(found) {
-        // The offline findings were filtered by --min-severity before this pass ran;
-        // hold AI findings to the same floor.
-        new.retain(|v| args.min_severity.matches(&v.severity));
+        // AI findings obey the same policy and reporting selectors as static findings.
+        apply_filters(&mut new, args, ctx, path, matched_overrides);
         if new.is_empty() {
             continue;
         }
@@ -4894,7 +4977,8 @@ fn fetch_onchain_source(args: &Args) -> Result<PathBuf, i32> {
     match SourceFetcher::new().fetch_verified_source(chain, addr, &args.fetch_out) {
         Ok(r) => {
             if let Err(e) = write_fetch_manifest(&args.fetch_out, &r.files_written) {
-                eprintln!("{} {e}", "Warning:".yellow());
+                eprintln!("{} {e}", "Error:".red().bold());
+                return Err(EXIT_SCAN_ERROR);
             }
             if !args.quiet {
                 eprintln!(
@@ -4919,8 +5003,7 @@ fn fetch_onchain_source(args: &Args) -> Result<PathBuf, i32> {
     }
 }
 
-/// Name of the manifest `--fetch` leaves behind so the next fetch can clean up after it.
-const FETCH_MANIFEST: &str = ".41swara-fetch.json";
+use crate::onchain::FETCH_MANIFEST;
 
 /// Remove the files a previous `--fetch` wrote into `out_dir`.
 ///
@@ -4928,27 +5011,57 @@ const FETCH_MANIFEST: &str = ".41swara-fetch.json";
 /// the directory, are removed — pointing `--fetch-out` at a directory with other content
 /// never deletes that content.
 fn clear_previous_fetch(out_dir: &Path) -> Result<(), String> {
-    let manifest_path = out_dir.join(FETCH_MANIFEST);
-    let Ok(content) = std::fs::read_to_string(&manifest_path) else {
-        return Ok(());
+    let root = match out_dir.canonicalize() {
+        Ok(root) => root,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "cannot resolve --fetch-out {}: {e}",
+                out_dir.display()
+            ))
+        }
     };
-    let files: Vec<String> = serde_json::from_str(&content).unwrap_or_default();
-    let root = out_dir
-        .canonicalize()
-        .map_err(|e| format!("cannot resolve --fetch-out {}: {e}", out_dir.display()))?;
+    let manifest_path = root.join(FETCH_MANIFEST);
+    let metadata = match std::fs::symlink_metadata(&manifest_path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot inspect the fetch manifest: {e}")),
+    };
+    if !metadata.is_file() {
+        return Err("the fetch manifest must be a regular file, not a symlink or directory".into());
+    }
+    let content = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("cannot read the fetch manifest: {e}"))?;
+    let files: Vec<String> = serde_json::from_str(&content)
+        .map_err(|e| format!("cannot parse the fetch manifest: {e}"))?;
     for relative in files {
         // The manifest is a file on disk and may have been edited or planted. Every entry
         // must be a plain relative path: `Path::starts_with` compares components LITERALLY,
         // so `root.join("../../etc/passwd")` is still judged to start with `root` and the
         // guard below waved it through -- this loop then deleted it.
         let rel = Path::new(&relative);
-        if rel
-            .components()
-            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        if rel.as_os_str().is_empty()
+            || rel
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
         {
             continue;
         }
         let candidate = root.join(rel);
+        // `symlink_metadata` only avoids following the FINAL component. Resolve
+        // parents first so `link/Old.sol`, where link points outside the root,
+        // cannot delete an unrelated regular file. Keep the final component
+        // unresolved so a listed symlink is unlinked without touching its target.
+        let Some(name) = candidate.file_name() else {
+            continue;
+        };
+        let Some(parent) = candidate.parent().and_then(|p| p.canonicalize().ok()) else {
+            continue;
+        };
+        if !parent.starts_with(&root) {
+            continue;
+        }
+        let candidate = parent.join(name);
         // `symlink_metadata` so a planted symlink is removed, never followed.
         let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
             continue;
@@ -4956,10 +5069,8 @@ fn clear_previous_fetch(out_dir: &Path) -> Result<(), String> {
         if !meta.is_file() && !meta.file_type().is_symlink() {
             continue;
         }
-        if !candidate.starts_with(&root) {
-            continue;
-        }
-        let _ = std::fs::remove_file(&candidate);
+        std::fs::remove_file(&candidate)
+            .map_err(|e| format!("cannot remove fetched source {}: {e}", candidate.display()))?;
         // Prune the directories the removed file leaves empty, up to the root.
         let mut parent = candidate.parent().map(Path::to_path_buf);
         while let Some(dir) = parent {
@@ -4972,7 +5083,8 @@ fn clear_previous_fetch(out_dir: &Path) -> Result<(), String> {
             parent = dir.parent().map(Path::to_path_buf);
         }
     }
-    let _ = std::fs::remove_file(&manifest_path);
+    std::fs::remove_file(&manifest_path)
+        .map_err(|e| format!("cannot remove the fetch manifest: {e}"))?;
     Ok(())
 }
 
@@ -4997,8 +5109,177 @@ fn write_fetch_manifest(out_dir: &Path, written: &[PathBuf]) -> Result<(), Strin
         .collect();
     let json = serde_json::to_string_pretty(&relative)
         .map_err(|e| format!("cannot serialise the fetch manifest: {e}"))?;
-    std::fs::write(out_dir.join(FETCH_MANIFEST), json)
+    // Cleanup removes the previous manifest before a fetch. Exclusive creation
+    // prevents a planted symlink (or hard link) from redirecting this write.
+    use std::io::Write as _;
+    let mut manifest = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(root.join(FETCH_MANIFEST))
+        .map_err(|e| format!("cannot create the fetch manifest: {e}"))?;
+    manifest
+        .write_all(json.as_bytes())
         .map_err(|e| format!("cannot write the fetch manifest: {e}"))
+}
+
+#[cfg(test)]
+#[path = "cli_reporting_policy_tests.rs"]
+mod reporting_policy_tests;
+
+#[cfg(test)]
+mod fetch_cleanup_tests {
+    use super::{clear_previous_fetch, write_fetch_manifest, FETCH_MANIFEST};
+    use crate::cache::tests::TestDirectory;
+    use std::{fs, path::Path};
+
+    fn manifest(out: &Path, entries: &[&str]) {
+        fs::write(
+            out.join(FETCH_MANIFEST),
+            serde_json::to_vec(entries).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn fetch_cleanup_removes_only_recorded_files_and_empty_parents() {
+        let temp = TestDirectory::new();
+        let out = temp.0.join("fetched");
+        fs::create_dir_all(out.join("nested/deeper")).unwrap();
+        fs::create_dir(out.join("keep-directory")).unwrap();
+        fs::write(out.join("nested/deeper/Old.sol"), "old").unwrap();
+        fs::write(out.join("Keep.sol"), "keep").unwrap();
+        let outside = temp.0.join("outside.sol");
+        fs::write(&outside, "outside").unwrap();
+        manifest(
+            &out,
+            &[
+                "nested/deeper/Old.sol",
+                "nested/deeper/Old.sol",
+                "missing/Old.sol",
+                "keep-directory",
+                "",
+                ".",
+                "..",
+                "../outside.sol",
+                "nested/../../outside.sol",
+                outside.to_str().unwrap(),
+            ],
+        );
+
+        clear_previous_fetch(&out).unwrap();
+        assert!(out.is_dir());
+        assert!(!out.join("nested").exists());
+        assert!(out.join("keep-directory").is_dir());
+        assert_eq!(fs::read_to_string(out.join("Keep.sol")).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(outside).unwrap(), "outside");
+        assert!(!out.join(FETCH_MANIFEST).exists());
+        clear_previous_fetch(&out).unwrap();
+        clear_previous_fetch(&temp.0.join("never-created")).unwrap();
+    }
+
+    #[test]
+    fn fetch_cleanup_preserves_sources_when_manifest_is_malformed() {
+        let temp = TestDirectory::new();
+        fs::write(temp.0.join("Old.sol"), "old").unwrap();
+        for invalid in ["{", "{}", "null", "[\"Old.sol\", 1]"] {
+            fs::write(temp.0.join(FETCH_MANIFEST), invalid).unwrap();
+            assert!(clear_previous_fetch(&temp.0).is_err());
+            assert_eq!(fs::read_to_string(temp.0.join("Old.sol")).unwrap(), "old");
+            assert_eq!(
+                fs::read_to_string(temp.0.join(FETCH_MANIFEST)).unwrap(),
+                invalid
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_cleanup_does_not_follow_parent_symlinks_outside_root() {
+        let temp = TestDirectory::new();
+        let out = temp.0.join("fetched");
+        // Sharing a string prefix is not path containment.
+        let outside = temp.0.join("fetched-other");
+        fs::create_dir(&out).unwrap();
+        fs::create_dir_all(outside.join("nested")).unwrap();
+        fs::write(outside.join("nested/Victim.sol"), "outside").unwrap();
+        fs::write(out.join("Old.sol"), "old").unwrap();
+        std::os::unix::fs::symlink(&outside, out.join("link")).unwrap();
+        manifest(&out, &["link/nested/Victim.sol", "Old.sol"]);
+
+        clear_previous_fetch(&out).unwrap();
+        assert_eq!(
+            fs::read_to_string(outside.join("nested/Victim.sol")).unwrap(),
+            "outside"
+        );
+        assert!(outside.join("nested").is_dir());
+        assert!(fs::symlink_metadata(out.join("link"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!out.join("Old.sol").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_cleanup_unlinks_final_symlinks_without_touching_targets() {
+        let temp = TestDirectory::new();
+        let out = temp.0.join("fetched");
+        fs::create_dir(&out).unwrap();
+        let outside = temp.0.join("outside.sol");
+        fs::write(&outside, "outside").unwrap();
+        std::os::unix::fs::symlink(&outside, out.join("link.sol")).unwrap();
+        std::os::unix::fs::symlink(temp.0.join("missing.sol"), out.join("dangling.sol")).unwrap();
+        std::os::unix::fs::symlink(&temp.0, out.join("directory-link")).unwrap();
+        manifest(&out, &["link.sol", "dangling.sol", "directory-link"]);
+
+        clear_previous_fetch(&out).unwrap();
+        assert_eq!(fs::read_to_string(outside).unwrap(), "outside");
+        for name in ["link.sol", "dangling.sol", "directory-link"] {
+            assert!(fs::symlink_metadata(out.join(name)).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_manifest_never_reads_or_overwrites_a_symlink_target() {
+        let temp = TestDirectory::new();
+        let out = temp.0.join("fetched");
+        fs::create_dir(&out).unwrap();
+        let source = out.join("Old.sol");
+        fs::write(&source, "old").unwrap();
+        let target = temp.0.join("outside.json");
+        fs::write(&target, "[\"Old.sol\"]").unwrap();
+        std::os::unix::fs::symlink(&target, out.join(FETCH_MANIFEST)).unwrap();
+
+        assert!(clear_previous_fetch(&out).is_err());
+        assert!(write_fetch_manifest(&out, std::slice::from_ref(&source)).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "[\"Old.sol\"]");
+        assert_eq!(fs::read_to_string(source).unwrap(), "old");
+
+        fs::remove_file(out.join(FETCH_MANIFEST)).unwrap();
+        fs::hard_link(&target, out.join(FETCH_MANIFEST)).unwrap();
+        assert!(write_fetch_manifest(&out, &[]).is_err());
+        assert_eq!(fs::read_to_string(target).unwrap(), "[\"Old.sol\"]");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_manifest_round_trip_accepts_an_explicit_symlinked_output_root() {
+        let temp = TestDirectory::new();
+        let out = temp.0.join("fetched");
+        let alias = temp.0.join("alias");
+        fs::create_dir_all(out.join("nested")).unwrap();
+        std::os::unix::fs::symlink(&out, &alias).unwrap();
+        let source = alias.join("nested/Old.sol");
+        fs::write(&source, "old").unwrap();
+
+        write_fetch_manifest(&alias, &[source]).unwrap();
+        clear_previous_fetch(&alias).unwrap();
+        assert!(out.is_dir());
+        assert!(alias.is_dir());
+        assert!(!out.join("nested").exists());
+        assert!(!out.join(FETCH_MANIFEST).exists());
+    }
 }
 
 #[cfg(test)]

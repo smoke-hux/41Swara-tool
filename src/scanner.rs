@@ -2435,18 +2435,12 @@ impl ContractScanner {
                 // vulnerable contract, or the identifier mentioned in a comment, is not a
                 // reason to trust this `delegatecall`.
                 let scope = local_index(scan_context, code_content).contract_scope(line_idx + 1);
-                if scope.contains("_IMPLEMENTATION_SLOT") || scope.contains("ERC1967") {
-                    return false;
-                }
-                true
+                !(scope.contains("_IMPLEMENTATION_SLOT") || scope.contains("ERC1967"))
             }
 
             VulnerabilityCategory::BlockTimestamp | VulnerabilityCategory::TimeManipulation => {
                 // Don't report simple logging or non-critical timestamp usage
-                if line.contains("emit") || line.contains("event") {
-                    return false;
-                }
-                true
+                !(line.contains("emit") || line.contains("event"))
             }
 
             VulnerabilityCategory::PragmaIssues => {
@@ -2469,24 +2463,17 @@ impl ContractScanner {
                 // Per CONTRACT, in code: the word "proposal" in a NatSpec sentence, or a
                 // Governor declared next to this contract, is not this contract's timelock.
                 let scope = local_index(scan_context, code_content).contract_scope(line_idx + 1);
-                if (scope.contains("proposal") || scope.contains("Proposal"))
+                !((scope.contains("proposal") || scope.contains("Proposal"))
                     && (scope.contains("Governor")
                         || scope.contains("quorum")
                         || scope.contains("timelock")
-                        || scope.contains("Timelock"))
-                {
-                    return false;
-                }
-                true
+                        || scope.contains("Timelock")))
             }
 
             VulnerabilityCategory::UncheckedMathOperation => {
                 // Shift amounts produced by a uint8 cast are bounded to 0-255 and cannot
                 // exceed the 256-bit shift range (e.g. `1 << uint8(enumValue)`).
-                if RE_BOUNDED_SHIFT.is_match(line) {
-                    return false;
-                }
-                true
+                !RE_BOUNDED_SHIFT.is_match(line)
             }
 
             VulnerabilityCategory::UnsafeDowncast => {
@@ -2552,13 +2539,9 @@ impl ContractScanner {
                     .map(|(_, l)| *l)
                     .collect::<Vec<_>>()
                     .join("\n");
-                if safe_assembly_ops
+                !safe_assembly_ops
                     .iter()
                     .any(|op| assembly_body.contains(op))
-                {
-                    return false;
-                }
-                true
             }
 
             VulnerabilityCategory::UnsafeExternalCalls => {
@@ -2640,10 +2623,7 @@ impl ContractScanner {
                     }
                     RE_STATE_MOD.is_match(l)
                 });
-                if !has_state_change {
-                    return false;
-                }
-                true
+                has_state_change
             }
 
             VulnerabilityCategory::ProxyAdminVulnerability
@@ -2762,10 +2742,7 @@ impl ContractScanner {
                     }
                 }
                 // Don't report unchecked calls if the call result is captured/checked
-                if line.contains("(bool") || line.contains("success") || line.contains("require(") {
-                    return false;
-                }
-                true
+                !(line.contains("(bool") || line.contains("success") || line.contains("require("))
             }
 
             VulnerabilityCategory::InputValidationFailure => {
@@ -2811,10 +2788,7 @@ impl ContractScanner {
             VulnerabilityCategory::MetaTransactionVulnerability
             | VulnerabilityCategory::TrustedForwarderBypass => {
                 // Don't report if using OpenZeppelin's Context/ERC2771Context properly
-                if scan_context.uses_openzeppelin && code_content.contains("ERC2771Context") {
-                    return false;
-                }
-                true
+                !(scan_context.uses_openzeppelin && code_content.contains("ERC2771Context"))
             }
 
             VulnerabilityCategory::StateVariable => {
@@ -2901,10 +2875,7 @@ impl ContractScanner {
 
             VulnerabilityCategory::SelfdestructDeprecation => {
                 // Don't report in test/mock contracts
-                if self.is_test_contract(code_content) {
-                    return false;
-                }
-                true
+                !self.is_test_contract(code_content)
             }
 
             VulnerabilityCategory::MissingSwapDeadline => {
@@ -2917,10 +2888,7 @@ impl ContractScanner {
                         || l.contains("Deadline")
                         || l.contains("block.timestamp")
                 });
-                if has_deadline {
-                    return false;
-                }
-                true
+                !has_deadline
             }
 
             VulnerabilityCategory::UnsafeTransferGas => {
@@ -2938,10 +2906,7 @@ impl ContractScanner {
 
             VulnerabilityCategory::HardcodedGasAmount => {
                 // Don't report if gas amount is a variable
-                if line.contains("gas: gasleft()") || line.contains("gas: _gas") {
-                    return false;
-                }
-                true
+                !(line.contains("gas: gasleft()") || line.contains("gas: _gas"))
             }
 
             VulnerabilityCategory::MissingEvents => {
@@ -2998,10 +2963,7 @@ impl ContractScanner {
 
             VulnerabilityCategory::IsContractPostPectra => {
                 // Skip if not used for access control (just a utility check)
-                if !line.contains("require") && !line.contains("if") && !line.contains("revert") {
-                    return false;
-                }
-                true
+                line.contains("require") || line.contains("if") || line.contains("revert")
             }
 
             VulnerabilityCategory::RandomnessVulnerabilities => {
@@ -3090,10 +3052,7 @@ impl ContractScanner {
                     "entryPoint()",
                     "_entryPoint",
                 ];
-                if auth_signals.iter().any(|sig| window.contains(sig)) {
-                    return false;
-                }
-                true
+                !auth_signals.iter().any(|sig| window.contains(sig))
             }
 
             // 41S-086 / 41S-088 are multiline rules; their whole-file context

@@ -1,5 +1,4 @@
 use crate::vulnerabilities::{Vulnerability, VulnerabilityCategory, VulnerabilitySeverity};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -674,7 +673,7 @@ This report contains the findings from a comprehensive security analysis of the 
             self.audit_info.auditor,
             self.audit_info.start_date,
             self.audit_info.end_date,
-            Utc::now().format("%B %d, %Y"),
+            jiff::Timestamp::now().strftime("%B %d, %Y"),
             env!("CARGO_PKG_VERSION")
         )
     }

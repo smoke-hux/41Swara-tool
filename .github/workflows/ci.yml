@@ -136,41 +136,25 @@ jobs:
   # ---------------------------------------------------------------------------
   # Minimum supported Rust version.
   #
-  # The README previously claimed "Rust 1.70+". That was wrong.
-  #
-  # 1.70 was NOT tested and is not believed to be achievable with the committed
-  # Cargo.lock. Reading `rust-version` out of every crate in the locked graph
-  # gives a hard floor well above it:
-  #
-  #     constant_time_eq 0.4.2   rust-version = 1.85     (via blake3)
-  #     zeroize          1.9.0   rust-version = 1.85     (via ureq/rustls)
-  #     icu_* 2.1.x              rust-version = 1.83     (via idna -> url -> ureq)
-  #     rayon            1.11.0  rust-version = 1.80
-  #     clap_builder     4.5.60  rust-version = 1.74
-  #
-  # Cargo.lock is also lockfile `version = 4`, which needs Cargo 1.78+ to read.
-  # So 1.85.0 is the lowest version that can plausibly build this lockfile, and
-  # that is what this job pins.
-  #
-  # STATUS: CONFIRMED. 1.85.0 built this tree green in CI, and the README badge
-  # has been corrected from the previous (wrong) 1.70 claim. Raise this pin only
-  # alongside a dependency bump that actually requires it.
+  # git2 0.21 fixes RUSTSEC-2026-0183/0184 but uses str::from_utf8, whose
+  # associated-function form was stabilized in Rust 1.87. Rust 1.85 fails to
+  # compile that dependency. Keep this pin, Cargo.toml, and README in sync.
   #
   # `--locked` is essential: without it Cargo may resolve *newer* dependencies
   # with even higher MSRVs and the number measured here becomes meaningless.
   # ---------------------------------------------------------------------------
   msrv:
-    name: MSRV (1.85.0)
+    name: MSRV (1.87.0)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
 
-      - uses: dtolnay/rust-toolchain@1.85.0
+      - uses: dtolnay/rust-toolchain@1.87.0
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: msrv-1.85.0
+          key: msrv-1.87.0
 
       - name: Build on the minimum supported Rust version
         run: cargo build --locked --all-targets
@@ -179,7 +163,7 @@ jobs:
   # Dependency advisory scan.
   #
   # continue-on-error: true — DELIBERATE. This job reports advisories in the
-  # transitive graph (git2/libgit2, ureq's TLS stack, chrono/time, ...). Those
+  # transitive graph (git2/libgit2, ureq's TLS stack, ...). Those
   # land on upstream's schedule, not ours, and an unrelated RUSTSEC advisory
   # published overnight would otherwise turn every PR red with nothing the PR
   # author can do about it. The job is a visible signal, not a gate. Promote it

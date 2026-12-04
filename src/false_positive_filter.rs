@@ -2928,14 +2928,10 @@ impl FalsePositiveFilter {
                 let start = vuln_line.saturating_sub(5);
                 let end = (vuln_line + 6).min(lines.len());
                 let context: String = lines[start..end].join("\n").to_lowercase();
-                let has_pricing_context = context.contains("price")
+                context.contains("price")
                     || context.contains("oracle")
                     || context.contains(" / ")
-                    || context.contains(" * ");
-                if !has_pricing_context {
-                    return false;
-                }
-                true
+                    || context.contains(" * ")
             }
             VulnerabilityCategory::UnprotectedProxyUpgrade
             | VulnerabilityCategory::ProxyAdminVulnerability => {
@@ -2980,14 +2976,10 @@ impl FalsePositiveFilter {
             }
             VulnerabilityCategory::DoubleClaiming => {
                 // Don't report if rewardDebt or claimed mapping exists
-                if scope.contains("rewardDebt")
+                !(scope.contains("rewardDebt")
                     || scope.contains("claimed[")
                     || scope.contains("hasClaimed")
-                    || scope.contains("_claimed")
-                {
-                    return false;
-                }
-                true
+                    || scope.contains("_claimed"))
             }
             VulnerabilityCategory::UncheckedMathOperation => {
                 // The Cetus $223M bug is an overflow in hand-rolled liquidity math -- a
@@ -3000,15 +2992,11 @@ impl FalsePositiveFilter {
                     vuln.title.contains("AMM Liquidity Calculation");
                 // Don't report in Solidity 0.8+ for regular math (overflow protected)
                 // Only keep for unchecked blocks and bit shifts
-                if ctx.is_solidity_0_8_plus
-                    && !checked_arithmetic_is_no_mitigation
-                    && !vuln.code_snippet.contains("unchecked")
-                    && !vuln.code_snippet.contains("<<")
-                    && !vuln.code_snippet.contains(">>")
-                {
-                    return false;
-                }
-                true
+                !ctx.is_solidity_0_8_plus
+                    || checked_arithmetic_is_no_mitigation
+                    || vuln.code_snippet.contains("unchecked")
+                    || vuln.code_snippet.contains("<<")
+                    || vuln.code_snippet.contains(">>")
             }
             VulnerabilityCategory::InputValidationFailure => {
                 let title = vuln.title.to_lowercase();
@@ -3110,13 +3098,8 @@ impl FalsePositiveFilter {
                     }
                 }
 
-                if title.contains("layerzero missing payload validation")
-                    && self.has_raw_bytes_validation(&context)
-                {
-                    return false;
-                }
-
-                true
+                !title.contains("layerzero missing payload validation")
+                    || !self.has_raw_bytes_validation(&context)
             }
             VulnerabilityCategory::LowLevelCalls => {
                 // Don't suppress return bomb findings (they flag captured data as the risk)
@@ -3168,17 +3151,11 @@ impl FalsePositiveFilter {
             }
             VulnerabilityCategory::SelfdestructDeprecation => {
                 // Don't report in test/mock contracts
-                if ctx.is_test_contract || ctx.is_in_mock_contract(vuln.line_number) {
-                    return false;
-                }
-                true
+                !(ctx.is_test_contract || ctx.is_in_mock_contract(vuln.line_number))
             }
             VulnerabilityCategory::UnsafeDowncast => {
                 // Don't report if SafeCast is used
-                if scope.contains("SafeCast") || scope.contains("safeCast") {
-                    return false;
-                }
-                true
+                !(scope.contains("SafeCast") || scope.contains("safeCast"))
             }
             VulnerabilityCategory::UninitializedImplementation
             | VulnerabilityCategory::DoubleInitialization => {
@@ -3198,17 +3175,11 @@ impl FalsePositiveFilter {
                 } else {
                     header
                 };
-                if crate::advanced_analysis::initializer_guard_in_signature(&header) {
-                    return false;
-                }
-                true
+                !crate::advanced_analysis::initializer_guard_in_signature(&header)
             }
             VulnerabilityCategory::HardcodedGasAmount => {
                 // Don't report if using gasleft()
-                if vuln.code_snippet.contains("gasleft()") {
-                    return false;
-                }
-                true
+                !vuln.code_snippet.contains("gasleft()")
             }
             VulnerabilityCategory::UnsafeTransferGas => {
                 // Don't report ERC20 transfers (have 2 args)
@@ -3291,10 +3262,7 @@ impl FalsePositiveFilter {
             | VulnerabilityCategory::ArbitraryReceiverCallback
             | VulnerabilityCategory::UnsafeMulticallDelegatecall => {
                 // Critical/High findings — suppress in test contracts only
-                if ctx.is_test_contract {
-                    return false;
-                }
-                true
+                !ctx.is_test_contract
             }
             VulnerabilityCategory::DonationAttackVector => {
                 // Suppress if virtual offset pattern exists
@@ -3312,14 +3280,10 @@ impl FalsePositiveFilter {
             VulnerabilityCategory::AVSSlashingRisk => {
                 // Suppress only when code, not comments, implements a delay/dispute flow
                 let code_only = Self::strip_comment_lines(content).to_lowercase();
-                if code_only.contains("timelock")
+                !(code_only.contains("timelock")
                     || code_only.contains("dispute")
                     || code_only.contains("vetoable")
-                    || code_only.contains("cooldown") && code_only.contains("queue")
-                {
-                    return false;
-                }
-                true
+                    || code_only.contains("cooldown") && code_only.contains("queue"))
             }
             // Suppress SafeERC20 false positives in EIP-20 compliance checks
             _ => {
@@ -3395,11 +3359,7 @@ impl FalsePositiveFilter {
 
         // View/pure functions can't have reentrancy
         let snippet = &vuln.code_snippet.to_lowercase();
-        if snippet.contains("view") || snippet.contains("pure") {
-            return false;
-        }
-
-        true
+        !(snippet.contains("view") || snippet.contains("pure"))
     }
 
     /// Filter access control issues
@@ -3678,17 +3638,12 @@ impl FalsePositiveFilter {
             }
         }
 
-        if context.contains("address(0)")
+        !(context.contains("address(0)")
             && (context.contains("require(recovered !=")
                 || context.contains("require(recovered!=")
                 || context.contains("recovered == expected")
                 || context.contains("recovered == owner")
-                || context.contains("recovered == signer"))
-        {
-            return false;
-        }
-
-        true
+                || context.contains("recovered == signer")))
     }
 
     fn filter_meta_transaction(
