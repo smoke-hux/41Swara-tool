@@ -7,7 +7,7 @@
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.87%2B-orange.svg" alt="Rust"></a>
   <img src="https://img.shields.io/badge/version-0.14.0-blue.svg" alt="Version">
-  <img src="https://img.shields.io/badge/offline-100%25-green.svg" alt="Offline">
+  <img src="https://img.shields.io/badge/offline-default-green.svg" alt="Offline by default">
   <img src="https://img.shields.io/badge/CVSS_3.1-scoring-blueviolet.svg" alt="CVSS 3.1">
 </p>
 
@@ -15,30 +15,27 @@
 
 Static analysis for Solidity smart contracts, built for bug bounty hunters, audit contestants, and security researchers. Findings include CVSS 3.1 scores and, where mapped, incident references and potential attack paths that require validation.
 
-- **200+** vulnerability detection patterns across 77 categories
+- **Solidity analysis** &mdash; pattern matching, AST, control-flow, and taint checks
 - **CVSS 3.1** base scoring on every finding (official formula)
 - **Real-world exploit references** &mdash; historical incidents plus a sourced [recent incident snapshot](docs/RECENT_INCIDENTS.md), reviewed December 28, 2026, with explicit detection limits
-- **Attack path narratives** &mdash; step-by-step exploitation descriptions per finding
+- **Attack path narratives** &mdash; potential paths requiring validation
 - **30+ EIP-specific** detectors (ERC-20 through ERC-4337, EIP-7702 Pectra readiness)
 - **DeFi-aware** &mdash; AMM, lending, oracle, MEV, vault, and multicall analysis
 - **L2 & cross-chain** &mdash; sequencer uptime, bridge validation, PUSH0 compatibility
-- **90%+ false positive reduction** &mdash; 3-layer filtering, version-aware, recognizes OpenZeppelin/Solmate/Solady
-- **Priority-based triage** &mdash; P1/P2/P3 remediation priorities (CVSS &times; confidence)
+- **False-positive filtering** &mdash; version-aware checks and recognition of OpenZeppelin/Solmate/Solady
+- **Priority-based triage** &mdash; P1/P2/P3 priorities using CVSS, confidence, and incident references
 - **Offline-first** &mdash; static analysis is local; optional dynamic integrations run external tools/services only when requested
 
-The latest incident refresh adds Sifi and Butter Network approval-abuse references
-and return-data copy detection (41S-109) informed by Superfluid's Celo report.
-Key-compromise incidents and protocol-specific coverage gaps are documented
-separately; references do not imply detection of an incident's exact exploit.
-
-[Reports](docs/REPORTING.md) now carry a consistent review status, confidence,
-priority, verification steps, and sourced incident comparisons across Markdown,
-JSON, and SARIF. Audit summaries retain the highest reported severity and do not
-present generated examples as executed proofs of concept.
+Findings are review candidates. Reports include confidence, priority, verification
+steps, and sourced incident comparisons where mapped. Start with the
+[reporting guide](docs/REPORTING.md), [example audit report](docs/examples/reporting-audit.md),
+or [recent incident coverage](#recent-incident-coverage).
 
 ---
 
 ## Install
+
+Requires Rust 1.87 or later and Cargo.
 
 ```bash
 git clone https://github.com/41swara/smart-contract-scanner
@@ -68,10 +65,13 @@ git pull origin main && cargo install --path . --force
 # Only critical and high severity
 41 . --min-severity high
 
-# Professional audit report with executive summary and priority matrix
-41 . --audit --project "MyDApp"
+# Short Markdown report
+41 contracts/ --report -o security-report.md
 
-# JSON output with CVSS scores, exploit references, and attack paths
+# Audit-style Markdown with executive summary and priority matrix
+41 contracts/ --audit --project "MyDApp" -o security-audit.md
+
+# JSON output with scores, review status, and incident comparisons
 41 . -f json -o results.json
 
 # SARIF for GitHub Code Scanning
@@ -86,6 +86,38 @@ git pull origin main && cargo install --path . --force
 # Run selected dynamic tools when installed locally
 41 . --dynamic-analysis --dynamic-tool echidna,forge-fuzz,halmos
 ```
+
+Finding exit codes can be nonzero even when a report was written successfully.
+See [exit codes](#exit-codes) before using scans in scripts.
+
+---
+
+## Recent incident coverage
+
+The executable includes a **six-incident snapshot reviewed December 28, 2026**,
+stored in [data/recent-incidents.json](data/recent-incidents.json). It is embedded
+at build time and does not fetch new incidents during a scan. Rebuild or reinstall
+after updating the catalog.
+
+| Incident comparison | Coverage in this scanner |
+| --- | --- |
+| Sifi Diamond and Butter Network Router | Related approval-spending patterns (`41S-108`); the original exploits are not reproduced. Sifi's reported assembly memory-write root cause is not detected. |
+| Superfluid Celo | Unbounded return-data copying (`41S-109`), including full low-level call captures and supported assembly copies. Local pattern detection does not establish liquidation impact. |
+| Superfluid Optimism | Context for manual callback and solvency review; no detector mapping. |
+| PoolTogether legacy Pods and Hegic | Credential-compromise context; no source-level detector mapping. |
+
+The [incident guide](docs/RECENT_INCIDENTS.md) records dates, source links,
+reported-loss uncertainty, and detection limits. Only supported pattern mappings
+enrich findings; a comparison does not establish the same exploit or loss exposure.
+
+```bash
+# Focus a scan on approval spending and unbounded return-data copies.
+41 contracts/ --include-swc 41S-108,41S-109 --report -o incident-review.md
+```
+
+Return-data copy findings now use category `UnboundedReturndataCopy` and rule
+`41S-109`, replacing the earlier `LowLevelCalls` return-bomb classification.
+Consumers that filter by category should account for this change.
 
 ---
 
@@ -141,7 +173,7 @@ Both are strictly opt-in. Nothing is contacted unless you pass the flag.
 # Fetch verified source for a deployed contract, then scan it
 41 --fetch 0xABC... --chain base
 
-# AI review pass: verifies findings and cuts false positives
+# Optional AI review pass to help triage findings
 41 contracts/ --ai                      # Claude (needs ANTHROPIC_API_KEY)
 41 contracts/ --ai --provider ollama    # local, fully offline
 41 contracts/ --ai --ai-deep            # also hunt business-logic bugs, one file at a time
@@ -514,6 +546,12 @@ Service integrations such as Tenderly, Defender, Forta, and Phalcon are reported
 
 ## Output Formats
 
+All formats present candidates for review. Severity describes potential impact,
+confidence expresses the detector's assessment, and priority orders investigation.
+The report status is `needs_review`; scores, AI verdicts, and attack narratives do
+not assert an executed reproduction. See [the reporting guide](docs/REPORTING.md)
+for the triage formula and interpretation limits.
+
 ### Terminal (default)
 
 ```
@@ -525,56 +563,72 @@ Service integrations such as Tenderly, Defender, Forta, and Phalcon are reported
 
 ### JSON
 
+Abbreviated output from scanning the included reporting example with
+`--include-swc 41S-109 -f json`. Additional evidence fields, context limitations,
+and full incident records are omitted here.
+
 ```json
 {
   "version": "0.14.0",
-  "files_discovered": 319,
-  "files_scanned": 319,
-  "files_with_findings": 137,
+  "files_discovered": 1,
+  "files_scanned": 1,
+  "files_with_findings": 1,
   "files_errored": 0,
   "errors": [],
   "scan_complete": true,
-  "total_vulnerabilities": 412,
+  "total_vulnerabilities": 1,
   "min_severity_filter": "Info",
+  "report_context": {
+    "schema_version": 1,
+    "incident_snapshot_reviewed_on": "2026-12-28",
+    "incident_count": 6,
+    "finding_status": "needs_review"
+  },
   "results": [{
-    "file": "contracts/Vault.sol",
-    "compiler_info": {
-      "pragma": "pragma solidity ^0.8.20;",
-      "version": "0.8.20",
-      "is_floating": true,
-      "age": "Recent",
-      "known_compiler_advisories": 0
-    },
+    "file": "examples/reporting/ReviewCandidates.sol",
     "vulnerabilities": [{
-      "severity": "Critical",
-      "category": "Reentrancy",
-      "title": "State Change After External Call",
-      "cvss_score": 10.0,
-      "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:N/I:H/A:H",
-      "exploit_references": ["The DAO ($60M, 2016-06)", "Curve ($62M, 2023-07)"],
-      "attack_path": "1. Attacker deploys malicious contract...",
+      "severity": "Medium",
+      "category": "UnboundedReturndataCopy",
+      "title": "Return Bomb Risk - Unbounded Return Data",
+      "cvss_score": 5.9,
+      "cvss_vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H",
       "line_number": 15,
-      "swc_id": {"id": "SWC-107", "title": "Reentrancy", "cwe_id": "CWE-841"},
+      "code_snippet": "(bool ok, bytes memory response) = callback.call{gas: 50000}(payload);",
+      "swc_id": {"id": "41S-109", "title": "Unbounded External Return Data Copy", "cwe_id": "CWE-400"},
       "confidence": "High",
-      "confidence_percent": 95
+      "confidence_percent": 100,
+      "review": {
+        "status": "needs_review",
+        "priority": "P1 - Immediate",
+        "risk_score": 7.08,
+        "confidence_percent": 100,
+        "weakness_id": "41S-109",
+        "cwe_id": "CWE-400",
+        "verification_steps": [
+          "Confirm target trust and bound return data before allocation or copying. Test oversized callback responses and whether failure blocks settlement or liquidation.",
+          "Reproduce the suspected invariant violation in an authorized local test, with a guarded or corrected control case; record prerequisites and observed impact.",
+          "Apply the mitigation and rerun the reproduction and regression tests before marking the finding resolved."
+        ]
+      }
     }]
-  }],
-  "dynamic_analysis": {
-    "dry_run": true,
-    "pipeline": ["echidna", "forge-fuzz"],
-    "runs": [{
-      "tool_id": "echidna",
-      "status": "Planned",
-      "command": "echidna-test",
-      "args": ["contracts/Vault.sol"]
-    }]
-  }
+  }]
 }
 ```
 
+`report_context.schema_version` versions the review annotations. Each finding's
+`review.recent_incidents[]` contains mapped incident records, source URLs, and
+coverage limits; existing `exploit_references[]` strings remain available.
+`review.verification_steps[]` describes follow-up checks. These additions are
+shared by source-file, directory, and ABI scans.
+
 `compiler_info` is reported per entry in `results[]` (single-file scans also keep it at the
 top level for compatibility). With `--diff-output` a `diff` object reports `new`, `known`
-and `resolved`.
+and `resolved`. Requested dynamic runs appear in `dynamic_analysis` with tool
+status and captured execution details.
+
+Check `scan_complete`, `errors`, and the process exit code before interpreting an
+empty findings list. No reported findings means no candidates matched the selected
+checks and filters; it does not certify the contract's security.
 
 > **Breaking change in 0.14.0 — `--abi -f json`.** ABI scans now emit the same envelope as
 > a source scan (`version`, `files_scanned`, `scan_complete`, `errors[]`,
@@ -589,14 +643,16 @@ and `resolved`.
 
 | Code | Meaning |
 |------|---------|
-| 0 | No findings, and every discovered file was analysed |
+| 0 | Scan completed with no findings, or no findings at/above an explicit `--fail-on` threshold |
 | 1 | Critical/High findings, or any finding at or above `--fail-on` |
-| 2 | Medium findings only |
-| 3 | Low/Info findings only |
+| 2 | Highest finding is Medium, without `--fail-on` |
+| 3 | Highest finding is Low/Info, without `--fail-on` |
 | 10 | The scan did not complete: a file was skipped/unreadable/crashed an analyzer, an output or baseline path was unwritable, a `--config`/`--baseline` file failed to load, an exclude glob or SWC id was invalid, or `--fetch` failed |
 
-10 wins over every finding code: a scan that skipped a file is never reported as clean or
-as merely low-severity, however many findings it produced.
+With `--fail-on`, a completed static scan returns 1 when the threshold is met and
+0 otherwise; lower-severity findings can still appear in its report. Exit code 10
+takes precedence over finding codes. Also check stderr: preflight failures, such
+as a nonexistent target, can stop the scan before it produces a report.
 
 ### SARIF 2.1.0
 
@@ -606,9 +662,30 @@ describes the whole category), rule ids are the finding's SWC/41S id or a stable
 `partialFingerprints.primaryLocationLineHash`, and `$schema` points at the published
 (errata01) SARIF 2.1.0 schema.
 
+Run metadata lives in `runs[].properties.reportContext`; each finding's
+`properties.review` carries its review status, confidence, priority, structured
+incident comparisons, and verification steps. Existing severity, locations,
+fingerprints, and unsuccessful-invocation notifications remain available.
+
 ### Audit Report (`--audit`)
 
-Professional security audit document with executive summary, priority matrix, per-finding CVSS badges, exploit reference boxes, attack path narratives, and remediation guidance.
+An automated Markdown report with an executive summary, priority matrix, source
+locations and snippets, CVSS, confidence, incident sources and coverage limits,
+verification steps, and remediation guidance. The summary retains the highest
+included severity; mean CVSS is descriptive. Potential attack paths require
+validation, and the report generator does not claim to have executed a PoC.
+
+Try the included synthetic example:
+
+```bash
+cargo run --locked -- examples/reporting/ReviewCandidates.sol \
+  --audit --project "Reporting example" --include-swc 41S-108,41S-109 \
+  -o example-audit.md
+```
+
+This intentionally unsafe input produces review candidates and a finding exit
+code. View the [generated example](docs/examples/reporting-audit.md) or the
+[reporting guide](docs/REPORTING.md) for JSON, SARIF, and ABI-only commands.
 
 ---
 
@@ -701,16 +778,37 @@ security-scan:
 ```bash
 git clone https://github.com/41swara/smart-contract-scanner
 cd smart-contract-scanner
-cargo build --release
-cargo run -- path/to/contracts/ -v --stats
+cargo build --locked --release
+cargo run --locked -- path/to/contracts/ -v --stats
+
+# Format, lint, and run the available Rust tests.
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+
+# Check the accuracy benchmark comparator.
+python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for internals.
+Run [accuracy benchmarking](#accuracy-benchmarking) after detector changes and
+review any baseline differences before updating the baseline.
+
+`.gitignore` excludes Playwright MCP snapshots (`.playwright-mcp/`), browser state
+(`.playwright/`), Playwright caches, and generated `playwright-report/`,
+`test-results/`, and `blob-report/` output. New files under `tests/` are ignored
+except the shared `tests/corpus/` and `tests/contracts/` fixtures. Already tracked
+tests still participate in builds and CI; ignore rules do not untrack files or
+remove files from the staging area. Deliberately including a new regression test
+requires force-adding that specific file, for example
+`git add -f tests/my_regression_tests.rs`.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for internals and
+[docs/REPORTING.md](docs/REPORTING.md) for report metadata and compatibility.
 
 ---
 
 ## License
 
-MIT &mdash; see [LICENSE](LICENSE).
+MIT, as declared in [Cargo.toml](Cargo.toml).
 
 Built by **41Swara Security Team**.
