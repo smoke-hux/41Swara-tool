@@ -13,7 +13,7 @@ CARGO_TARGET_DIR ?= target
 RELEASE_DIR := $(CARGO_TARGET_DIR)/release
 DEBUG_DIR := $(CARGO_TARGET_DIR)/debug
 
-.PHONY: all build release install install-bin install-man install-user uninstall clean test lint man help
+.PHONY: all build release setup install install-bin install-man install-user uninstall clean test lint man help
 
 all: build
 
@@ -23,7 +23,11 @@ build:
 
 # Build release version (optimized)
 release:
-	cargo build --release
+	cargo build --locked --release
+
+# Guided user-local installation; optional flags: make setup INSTALL_ARGS=--install-rust
+setup:
+	bash install.sh $(INSTALL_ARGS)
 
 # Test and lint, the same way CI does
 test:
@@ -106,6 +110,7 @@ help:
 	@echo "  all           Build debug version (default)"
 	@echo "  build         Build debug version"
 	@echo "  release       Build optimized release version"
+	@echo "  setup         Install both commands with prerequisite checks (no sudo)"
 	@echo "  test          Run the test suite (cargo test --locked)"
 	@echo "  lint          Run cargo fmt --check and clippy with -D warnings"
 	@echo "  man           Regenerate man/41.1 option list from --help"

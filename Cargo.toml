@@ -9,7 +9,7 @@ description = "High-performance smart contract vulnerability scanner for Ethereu
 authors = ["41Swara Security Team"]
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/41swara/smart-contract-scanner"
+repository = "https://github.com/smoke-hux/41Swara-tool"
 keywords = ["solidity", "security", "smart-contracts", "blockchain", "audit"]
 categories = ["development-tools", "command-line-utilities"]
 

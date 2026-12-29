@@ -30,6 +30,21 @@ env:
 # then kept current by Dependabot -- do not hand-transcribe them.
 
 jobs:
+  installer:
+    name: Installer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check installer syntax
+        run: bash -n install.sh
+      - name: Test installer without network or system changes
+        run: python3 -m unittest discover -s scripts -p 'test_install.py' -v
+
   # ---------------------------------------------------------------------------
   # The previous workflow ran neither the tests nor `cargo fmt`. This job is the
   # one that actually protects behaviour: 41 integration tests that invoke the
@@ -123,6 +138,13 @@ jobs:
               *) echo "::error::${bin} reported '${out}', expected it to contain ${expected}"; exit 1 ;;
             esac
           done
+
+      - name: Verify user-local installation and uninstall
+        run: |
+          bash install.sh --offline --root "$RUNNER_TEMP/41swara-install"
+          cargo uninstall --root "$RUNNER_TEMP/41swara-install" solidity_scanner
+          test ! -e "$RUNNER_TEMP/41swara-install/bin/41"
+          test ! -e "$RUNNER_TEMP/41swara-install/bin/41swara"
 
       - uses: actions/upload-artifact@v5
         with:
@@ -237,7 +259,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [test, lint, build, msrv, benchmark]
+    needs: [installer, test, lint, build, msrv, benchmark]
     runs-on: ubuntu-latest
     steps:
       - name: Verify gating jobs succeeded
