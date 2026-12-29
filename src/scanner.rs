@@ -1618,6 +1618,17 @@ impl ContractScanner {
             );
         }
 
+        if !is_test {
+            timed!(
+                "approval_flows",
+                vulnerabilities.extend(crate::approval_flows::analyze(content, stripped))
+            );
+            timed!(
+                "returndata",
+                vulnerabilities.extend(crate::returndata::analyze(content, stripped))
+            );
+        }
+
         // === state_relations (41S-105..107): compares what several functions do to
         // the same state (allowlists that only grow, drifting recomputations, fees read
         // at settlement). Same source model as detections_2026.
@@ -2321,6 +2332,14 @@ impl ContractScanner {
             }
 
             VulnerabilityCategory::Reentrancy => {
+                if rule_title == Some("Potential Reentrancy Attack")
+                    && crate::false_positive_filter::is_settled_pull_payment(
+                        code_content,
+                        line_idx + 1,
+                    )
+                {
+                    return false;
+                }
                 // Don't report if a reentrancy guard covers THIS match: on the enclosing
                 // function's header, or a lock taken in its body / an in-file modifier or
                 // helper it invokes. `has_reentrancy_guard` ("nonReentrant appears in the

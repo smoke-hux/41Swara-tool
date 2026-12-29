@@ -26,6 +26,17 @@ use super::provider::AiError;
 /// Maximum characters of model prose kept from any single field.
 const MAX_REASONING_CHARS: usize = 400;
 
+/// Research lenses from Immunefi Learn / bugfix reviews. Kept in both deep modes;
+/// these are questions to investigate, never evidence that a bug exists.
+const IMPACT_HUNT_CHECKLIST: &str = "IMPACT-DRIVEN HUNT CHECKLIST:\n\
+    - Trace caller, token owner, spender and recipient separately. An approval to a router does not authorize every router caller; a successful permit or SafeERC20 call is not sufficient authentication.\n\
+    - Follow caller-controlled targets and calldata through helpers. Check selectors AND arguments; an allowlisted target can still expose an unintended token-transfer action.\n\
+    - Reconcile assets, shares, debt and rewards across deposit, withdraw, liquidation and emergency paths. Probe zero supply, donations, tiny amounts, token decimals and rounding direction.\n\
+    - Check external-call ordering across functions and contracts, including read-only callbacks observing intermediate accounting.\n\
+    - Trace signatures/proofs to consumed nonces and bound chain, contract, action and beneficiary. Check initialization and upgrade authorization in the actual deployment context.\n\
+    - Test oracle freshness/manipulability and borrowed governance power against the protocol's actual controls.\n\
+    For each candidate establish attacker prerequisites, reachable steps, violated invariant and concrete loss or disruption. Seek counterevidence in guards and accounting. Do not assume missing dependencies, token behavior or deployment state; state uncertainty. Never claim a PoC was executed when only source was reviewed.";
+
 /// One finding presented to the model for verification.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FindingBrief {
@@ -195,6 +206,7 @@ pub fn deep_system_prompt(nonce: &str) -> String {
            speculative ones. Returning an empty list is a correct and expected answer.\n\
          - Do not repeat anything in the already-reported list.\n\
          - Do not report style, gas, or naming issues.\n\
+         \n{checklist}\n\
          \n\
          OUTPUT: a single JSON object and nothing else, with no prose and no markdown fence:\n\
          {{\"findings\":[{{\"title\":\"<short>\",\"severity\":\"Critical\"|\"High\"|\"Medium\"|\"Low\",\
@@ -202,6 +214,7 @@ pub fn deep_system_prompt(nonce: &str) -> String {
          \"recommendation\":\"<fix>\",\"confidence\":<0.0-1.0>}}]}}",
         open = open_marker(nonce),
         close = close_marker(nonce),
+        checklist = IMPACT_HUNT_CHECKLIST,
     )
 }
 
@@ -379,6 +392,7 @@ pub fn protocol_hunt_system_prompt(nonce: &str, context_nonce: &str) -> String {
          - Do not repeat anything in the already-reported list, even rephrased. Spend this round on\n\
            contracts, functions and guarantees that list does not cover yet.\n\
          - Do not report Low or informational issues, style, gas, or naming.\n\
+         \n{checklist}\n\
          \n\
          OUTPUT: a single JSON object and nothing else, with no prose and no markdown fence:\n\
          {{\"findings\":[{{\"title\":\"<short>\",\"severity\":\"Critical\"|\"High\"|\"Medium\",\
@@ -392,6 +406,7 @@ pub fn protocol_hunt_system_prompt(nonce: &str, context_nonce: &str) -> String {
         copen = context_open_marker(context_nonce),
         cclose = context_close_marker(context_nonce),
         marker = FILE_MARKER,
+        checklist = IMPACT_HUNT_CHECKLIST,
     )
 }
 

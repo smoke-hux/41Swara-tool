@@ -230,7 +230,8 @@ fn item3_multiline_function_header_does_not_hide_the_callee() {
 fn item3_fallback_with_calldata_is_an_entry_point() {
     let findings = scan("reach_fallback_bytes.sol");
     assert!(
-        has(&findings, "CFG-Confirmed") || has(&findings, "State Change After External Call"),
+        has(&findings, "CFG: State Change After External Call")
+            || has(&findings, "State Change After External Call"),
         "`fallback(bytes calldata) external payable returns (bytes memory)` is a fallback:\n{}",
         summary(&findings)
     );
@@ -409,7 +410,7 @@ fn item14_adjacent_same_category_findings_are_both_kept() {
 #[test]
 fn item75_one_cfg_finding_per_external_call() {
     let findings = scan("cfg_comment_brace.sol");
-    let cfg = titled(&findings, "CFG-Confirmed");
+    let cfg = titled(&findings, "CFG: State Change After External Call");
     assert!(
         cfg.len() <= 1,
         "one finding per external call, not one per (call, later write) pair:\n{}",
@@ -436,7 +437,7 @@ fn item75_many_call_write_pairs_finish_quickly() {
     let started = std::time::Instant::now();
     let findings = parse(&scan_raw(&path, &[]));
     let elapsed = started.elapsed();
-    let cfg = titled(&findings, "CFG-Confirmed");
+    let cfg = titled(&findings, "CFG: State Change After External Call");
     assert!(
         cfg.len() <= 2,
         "the CFG pass must not multiply findings: {} CFG findings",
@@ -520,7 +521,7 @@ fn item84_critical_pragma_finding_is_not_scored_zero() {
 fn item85_comment_brace_does_not_truncate_the_cfg_body() {
     let findings = scan("cfg_comment_brace.sol");
     assert!(
-        has(&findings, "CFG-Confirmed"),
+        has(&findings, "CFG: State Change After External Call"),
         "a `}}` inside a comment must not end the function body:\n{}",
         summary(&findings)
     );
@@ -540,7 +541,7 @@ fn item85_call_on_a_cast_target_is_an_external_call() {
 fn item85_local_assignment_after_a_call_is_not_a_state_write() {
     let findings = scan("cfg_local_write_only.sol");
     assert!(
-        !has(&findings, "CFG-Confirmed"),
+        !has(&findings, "CFG: State Change After External Call"),
         "assigning to a local declared in this function is not a state change:\n{}",
         summary(&findings)
     );

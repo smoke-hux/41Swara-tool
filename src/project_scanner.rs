@@ -659,6 +659,11 @@ impl ProjectScanner {
             "📊 PROJECT SECURITY ANALYSIS REPORT".bright_blue().bold()
         );
         line!("{}", "━".repeat(60).bright_blue());
+        line!(
+            "Incident snapshot reviewed: {}",
+            crate::reporting::ReportContext::current().incident_snapshot_reviewed_on
+        );
+        line!("Findings require review; incident references are comparisons, not exploit confirmation.");
 
         line!("\n{}", "📋 Project Overview".bright_cyan().bold());
         line!("  Total Files Scanned: {}", result.total_files);

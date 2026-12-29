@@ -1192,6 +1192,54 @@ pub(crate) fn has_local_access_control(
     inline_check.is_match(&vs_zero.replace_all(&reachable, ""))
 }
 
+/// Prove the narrow pull-payment idiom before suppressing the generic value-call
+/// warning. This does not suppress CFG/state-write or cross-function findings.
+/// The entire function must consist of snapshot, debit, payout and result check;
+/// an unrelated debit, branch, helper, second call or later write fails the proof.
+pub(crate) fn is_settled_pull_payment(content: &str, line: usize) -> bool {
+    use crate::detections_2026::Source;
+    let src = Source::new(content, content);
+    let candidates: Vec<_> = src
+        .funcs()
+        .iter()
+        .filter(|f| {
+            src.line_of(f.body_off) <= line && line <= src.line_of(f.body_off + f.body.len())
+        })
+        .collect();
+    if candidates.len() != 1 {
+        return false;
+    }
+    let body: String = candidates[0]
+        .body
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let Some(snapshot) =
+        re!(r"^uint(?:256)?([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\[(msg\.sender|_msgSender\(\))\];")
+            .captures(&body)
+    else {
+        return false;
+    };
+    let amount = regex::escape(&snapshot[1]);
+    let ledger = regex::escape(&snapshot[2]);
+    let caller = regex::escape(&snapshot[3]);
+    let event = r"(?:emit[A-Za-z_$][\w$]*\([^();{}]*\);)*";
+    let pattern = format!(
+        r#"^uint(?:256)?{amount}={ledger}\[{caller}\];(?:require\({amount}(?:>|!=)0(?:,"[^"]*")?\);)?(?:{ledger}\[{caller}\]=0;|delete{ledger}\[{caller}\];){event}\(bool([A-Za-z_$][\w$]*),\)=(?:{caller}|payable\({caller}\))\.call\{{value:{amount}\}}\(""\);(.*)$"#
+    );
+    let Some(re) = crate::advanced_analysis::cached_regex(&pattern) else {
+        return false;
+    };
+    let Some(payout) = re.captures(&body) else {
+        return false;
+    };
+    let success = regex::escape(&payout[1]);
+    let tail = format!(
+        r#"^(?:require\({success}(?:,"[^"]*")?\);|if\(!{success}\)(?:revert(?:[A-Za-z_$][\w$]*)?\([^();]*\);|\{{revert(?:[A-Za-z_$][\w$]*)?\([^();]*\);\}})){event}$"#
+    );
+    crate::advanced_analysis::cached_regex(&tail).is_some_and(|re| re.is_match(&payout[2]))
+}
+
 /// The source text of one function: its signature plus brace-matched body.
 ///
 /// `lines` must start at the line holding the `function` keyword. Several filters used

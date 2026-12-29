@@ -1,3 +1,4 @@
+use crate::reporting::{FindingReview, ReportContext};
 use crate::vulnerabilities::{
     Vulnerability, VulnerabilityCategory, VulnerabilityConfidence, VulnerabilitySeverity,
 };
@@ -28,6 +29,8 @@ pub struct SarifRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocations: Option<Vec<SarifInvocation>>,
     pub results: Vec<SarifResult>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +128,10 @@ pub struct SarifResultProperties {
     pub precision: String,
     #[serde(rename = "confidencePercent")]
     pub confidence_percent: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<FindingReview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exploit_references: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,6 +224,8 @@ impl SarifReport {
             precision: String,
             confidence_percent: u8,
             fingerprint: String,
+            review: FindingReview,
+            exploit_references: Vec<String>,
         }
 
         let mut pending: Vec<PendingResult> = Vec::new();
@@ -240,6 +249,8 @@ impl SarifReport {
                     .merge(&vulnerability);
 
                 pending.push(PendingResult {
+                    review: FindingReview::from_finding(&vulnerability),
+                    exploit_references: vulnerability.exploit_references.clone(),
                     rule_id,
                     level,
                     message: vulnerability.description.clone(),
@@ -291,6 +302,8 @@ impl SarifReport {
                     security_severity: p.security_severity,
                     precision: p.precision,
                     confidence_percent: p.confidence_percent,
+                    review: Some(p.review),
+                    exploit_references: p.exploit_references,
                 },
                 partial_fingerprints: BTreeMap::from([(
                     "primaryLocationLineHash".to_string(),
@@ -314,6 +327,11 @@ impl SarifReport {
                 },
                 invocations,
                 results: sarif_results,
+                properties: BTreeMap::from([(
+                    "reportContext".into(),
+                    serde_json::to_value(ReportContext::current())
+                        .expect("report context is serializable"),
+                )]),
             }],
         }
     }

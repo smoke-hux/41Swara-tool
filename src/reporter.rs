@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::parser::CompilerInfo;
+use crate::reporting::{FindingReview, ReportContext};
 use crate::vulnerabilities::{Vulnerability, VulnerabilityConfidence, VulnerabilitySeverity};
 
 /// One file-level finding that recurs verbatim in several files of a directory scan.
@@ -154,11 +155,6 @@ impl VulnerabilityReporter {
             ($($arg:tt)*) => { let _ = writeln!(out, $($arg)*); };
         }
 
-        if vulnerabilities.is_empty() {
-            line!("No vulnerabilities found in {}", file_path.display());
-            return out;
-        }
-
         line!("# Smart Contract Vulnerability Report");
         line!();
         line!("**File**: `{}`", file_path.display());
@@ -168,6 +164,11 @@ impl VulnerabilityReporter {
             jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S UTC")
         );
         line!();
+        out.push_str(&ReportContext::current().markdown());
+        if vulnerabilities.is_empty() {
+            line!("No findings matched the selected checks and reporting filters for this file.");
+            return out;
+        }
 
         // Group by severity
         let mut critical = Vec::new();
@@ -241,6 +242,22 @@ impl VulnerabilityReporter {
             line!();
             line!("**Category**: {}", vuln.category.as_str());
             line!();
+            if let Some(cvss) = vuln.cvss_score {
+                line!(
+                    "**CVSS 3.1:** {cvss:.1} (`{}`)",
+                    vuln.cvss_vector.as_deref().unwrap_or("unavailable")
+                );
+                line!();
+            }
+            let review = FindingReview::from_finding(vuln);
+            out.push_str(&review.markdown());
+            if review.recent_incidents.is_empty() && !vuln.exploit_references.is_empty() {
+                line!(
+                    "**Historical pattern references (not proof of this finding):** {}",
+                    vuln.exploit_references.join("; ")
+                );
+                line!();
+            }
             line!("**Description**: {}", vuln.description);
             line!();
             line!("**Code Location**:");
@@ -343,6 +360,11 @@ impl VulnerabilityReporter {
                 self.get_severity_icon(&vuln.severity),
                 vuln.title.color(vuln.severity.color()).bold(),
                 group.locations.len()
+            );
+            println!(
+                "     Validation: needs review | Confidence: {}% | Priority: {}",
+                vuln.confidence_percent,
+                vuln.priority_label()
             );
             println!(
                 "     {}: {}",
@@ -512,14 +534,24 @@ impl VulnerabilityReporter {
                 }
             }
 
-            // Show exploit references if any
-            if !vuln.exploit_references.is_empty() {
+            let review = FindingReview::from_finding(vuln);
+            println!("     Validation: needs review; no executed reproduction asserted");
+            if review.recent_incidents.is_empty() && !vuln.exploit_references.is_empty() {
                 println!(
                     "     {}: {}",
-                    "Real-world exploits".bright_red().bold(),
+                    "Historical pattern references".bright_blue().bold(),
                     vuln.exploit_references.join("; ")
                 );
             }
+            for incident in &review.recent_incidents {
+                println!(
+                    "     Incident comparison: {} ({}, {})",
+                    incident.name, incident.date, incident.amount
+                );
+                println!("       Coverage: {}", incident.coverage_note);
+                println!("       Sources: {}", incident.sources.join("; "));
+            }
+            println!("     Verify: {}", review.verification_steps[0]);
         }
 
         println!("\n{}", "━".repeat(80).bright_blue());
@@ -539,7 +571,8 @@ impl VulnerabilityReporter {
         let json_output = serde_json::json!({
             "file": file_path.to_string_lossy(),
             "scanner_version": env!("CARGO_PKG_VERSION"),
-            "vulnerabilities": vulnerabilities,
+            "report_context": ReportContext::current(),
+            "vulnerabilities": crate::reporting::findings_json(vulnerabilities),
             "total_count": vulnerabilities.len()
         });
 
@@ -566,6 +599,11 @@ impl VulnerabilityReporter {
         // Text format summary
         println!("\n{}", "📊 VULNERABILITY SCAN SUMMARY".bright_blue().bold());
         println!("{}", "━".repeat(50).bright_blue());
+        println!(
+            "Incident snapshot reviewed: {}",
+            ReportContext::current().incident_snapshot_reviewed_on
+        );
+        println!("Findings require review; incident references are comparisons, not exploit confirmation.");
 
         println!(
             "📁 Files scanned: {} ({} with findings)",
@@ -730,6 +768,7 @@ impl VulnerabilityReporter {
         report.push_str(&format!(
             "**Total Vulnerabilities**: {total_vulnerabilities}\n\n"
         ));
+        report.push_str(&ReportContext::current().markdown());
 
         // Compiler Version Analysis section
         if !self.compiler_infos.is_empty() {
@@ -771,9 +810,11 @@ impl VulnerabilityReporter {
         }
 
         if total_vulnerabilities == 0 {
-            report.push_str(
-                "No vulnerabilities detected. The scanned contracts passed all checks.\n\n",
-            );
+            report.push_str(if self.files_errored > 0 {
+                "Scan incomplete. No findings were reported from the files analyzed; unscanned files remain unassessed.\n\n"
+            } else {
+                "No findings matched the selected checks and reporting filters.\n\n"
+            });
             report.push_str("> **Note**: This is an automated scan. Consider a professional audit for production contracts.\n\n");
             report.push_str("---\n\n");
             report.push_str("## Need a Deeper Analysis?\n\n");
@@ -874,16 +915,6 @@ impl VulnerabilityReporter {
                         format!("Line {}", vuln.line_number)
                     };
 
-                    let confidence_str = match vuln.confidence {
-                        VulnerabilityConfidence::High => "High",
-                        VulnerabilityConfidence::Medium => "Medium",
-                        VulnerabilityConfidence::Low => "Low",
-                    };
-
-                    // Composite priority via Vulnerability::risk_score (CVSS x
-                    // confidence x exploit history) — consistent with all reporters.
-                    let priority_label = vuln.priority_label();
-
                     report.push_str(&format!(
                         "**{}.** {} — `{}`\n\n",
                         i + 1,
@@ -892,31 +923,24 @@ impl VulnerabilityReporter {
                     ));
                     report.push_str(&format!("- **Category**: {}\n", vuln.category.as_str()));
                     if let Some(cvss) = vuln.cvss_score {
-                        let cvss_vec = vuln.cvss_vector.as_deref().unwrap_or("-");
-                        report.push_str(&format!("- **CVSS**: {cvss:.1} (`{cvss_vec}`)\n"));
-                    }
-                    report.push_str(&format!(
-                        "- **Confidence**: {} ({}%)\n",
-                        confidence_str, vuln.confidence_percent
-                    ));
-                    report.push_str(&format!("- **Priority**: {priority_label}\n"));
-                    if let Some(ref swc) = vuln.swc_id {
-                        report.push_str(&format!("- **SWC**: {}", swc.id));
-                        if let Some(ref cwe) = swc.cwe_id {
-                            report.push_str(&format!(" | **CWE**: {cwe}"));
-                        }
-                        report.push('\n');
-                    }
-                    if !vuln.exploit_references.is_empty() {
                         report.push_str(&format!(
-                            "- **Real-world exploits**: {}\n",
-                            vuln.exploit_references.join(", ")
+                            "- **CVSS**: {cvss:.1} (`{}`)\n",
+                            vuln.cvss_vector.as_deref().unwrap_or("unavailable")
+                        ));
+                    }
+                    report.push('\n');
+                    let review = FindingReview::from_finding(vuln);
+                    report.push_str(&review.markdown());
+                    if review.recent_incidents.is_empty() && !vuln.exploit_references.is_empty() {
+                        report.push_str(&format!(
+                            "**Historical pattern references (not proof of this finding):** {}\n\n",
+                            vuln.exploit_references.join("; ")
                         ));
                     }
                     report.push_str(&format!("- **Description**: {}\n", vuln.description));
                     report.push_str(&format!("\n```solidity\n{}\n```\n\n", vuln.code_snippet));
                     if let Some(ref attack_path) = vuln.attack_path {
-                        report.push_str("**Attack Path**:\n");
+                        report.push_str("**Potential Attack Path (Requires Validation)**:\n");
                         report.push_str(attack_path);
                         report.push_str("\n\n");
                     }
@@ -939,6 +963,8 @@ impl VulnerabilityReporter {
                 ));
                 report.push_str(&format!("- **Category**: {}\n", vuln.category.as_str()));
                 report.push_str(&format!("- **Description**: {}\n", vuln.description));
+                report.push('\n');
+                report.push_str(&FindingReview::from_finding(vuln).markdown());
                 report.push_str("- **Affected files**:\n");
                 for (path, line) in &group.locations {
                     report.push_str(&format!("  - `{}` (Line {})\n", path.display(), line));

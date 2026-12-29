@@ -277,6 +277,7 @@ pub fn category_to_cvss(category: &VulnerabilityCategory) -> Option<CvssVector> 
         VulnerabilityCategory::InconsistentStateReset
         | VulnerabilityCategory::AccessControl
         | VulnerabilityCategory::RoleBasedAccessControl
+        | VulnerabilityCategory::ArbitraryTokenApprovalSpend
         | VulnerabilityCategory::ArbitraryExternalCall => CvssVector::nlu(HI, HI),
 
         VulnerabilityCategory::UnprotectedProxyUpgrade
@@ -351,7 +352,9 @@ pub fn category_to_cvss(category: &VulnerabilityCategory) -> Option<CvssVector> 
             ..CvssVector::nhu(LO, LO)
         },
 
-        VulnerabilityCategory::DoSAttacks | VulnerabilityCategory::StorageDoSAttacks => {
+        VulnerabilityCategory::DoSAttacks
+        | VulnerabilityCategory::StorageDoSAttacks
+        | VulnerabilityCategory::UnboundedReturndataCopy => {
             CvssVector::nhu(Impact::None, HI)
         }
 

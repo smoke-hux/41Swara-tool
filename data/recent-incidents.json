@@ -1,0 +1,71 @@
+{
+  "reviewed_on": "2026-12-28",
+  "incidents": [
+    {
+      "name": "Sifi Diamond",
+      "date": "2026-12-25",
+      "amount": "~$235K-$324K reported",
+      "chain": "Polygon, Ethereum, Optimism, Arbitrum",
+      "description": "Public swap execution spent standing user approvals. Reports attribute the underlying flaw to an unchecked memory write; the project's technical confirmation was unavailable at review time.",
+      "sources": ["https://revoke.cash/exploits/sifi", "https://finance.yahoo.com/markets/crypto/articles/sifi-users-seven-chains-urged-080859735.html"],
+      "coverage": "related_pattern",
+      "coverage_note": "41S-108 detects visible unauthorized owner-to-recipient token transfers. It does not trace assembly memory corruption of a payer or reconstruct Sifi's exact exploit.",
+      "categories": ["ArbitraryTokenApprovalSpend"]
+    },
+    {
+      "name": "Butter Network Router",
+      "date": "2026-12-24",
+      "amount": "~$3.2M early estimate",
+      "chain": "Multi-chain, including Tron",
+      "description": "Legacy router execution allowed transfers from wallets with outstanding approvals. Early reported losses included approximately $2.8M on EVM chains and $372K on Tron.",
+      "sources": ["https://revoke.cash/exploits/butter-network"],
+      "coverage": "related_pattern",
+      "coverage_note": "41S-108 checks the approval authorization boundary in supplied Solidity. This is a related pattern, not a verified reproduction of the router bug or a scan of Tron deployments.",
+      "categories": ["ArbitraryTokenApprovalSpend"]
+    },
+    {
+      "name": "PoolTogether legacy Pods",
+      "date": "2026-12-15",
+      "amount": "~$165K reported",
+      "chain": "Ethereum",
+      "description": "A compromised legacy deployer key exposed administration; malicious upgrades subsequently drained contract balances and wallets with old approvals.",
+      "sources": ["https://revoke.cash/exploits/pooltogether"],
+      "coverage": "out_of_scope",
+      "coverage_note": "Source inspection cannot establish key compromise or live proxy administration. Do not present this as proof that a normally restricted upgrade function is publicly callable.",
+      "categories": []
+    },
+    {
+      "name": "Hegic admin-key compromise",
+      "date": "2026-12-06",
+      "amount": "~$1.88M reported",
+      "chain": "Arbitrum",
+      "description": "A compromised administrator granted additional roles and used management operations to drain protocol pools.",
+      "sources": ["https://hacked.slowmist.io/?c=Arbitrum&page=1"],
+      "coverage": "out_of_scope",
+      "coverage_note": "Credential compromise is not a missing Solidity access check. No detector mapping is asserted.",
+      "categories": []
+    },
+    {
+      "name": "Superfluid Optimism reserves",
+      "date": "2026-11-26",
+      "amount": "~$950K estimated including December drains",
+      "chain": "Optimism",
+      "description": "An approved malicious app created unfunded outgoing streams during termination callbacks. Initial theft on November 26 was followed by further drains on December 3-4.",
+      "sources": ["https://forum.superfluid.org/t/security-council-incident-report-super-token-reserves-drained-on-optimism/1791"],
+      "coverage": "context_only",
+      "coverage_note": "Protocol-specific callback solvency requires state and invariant review. The scanner does not claim to detect this accounting flaw, and this is distinct from the Celo returndata incident.",
+      "categories": []
+    },
+    {
+      "name": "Superfluid Celo callback returndata",
+      "date": "2026-09-03",
+      "amount": "~$105K reported reserve/pool losses",
+      "chain": "Celo",
+      "description": "Unbounded callback return-data copying and subsequent encoding exhausted caller gas, preventing liquidation. A cap on callback execution gas did not bound the caller's memory cost.",
+      "sources": ["https://forum.superfluid.org/t/security-council-preliminary-disclosure-of-a-security-incident-that-impacted-g-liquidity-on-celo-network/1743", "https://discourse.gooddollar.org/t/gooddollar-incident-post-mortem-september-4-attack/9164"],
+      "coverage": "pattern",
+      "coverage_note": "41S-109 flags full bytes capture and direct or simple-alias returndatasize copying. This is a local review candidate, not a proof of liquidation impact; complex Yul control flow and cross-function size propagation remain outside the rule.",
+      "categories": ["UnboundedReturndataCopy"]
+    }
+  ]
+}

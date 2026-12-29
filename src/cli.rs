@@ -1715,6 +1715,7 @@ fn emit_failed_scan_document(
     if args.format == "json" {
         let json_output = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
+            "report_context": crate::reporting::ReportContext::current(),
             "files_scanned": discovered.saturating_sub(errors.len()),
             "files_discovered": discovered,
             // Skipped on purpose by an exclude pattern: a scan with nothing to do because
@@ -2457,6 +2458,7 @@ fn process_file(args: &Args, ctx: &ScanContext, path: &PathBuf) -> i32 {
                     if args.format == "json" {
                         let json_output = serde_json::json!({
                             "version": env!("CARGO_PKG_VERSION"),
+                            "report_context": crate::reporting::ReportContext::current(),
                             "files_scanned": 1,
                             "files_discovered": 1,
                             "files_with_findings": usize::from(!vulnerabilities.is_empty()),
@@ -2471,7 +2473,7 @@ fn process_file(args: &Args, ctx: &ScanContext, path: &PathBuf) -> i32 {
                             "results": [{
                                 "file": path.to_string_lossy(),
                                 "compiler_info": compiler_info_to_json(&compiler_info),
-                                "vulnerabilities": &vulnerabilities,
+                                "vulnerabilities": crate::reporting::findings_json(&vulnerabilities),
                             }],
                             "diff": diff.as_ref().map(DiffReport::to_json),
                             "dynamic_analysis": dynamic_report.as_ref(),
@@ -3512,6 +3514,7 @@ fn process_directory(args: &Args, ctx: &ScanContext, dir: &PathBuf) -> i32 {
     if args.format == "json" {
         let json_output = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
+            "report_context": crate::reporting::ReportContext::current(),
             // Files actually analysed (cache hits included). `results` lists only the files
             // that have findings, so `files_scanned - files_with_findings` files were clean.
             "files_scanned": files_scanned,
@@ -3534,7 +3537,7 @@ fn process_directory(args: &Args, ctx: &ScanContext, dir: &PathBuf) -> i32 {
                     // so the same finding carried version context in single-file mode and
                     // none in a project scan.
                     "compiler_info": compiler_info_to_json(&compiler_infos.get(path).cloned()),
-                    "vulnerabilities": vulns,
+                    "vulnerabilities": crate::reporting::findings_json(vulns),
                 })
             }).collect::<Vec<_>>(),
         });
@@ -3897,7 +3900,7 @@ fn audit_info(args: &Args) -> AuditInfo {
     AuditInfo {
         project_name: format!("{} - Security Analysis", project_name),
         sponsor: sponsor.to_string(),
-        auditor: "41Swara Security Team".to_string(),
+        auditor: "41Swara automated scanner".to_string(),
         start_date: today.clone(),
         end_date: today,
         repository_url: None,
@@ -4177,6 +4180,7 @@ fn scan_abi_file(path: &PathBuf, args: &Args, ctx: &ScanContext) -> i32 {
         // way to tell "no findings" from "the scan never ran".
         let json_output = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
+            "report_context": crate::reporting::ReportContext::current(),
             "files_scanned": 1,
             "files_discovered": 1,
             "files_with_findings": usize::from(!vulnerabilities.is_empty()),
@@ -4193,7 +4197,7 @@ fn scan_abi_file(path: &PathBuf, args: &Args, ctx: &ScanContext) -> i32 {
             },
             "results": [{
                 "file": path.to_string_lossy(),
-                "vulnerabilities": &vulnerabilities,
+                "vulnerabilities": crate::reporting::findings_json(&vulnerabilities),
             }],
         });
         emit_machine_document(

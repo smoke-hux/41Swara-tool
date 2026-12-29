@@ -71,6 +71,13 @@ The pass is deliberately conservative: findings below `deep_min_confidence` (0.7
 discarded, at most `max_deep_findings` (8) are kept per file, and an empty result is
 treated as the normal, expected outcome.
 
+Both deep modes include an [Immunefi-informed hunting checklist](IMMUNEFI_WORKFLOW.md):
+approval ownership and calldata boundaries, accounting invariants, rounding,
+cross-contract callbacks, replay protection and deployment assumptions. These are
+investigation prompts, not evidence of a bug. The model must state prerequisites,
+seek counterevidence, identify concrete impact and avoid claiming an unexecuted PoC
+has been validated. No measured improvement in AI recall is implied.
+
 ### 3. Protocol-scope hunting (`--ai-deep --ai-scope protocol`)
 
 The per-file deep pass cannot see bugs that live *between* contracts, which is where most

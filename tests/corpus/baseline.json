@@ -23,7 +23,7 @@
       "FrontRunning": 3,
       "InputValidationFailure": 1,
       "LogicError": 6,
-      "LowLevelCalls": 3,
+      "UnboundedReturndataCopy": 3,
       "MissingEmergencyStop": 3,
       "MissingEvents": 3,
       "MissingSlippageProtection": 1,
@@ -81,7 +81,7 @@
         "ArbitraryExternalCall",
         "AssemblyUsage",
         "LogicError",
-        "LowLevelCalls",
+        "UnboundedReturndataCopy",
         "UnsafeExternalCalls"
       ],
       "05_checked_arithmetic.sol": [],
@@ -107,7 +107,7 @@
       "12_merkle_claim.sol": [],
       "13_timelock.sol": [
         "DoSAttacks",
-        "LowLevelCalls",
+        "UnboundedReturndataCopy",
         "UnsafeExternalCalls"
       ],
       "14_bounded_loop_registry.sol": [],
@@ -127,7 +127,7 @@
       ],
       "21_p256_result_validated.sol": [
         "AssemblyUsage",
-        "LowLevelCalls"
+        "UnboundedReturndataCopy"
       ],
       "22_lz_composer_validated.sol": [],
       "23_erc7540_authorized_request.sol": [
@@ -169,7 +169,7 @@
           "High": 1,
           "Medium": 1
         },
-        "LowLevelCalls": {
+        "UnboundedReturndataCopy": {
           "Medium": 1
         },
         "UnsafeExternalCalls": {
@@ -218,7 +218,7 @@
         "DoSAttacks": {
           "Medium": 1
         },
-        "LowLevelCalls": {
+        "UnboundedReturndataCopy": {
           "Medium": 1
         },
         "UnsafeExternalCalls": {
@@ -256,7 +256,7 @@
         "AssemblyUsage": {
           "High": 1
         },
-        "LowLevelCalls": {
+        "UnboundedReturndataCopy": {
           "Medium": 1
         }
       },

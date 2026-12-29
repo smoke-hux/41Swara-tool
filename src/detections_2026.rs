@@ -346,7 +346,7 @@ fn parse_modifiers(code: &str) -> HashMap<String, String> {
 
 /// Modifier names applied in a function header, with keyword noise, modifier
 /// arguments and the `returns (...)` clause removed.
-fn modifier_names(header: &str) -> Vec<String> {
+pub(crate) fn modifier_names(header: &str) -> Vec<String> {
     let head = match find_word(header, "returns") {
         Some(idx) => &header[..idx],
         None => header,

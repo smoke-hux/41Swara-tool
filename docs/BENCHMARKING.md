@@ -12,6 +12,26 @@ or that loses a detection it used to have — fails.
 
 It is wired into CI as the `benchmark` job, which gates merges.
 
+The accuracy edge-case suite complements the corpus totals:
+
+```bash
+cargo test --test accuracy_edge_cases_tests --test immunefi_patterns_tests
+```
+
+These tests pair safe and vulnerable variants for aliases, reassignment, conditional
+guards, helper/modifier argument binding, inherited no-op guards, and internal call
+paths. They also distinguish actual oracle reads from interface prototypes and
+validate the returned timestamp variable and comparison direction. Pull-payment
+tests require the same caller balance to be cleared before payment; unrelated,
+conditional and late debits must remain findings.
+
+Noise reduction must come from evidence about the operation, not a lower global
+severity threshold or a keyword anywhere in the file. Raw bytes and library call
+primitives alone are not vulnerabilities. The generic value-call warning can be
+excluded for a narrowly proven pull-payment idiom; separate structural reentrancy
+findings remain eligible. The AST's flat statement ordering is described as source
+ordering, not a proof that both operations execute on the same path.
+
 ---
 
 ## The two corpora

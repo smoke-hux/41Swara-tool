@@ -2445,40 +2445,9 @@ impl AdvancedAnalyzer {
     fn detect_input_validation_patterns(&self, content: &str) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
 
-        // Only flag `bytes calldata` (arbitrary raw data) without validation.
-        // Typed calldata params (uint256 calldata, address[] calldata) are standard
-        // and safe - the ABI decoder validates their structure automatically.
-        let calldata_pattern =
-            re!(r"function\s+(\w+)\s*\([^)]*bytes\s+calldata[^)]*\)\s+(external|public)");
-
-        for (idx, line) in content.lines().enumerate() {
-            if let Some(captures) = calldata_pattern.captures(line) {
-                let func_name = captures.get(1).map_or("", |m| m.as_str());
-
-                // Check if there's validation in next 10 lines
-                let next_lines: Vec<&str> = content.lines().skip(idx + 1).take(10).collect();
-                let has_validation = next_lines.iter().any(|l| {
-                    l.contains("require(")
-                        || l.contains("if (")
-                        || l.contains("if(")
-                        || l.contains("revert")
-                        || l.contains("assert(")
-                        || l.contains("abi.decode")
-                });
-
-                if !has_validation {
-                    vulnerabilities.push(Vulnerability::high_confidence(
-                        VulnerabilitySeverity::Critical,
-                        VulnerabilityCategory::InputValidationFailure,
-                        format!("Unchecked Raw Calldata in {func_name}"),
-                        "Raw bytes calldata without validation or decoding - potential exploit vector".to_string(),
-                        idx + 1,
-                        line.to_string(),
-                        "Decode and validate raw calldata bytes before processing".to_string(),
-                    ));
-                }
-            }
-        }
+        // Raw bytes alone are not a vulnerability: storing, hashing or forwarding
+        // a typed action may be legitimate. approval_flows follows untrusted
+        // values to executable calls with function-local authorization evidence.
 
         // Array parameter without length checks
         let array_pattern =

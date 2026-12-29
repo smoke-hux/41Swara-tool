@@ -750,6 +750,13 @@ pub enum VulnerabilityCategory {
     /// 41S-107: settling an existing record charges a fee read from mutable configuration
     /// instead of a value fixed when the record was created.
     SettlementUsesLiveParameter,
+
+    /// 41S-108: a public wrapper spends an arbitrary owner's token approvals and
+    /// sends the tokens to a caller-selected recipient without owner authorization.
+    ArbitraryTokenApprovalSpend,
+    /// 41S-109: copying all external return data can exhaust caller gas even when
+    /// the external call itself has a gas stipend.
+    UnboundedReturndataCopy,
 }
 
 impl VulnerabilityCategory {
@@ -1373,6 +1380,17 @@ impl VulnerabilityCategory {
                 "41S-107",
                 "Fee Read at Settlement Instead of Fixed at Creation",
                 Some("CWE-367"),
+            )),
+
+            VulnerabilityCategory::ArbitraryTokenApprovalSpend => Some(SwcId::new(
+                "41S-108",
+                "Arbitrary Token Approval Spend",
+                Some("CWE-863"),
+            )),
+            VulnerabilityCategory::UnboundedReturndataCopy => Some(SwcId::new(
+                "41S-109",
+                "Unbounded External Return Data Copy",
+                Some("CWE-400"),
             )),
 
             // Info/Quality categories (no standard SWC)
@@ -2408,27 +2426,9 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
         // interface implementations and function declarations) to any `=` later in the file.
         // Real callback reentrancy is covered by the CEI detector and CFG reentrancy analysis.
 
-        // 3. ARBITRARY EXTERNAL CALLS ($21M across 18 incidents in 2024)
-        //
-        // REMOVED (duplicate + naming-dependent): "Arbitrary External Call to User Address"
-        // required a parameter literally named `target`, and reported the same
-        // ArbitraryExternalCall/Critical claim as "Arbitrary Calldata Execution" below for the
-        // same forwarding function (once on the declaration, once on the call). The call-site
-        // rule below is name-independent, and detect_input_validation_patterns() reports the
-        // unvalidated-calldata shape with the enclosing function named.
-
-        // Arbitrary calldata execution
-        VulnerabilityRule::new(
-            VulnerabilityCategory::ArbitraryExternalCall,
-            VulnerabilitySeverity::Critical,
-            r"\.call\s*\(\s*\w+\s*\)|\.call\{[^}]*\}\s*\(\s*calldata",
-            "Arbitrary Calldata Execution".to_string(),
-            "Contract executes arbitrary calldata without validation - critical exploit vector"
-                .to_string(),
-            "Validate function selectors and implement strict calldata verification".to_string(),
-            false,
-        )
-        .unwrap(),
+        // Arbitrary calls are analyzed structurally in approval_flows. A bare
+        // `.call(data)` pattern cannot distinguish library primitives, fixed
+        // encoded actions and authorized executors from attacker-controlled calls.
 
         // REMOVED: "Array Parameter Detected" — flagged every external/public function with
         // an array parameter as High. detect_input_validation_patterns() in
@@ -3192,16 +3192,8 @@ fn build_vulnerability_rules() -> Vec<VulnerabilityRule> {
             false,
         ).unwrap(),
 
-        // FN-3: Return bomb attack - unbounded return data capture
-        VulnerabilityRule::new(
-            VulnerabilityCategory::LowLevelCalls,
-            VulnerabilitySeverity::Medium,
-            r"\(bool\s+\w+,\s*bytes\s+memory\s+\w+\)\s*=\s*\w+\.(call|delegatecall|staticcall)",
-            "Return Bomb Risk - Unbounded Return Data".to_string(),
-            "Capturing full return data from external calls allows callee to return enormous data, consuming all gas in memory expansion".to_string(),
-            "Use assembly to limit return data size, or use `(bool success, ) = addr.call(...)` if return data is not needed".to_string(),
-            false,
-        ).unwrap(),
+        // Return-data capture is checked structurally in returndata (41S-109),
+        // including multiline captures and assembly copies.
 
         // FN-4: Unchecked ERC20 transfer (2 args = token transfer, not payable)
         // Match both `token.transfer(to, amount)` and `IERC20(token).transfer(to, amount)`
@@ -3786,6 +3778,8 @@ impl VulnerabilityCategory {
             VulnerabilityCategory::SettlementUsesLiveParameter => {
                 "Fee Read at Settlement Instead of Fixed at Creation"
             }
+            VulnerabilityCategory::ArbitraryTokenApprovalSpend => "Arbitrary Token Approval Spend",
+            VulnerabilityCategory::UnboundedReturndataCopy => "Unbounded External Return Data Copy",
         }
     }
 }

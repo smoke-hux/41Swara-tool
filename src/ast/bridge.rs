@@ -38,6 +38,8 @@ impl ASTAnalysisBridge {
         // Run taint analysis across all contracts
         let mut taint_analyzer = DataFlowAnalyzer::new();
         let taint_results = taint_analyzer.analyze(&ast);
+        let source_index = crate::false_positive_filter::SourceIndex::for_source(content);
+        let privileged_calls = crate::approval_flows::privileged_call_lines(content);
 
         // Convert dangerous taint flows to vulnerability findings. One per (title, line):
         // a sink reached by several taint sources is one bug with one fix, and emitting it
@@ -45,6 +47,12 @@ impl ASTAnalysisBridge {
         // de-duplication pass) by the number of parameters in scope.
         let mut seen: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
         for result in taint_results {
+            if result.sink == TaintSink::ExternalCall
+                && (source_index.line_is_in_library(result.sink_line)
+                    || privileged_calls.contains(&result.sink_line))
+            {
+                continue;
+            }
             if let Some(vuln) = self.taint_to_vulnerability(&result, &lines) {
                 if seen.insert((vuln.title.clone(), vuln.line_number)) {
                     findings.push(vuln);
@@ -69,11 +77,11 @@ impl ASTAnalysisBridge {
                         rule_id: None,
                         severity: VulnerabilitySeverity::High,
                         category: VulnerabilityCategory::Reentrancy,
-                        title: "CFG-Confirmed: State Change After External Call".to_string(),
+                        title: "CFG: State Change After External Call".to_string(),
                         description: format!(
-                            "Path-sensitive analysis confirms external call at line {} \
-                             followed by state write at line {} in function '{}'. \
-                             A reachable execution path through this function exhibits this pattern.",
+                            "A source-order scan found an external call at line {} \
+                             followed by a state write at line {} in function '{}'. \
+                             Check whether they share a reachable path and whether a guard prevents reentry.",
                             call_line, write_line, function.name
                         ),
                         line_number: call_line,
@@ -85,8 +93,8 @@ impl ASTAnalysisBridge {
                             move all state changes before external calls, or use a \
                             ReentrancyGuard modifier."
                             .to_string(),
-                        confidence: VulnerabilityConfidence::High,
-                        confidence_percent: 90,
+                        confidence: VulnerabilityConfidence::Medium,
+                        confidence_percent: 75,
                         swc_id: Some(crate::vulnerabilities::SwcId {
                             id: "SWC-107".to_string(),
                             title: "Reentrancy".to_string(),

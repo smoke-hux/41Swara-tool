@@ -13,11 +13,11 @@
 
 ---
 
-Static analysis for Solidity smart contracts, built for bug bounty hunters, audit contestants, and security researchers. Every finding comes with a CVSS 3.1 score, real-world exploit references, and an attack path narrative.
+Static analysis for Solidity smart contracts, built for bug bounty hunters, audit contestants, and security researchers. Findings include CVSS 3.1 scores and, where mapped, incident references and potential attack paths that require validation.
 
 - **200+** vulnerability detection patterns across 77 categories
 - **CVSS 3.1** base scoring on every finding (official formula)
-- **53 real-world exploit references** &mdash; The DAO, Ronin, Wormhole, Cetus, Balancer, and more ($3.5B+ total)
+- **Real-world exploit references** &mdash; historical incidents plus a sourced [recent incident snapshot](docs/RECENT_INCIDENTS.md), reviewed December 28, 2026, with explicit detection limits
 - **Attack path narratives** &mdash; step-by-step exploitation descriptions per finding
 - **30+ EIP-specific** detectors (ERC-20 through ERC-4337, EIP-7702 Pectra readiness)
 - **DeFi-aware** &mdash; AMM, lending, oracle, MEV, vault, and multicall analysis
@@ -25,6 +25,16 @@ Static analysis for Solidity smart contracts, built for bug bounty hunters, audi
 - **90%+ false positive reduction** &mdash; 3-layer filtering, version-aware, recognizes OpenZeppelin/Solmate/Solady
 - **Priority-based triage** &mdash; P1/P2/P3 remediation priorities (CVSS &times; confidence)
 - **Offline-first** &mdash; static analysis is local; optional dynamic integrations run external tools/services only when requested
+
+The latest incident refresh adds Sifi and Butter Network approval-abuse references
+and return-data copy detection (41S-109) informed by Superfluid's Celo report.
+Key-compromise incidents and protocol-specific coverage gaps are documented
+separately; references do not imply detection of an incident's exact exploit.
+
+[Reports](docs/REPORTING.md) now carry a consistent review status, confidence,
+priority, verification steps, and sourced incident comparisons across Markdown,
+JSON, and SARIF. Audit summaries retain the highest reported severity and do not
+present generated examples as executed proofs of concept.
 
 ---
 
@@ -165,6 +175,18 @@ scripts/benchmark.sh --update-baseline  # deliberate, reviewed baseline change
 It scans a clean corpus (every finding is a suspected false positive) and a vulnerable
 corpus (a missing finding is a false negative), and fails on regression. See
 `docs/BENCHMARKING.md`.
+
+## Hunting with Immunefi research
+
+The default scan now checks for arbitrary spending of a user's token approvals
+(`41S-108`) and extends calldata-forwarding coverage to checked call wrappers and
+call options. These checks were informed by Immunefi's Beanstalk and Zapper bugfix
+reviews. Both AI deep-review modes also use an impact-focused research checklist.
+
+See [the Immunefi hunting workflow](docs/IMMUNEFI_WORKFLOW.md) for commands,
+source references, supported patterns, limitations, and how to turn a candidate
+into a reproducible finding. Static findings remain review candidates; more
+findings alone do not establish better recall or confirmed exploitability.
 
 ---
 
