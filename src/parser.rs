@@ -5,12 +5,16 @@ use std::io::Result;
 use std::path::Path;
 
 // Compiled once per process — version parsing runs for every scanned file.
+/// A version in a pragma. The patch is optional: `pragma solidity ^0.8;` is legal and
+/// requiring three components meant such a file got no `CompilerInfo` at all -- no version,
+/// no EVM feature set, and no compiler advisories.
 static VERSION_TRIPLE_RE: Lazy<regex::Regex> =
-    Lazy::new(|| regex::Regex::new(r"(\d+)\.(\d+)\.(\d+)").unwrap());
+    Lazy::new(|| regex::Regex::new(r"(\d+)\.(\d+)(?:\.(\d+))?").unwrap());
 
 /// Exclusive upper bound of a range pragma, e.g. the `<0.9.0` in `>=0.4.22 <0.9.0`.
+/// The patch is captured because it decides whether the minor is still permitted.
 static PRAGMA_UPPER_BOUND_RE: Lazy<regex::Regex> =
-    Lazy::new(|| regex::Regex::new(r"<\s*(\d+)\.(\d+)(?:\.\d+)?").unwrap());
+    Lazy::new(|| regex::Regex::new(r"<\s*(\d+)\.(\d+)(?:\.(\d+))?").unwrap());
 
 /// Any `major.minor` pair appearing in a pragma.
 static PRAGMA_VERSION_PAIR_RE: Lazy<regex::Regex> =
@@ -250,7 +254,11 @@ impl SolidityParser {
 
     pub fn get_pragma_version(&self, content: &str) -> Option<String> {
         static PRAGMA: Lazy<regex::Regex> =
-            Lazy::new(|| regex::Regex::new(r"(?m)^[ \t]*pragma\s+solidity\s+([^;]+);").unwrap());
+            // The space after `solidity` is optional: `pragma solidity^0.7.6;` compiles,
+            // and failing to match it meant no compiler version and no advisories at all.
+            Lazy::new(|| {
+                regex::Regex::new(r"(?m)^[ \t]*pragma\s+solidity\s*([^;]+);").unwrap()
+            });
         let code = strip_comments(content);
         let captures = PRAGMA.captures(&code)?;
         Some(format!("pragma solidity {};", captures[1].trim()))
@@ -274,8 +282,19 @@ impl SolidityParser {
             if let (Some(major), Some(minor)) = (caps.get(1), caps.get(2)) {
                 let major: u32 = major.as_str().parse().ok()?;
                 let minor: u32 = minor.as_str().parse().ok()?;
-                // `<0.9.0` permits 0.8.x; `<0.8.0` permits 0.7.x.
-                let effective_minor = minor.saturating_sub(1);
+                // `<0.9.0` permits 0.8.x, so the minor drops by one -- but only when the
+                // bound excludes the whole minor. `<0.7.6` still permits 0.7.5, and dropping
+                // to 0.6 there ran the 0.6 rule set (with its fabricated "Array Bounds Check
+                // Bypass" Critical) against 0.7 code.
+                let patch: u32 = caps
+                    .get(3)
+                    .and_then(|p| p.as_str().parse().ok())
+                    .unwrap_or(0);
+                let effective_minor = if patch > 0 {
+                    minor
+                } else {
+                    minor.saturating_sub(1)
+                };
                 return Self::minor_to_compiler_version(major, effective_minor);
             }
         }
@@ -318,7 +337,11 @@ impl SolidityParser {
             if let Some(captures) = VERSION_TRIPLE_RE.captures(&pragma) {
                 let major = captures.get(1)?.as_str().parse().ok()?;
                 let minor = captures.get(2)?.as_str().parse().ok()?;
-                let patch = captures.get(3)?.as_str().parse().ok()?;
+                // `^0.8` means 0.8.0 for every purpose this value is put to.
+                let patch = captures
+                    .get(3)
+                    .and_then(|p| p.as_str().parse().ok())
+                    .unwrap_or(0);
 
                 return Some(DetailedVersion {
                     major,

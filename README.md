@@ -5,499 +5,225 @@
 
 <p align="center">
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.85%2B-orange.svg" alt="Rust"></a>
-  <img src="https://img.shields.io/badge/version-0.13.0-blue.svg" alt="Version">
-  <img src="https://img.shields.io/badge/offline-100%25-green.svg" alt="Offline">
-  <img src="https://img.shields.io/badge/CVSS_3.1-scoring-blueviolet.svg" alt="CVSS 3.1">
+  <a href="https://rustup.rs"><img src="https://img.shields.io/badge/rust-1.87%2B-orange.svg" alt="Rust 1.87 or later"></a>
+  <img src="https://img.shields.io/badge/version-0.14.0-blue.svg" alt="Version 0.14.0">
+  <img src="https://img.shields.io/badge/offline-default-green.svg" alt="Offline by default">
 </p>
 
----
+Scan Solidity contracts locally and turn potential security issues into reports
+with source evidence, severity, confidence, and verification steps. Built for
+security researchers, audit reviewers, and developers working with DeFi,
+EVM contracts, and cross-chain applications.
 
-Static analysis for Solidity smart contracts, built for bug bounty hunters, audit contestants, and security researchers. Every finding comes with a CVSS 3.1 score, real-world exploit references, and an attack path narrative.
-
-- **200+** vulnerability detection patterns across 77 categories
-- **CVSS 3.1** base scoring on every finding (official formula)
-- **53 real-world exploit references** &mdash; The DAO, Ronin, Wormhole, Cetus, Balancer, and more ($3.5B+ total)
-- **Attack path narratives** &mdash; step-by-step exploitation descriptions per finding
-- **30+ EIP-specific** detectors (ERC-20 through ERC-4337, EIP-7702 Pectra readiness)
-- **DeFi-aware** &mdash; AMM, lending, oracle, MEV, vault, and multicall analysis
-- **L2 & cross-chain** &mdash; sequencer uptime, bridge validation, PUSH0 compatibility
-- **90%+ false positive reduction** &mdash; 3-layer filtering, version-aware, recognizes OpenZeppelin/Solmate/Solady
-- **Priority-based triage** &mdash; P1/P2/P3 remediation priorities (CVSS &times; confidence)
-- **Offline-first** &mdash; static analysis is local; optional dynamic integrations run external tools/services only when requested
-
----
+[Install](#install) · [First scan](#quick-start) · [Reports](#reports) ·
+[Recent coverage](#recent-incident-coverage) · [Documentation](#documentation)
 
 ## Install
 
-```bash
-git clone https://github.com/41swara/smart-contract-scanner
-cd smart-contract-scanner
-cargo install --path .
-```
+### Already have Rust and Cargo?
 
-This installs both `41` and `41swara` to `~/.cargo/bin/`.
-
-To update:
+Install directly from GitHub; no manual clone is needed:
 
 ```bash
-git pull origin main && cargo install --path . --force
+cargo install --locked --git https://github.com/smoke-hux/41Swara-tool.git solidity_scanner
+41 --version
 ```
 
----
+This builds and installs both **`41`** and **`41swara`**. They run the same scanner.
+Installation requires **Rust 1.87+**, a C compiler, and internet access for source
+and dependencies. The first build can take several minutes; ordinary scans run
+offline afterward. The command installs the version currently on GitHub.
+
+### First installation on Linux, macOS, or WSL
+
+Install your system's [build prerequisites](docs/INSTALLATION.md#prerequisites),
+then run:
+
+```bash
+git clone --depth 1 https://github.com/smoke-hux/41Swara-tool.git
+cd 41Swara-tool
+bash install.sh --install-rust
+```
+
+The installer checks prerequisites, sets up Rust through the official rustup
+installer when needed, builds both commands, and checks that they start.
+It uses your user account, without sudo or shell-profile edits. The default
+binary directory is `~/.cargo/bin`; follow the printed PATH instruction if needed.
+If Rust is already available, `bash install.sh` is enough.
+
+**Windows:** use the Cargo command above after installing Rust and the MSVC build
+tools, or use the installer inside WSL. See the
+[installation guide](docs/INSTALLATION.md) for setup, custom directories, offline
+installation, and troubleshooting.
 
 ## Quick Start
 
-```bash
-# Scan a contract
-41 MyContract.sol
+Open your Solidity project's directory, then scan a file or folder:
 
-# Scan a directory
+```bash
+41 contracts/MyContract.sol
 41 contracts/
-
-# Only critical and high severity
-41 . --min-severity high
-
-# Professional audit report with executive summary and priority matrix
-41 . --audit --project "MyDApp"
-
-# JSON output with CVSS scores, exploit references, and attack paths
-41 . -f json -o results.json
-
-# SARIF for GitHub Code Scanning
-41 . -f sarif -o results.sarif
-
-# CI gate: fail if high/critical found
-41 . --fail-on high -q
-
-# Plan a fuzzing/symbolic pipeline without executing tools
-41 . --dynamic-analysis --dynamic-dry-run
-
-# Run selected dynamic tools when installed locally
-41 . --dynamic-analysis --dynamic-tool echidna,forge-fuzz,halmos
 ```
 
----
-
-## Use as a library
-
-The crate is a library as well as a pair of binaries, so a scan can be embedded directly:
-
-```rust
-use solidity_scanner::scanner::{ContractScanner, ScannerConfig};
-
-let scanner = ContractScanner::with_config(false, ScannerConfig::default());
-let result = scanner.scan_file(std::path::Path::new("MyContract.sol"))?;
-for v in &result.vulnerabilities {
-    println!("{:?} {} at line {}", v.severity, v.title, v.line_number);
-}
-```
-
-`41swara` and `41` are thin wrappers around `solidity_scanner::cli::run()`, so the CLI has
-exactly one implementation.
-
----
-
-## Cross-file analysis
-
-Imports and inheritance are resolved across files, honouring Foundry/Hardhat remappings
-(`remappings.txt`, `foundry.toml`, `lib/`, `node_modules/`). This is what lets the scanner
-see that `contract Vault is Ownable` really does have `onlyOwner` when `Ownable` lives in
-another file, instead of reporting missing access control. It also computes storage layout
-across the inheritance chain, which is how proxy/implementation slot collisions are found.
-
-An unresolved dependency is never fatal: resolution degrades to the previous single-file
-heuristics.
-
----
-
-## Optional network features
-
-Both are strictly opt-in. Nothing is contacted unless you pass the flag.
+Useful next steps:
 
 ```bash
-# Fetch verified source for a deployed contract, then scan it
-41 --fetch 0xABC... --chain base
+# Focus on High and Critical findings.
+41 contracts/ --min-severity high
 
-# AI review pass: verifies findings and cuts false positives
-41 contracts/ --ai                      # Claude (needs ANTHROPIC_API_KEY)
-41 contracts/ --ai --provider ollama    # local, fully offline
-41 contracts/ --ai --ai-deep            # also hunt business-logic bugs
+# Review a whole project, including cross-file relationships.
+41 contracts/ --project-analysis
+
+# Rescan when source files change.
+41 contracts/ --watch
+
+# Show every available option.
+41 --help
 ```
 
-The AI layer is additive: if it fails for any reason, the offline findings are returned
-unchanged. It has a hard spend cap (`--ai-max-cost`, default $1.00), caches verdicts, and
-records every finding it removed. See `docs/AI_REVIEW.md`.
+Findings are **review candidates**, not confirmed exploits. Check the source,
+reachable behavior, and effective guards before treating a finding as a bug.
+A completed scan can return a nonzero [finding exit code](#exit-codes).
 
----
+## Reports
 
-## Accuracy benchmarking
+| Need | Command |
+| --- | --- |
+| Short Markdown report | `41 contracts/ --report -o security-report.md` |
+| Audit-style Markdown | `41 contracts/ --audit --project MyProtocol -o security-audit.md` |
+| JSON for scripts | `41 contracts/ -f json -o results.json` |
+| SARIF for code-scanning tools | `41 contracts/ -f sarif -o results.sarif` |
 
-Rule changes are guarded by an accuracy-regression harness, since the dominant failure mode
-for a scanner is false-positive drift:
+Reports include source locations and evidence, CVSS where available, confidence,
+P1/P2/P3 priority, a `needs_review` status, and verification steps. Mapped incident
+comparisons include source links and coverage limits. Audit summaries retain the
+highest included severity; generated narratives do not claim an executed PoC.
+
+See the [reporting guide](docs/REPORTING.md),
+[JSON and SARIF reference](docs/REFERENCE.md#output-formats), or
+[example audit report](docs/examples/reporting-audit.md).
+To generate that example from a checkout:
 
 ```bash
-scripts/benchmark.sh                    # compare against tests/corpus/baseline.json
-scripts/benchmark.sh --update-baseline  # deliberate, reviewed baseline change
+cargo run --locked -- examples/reporting/ReviewCandidates.sol \
+  --audit --project "Reporting example" --include-swc 41S-108,41S-109 \
+  -o example-audit.md
 ```
 
-It scans a clean corpus (every finding is a suspected false positive) and a vulnerable
-corpus (a missing finding is a false negative), and fails on regression. See
-`docs/BENCHMARKING.md`.
+The synthetic example intentionally produces findings. A finding exit code can
+accompany a successfully written report.
 
----
+## What it checks
 
-## What's New in v0.13.0
+- **Solidity code:** pattern matching, AST, control-flow, and taint analysis.
+- **Project context:** imports, inheritance, modifiers, and storage relationships.
+- **DeFi behavior:** token approvals, callbacks, oracles, lending, vaults, and multicalls.
+- **EVM integrations:** EIP-specific checks, L2 assumptions, bridges, and cross-chain validation.
+- **Triage:** version-aware false-positive filtering, confidence, CVSS, and incident references.
 
-A four-track overhaul: precision, coverage of 2026-era standards, robustness and speed.
-Every change was measured on OpenZeppelin Contracts 5.4.0 (audited code, so every
-Critical/High there is a suspected false positive) and on the vulnerable corpora.
+Optional AI review, verified-source fetching, and external dynamic-analysis tools
+are enabled explicitly. They can require network access or additional software.
+See [AI review](docs/AI_REVIEW.md) and the
+[advanced usage reference](docs/REFERENCE.md).
 
-### Precision: 484 &rarr; 269 findings on OpenZeppelin 5.4.0 (Critical+High 89 &rarr; 47; 20 outside `mocks/`)
+## Recent incident coverage
 
-No planted bug in `tests/corpus/vuln`, `tests/contracts` or `test_contracts` was lost, and
-several that had been hidden are now reported.
+The build includes **six curated incidents reviewed December 28, 2026**. This is
+an offline snapshot embedded from [data/recent-incidents.json](data/recent-incidents.json);
+rebuild or reinstall after catalog changes.
 
-| Cluster | Root cause | Fix |
-|---|---|---|
-| "Missing Access Control" on `transfer`/`burn`/`approve` | Name-based rule | Caller-scoped authorization: the caller's own balance/allowance is debited, or the caller is compared to something other than `address(0)` |
-| Floating pragma on every library file (255) | Rule ignored what the file declares | Reported only for files with a concrete `contract`; libraries, interfaces and abstract contracts are pinned by their importer |
-| "Storage Collision in Upgradeable Contracts" (Critical &times;12) | `contract X is ...Initializable` alone | Requires sequential state variables in the contract and no `__gap`; ERC-7201 namespaced storage passes; now Medium |
-| ERC-721/1155 receiver hooks (&times;8) | Bare identifier match, hit `.selector` and pass-through hooks | Only hooks that write state or make calls |
-| Signature replay on `ECDSA.sol` / view helpers | `_useNonce`/`_useCheckedNonce` unrecognised; pure helpers can't hold a nonce | Obligation moves to the state-changing caller |
-| Findings merged across adjacent functions | Dedup used "within 15 lines" as "same function" | Real brace-matched function spans (surfaces distinct bugs that used to be swallowed) |
-| **A guard anywhere in the file silenced every finding in it** | Whole-file `onlyOwner`/`nonReentrant`/`SafeERC20`/`ECDSA` shortcuts in three layers | Evidence must be local to the flagged function (header modifiers, body, in-file helpers it invokes). "Four setters have `onlyOwner`, the fifth forgot it" is now reported |
-| `CFG-Confirmed`/`Taint Flow` line numbers | Off-by-one in the AST statement parser | Findings point at the call, not the line after it |
-| "Nested External Calls: f -> f" | Function header read as a self-call | Self-edges ignored |
+| Incident comparison | Coverage |
+| --- | --- |
+| Sifi Diamond and Butter Network Router | Related approval-spending patterns, `41S-108`; exact exploits are not reproduced. Sifi's assembly memory-write root cause is outside this detector. |
+| Superfluid Celo | Unbounded return-data copying, `41S-109`; a local pattern does not establish liquidation impact. |
+| Superfluid Optimism | Context for manual callback and solvency review; no detector mapping. |
+| PoolTogether legacy Pods and Hegic | Credential-compromise context; no source-level detector mapping. |
 
-### Coverage: ten detections for the 2026 landscape (41S-095 .. 41S-104, `src/detections_2026.rs`)
+The [incident guide](docs/RECENT_INCIDENTS.md) includes sources, dates, uncertainty,
+and detection limits. Return-data copy findings now use `UnboundedReturndataCopy`
+(`41S-109`), replacing their earlier `LowLevelCalls` classification.
 
-| ID | Detection | Severity |
-|---|---|---|
-| 41S-095 | Uniswap v4 `unlockCallback()` without a PoolManager caller check | Critical |
-| 41S-096 | EIP-7951 / RIP-7212 P-256 precompile (`0x100`) result accepted on `success` alone &mdash; it never reverts, empty return means invalid | Critical |
-| 41S-097 | Pyth `getPriceUnsafe()` without `publishTime` staleness check; price used without `conf` | High / Medium |
-| 41S-098 | ERC-2612 `permit()` not wrapped in `try/catch` before a pull &mdash; front-run DoS | Medium |
-| 41S-099 | LayerZero v2 `lzCompose()` without endpoint check / without originating-OApp `_from` check | Critical / High |
-| 41S-100 | ERC-7540 `requestDeposit`/`requestRedeem` spends `owner` funds without owner/operator authorization | Critical |
-| 41S-101 | ERC-1363 `onTransferReceived`/`onApprovalReceived` credits state without authenticating the token | High |
-| 41S-102 | ERC-7201 slot constant does not match the annotated namespace (recomputed with built-in Keccak-256); incomplete formula | High / Medium |
-| 41S-103 | Solidity `transient` state variable / lock set but never cleared &mdash; leaks across calls in one transaction | Medium |
-| 41S-104 | EIP-7825 (Fusaka) per-transaction gas cap: `gasleft()` guard above 2^24 is unsatisfiable; gas forward above 2^24 | High / Low |
+## Exit codes
 
-Each rule needs local structural evidence (the callback exists AND the guard is absent from
-its modifiers, body and in-file callees), matches on comment/string-masked source, and adds
-zero findings on OpenZeppelin 5.4.0. Every rule ships with a vulnerable fixture that fires
-and a safe twin that stays silent.
+| Code | Meaning |
+| --- | --- |
+| `0` | Completed with no findings, or none at/above an explicit `--fail-on` threshold. |
+| `1` | High/Critical findings, or the configured `--fail-on` threshold was met. |
+| `2` | Highest finding is Medium, without `--fail-on`. |
+| `3` | Highest finding is Low/Info, without `--fail-on`. |
+| `10` | Scan or output failure; check stderr and error metadata. |
 
-### Robustness
-
-- **Deterministic output.** Identical runs used to differ (`HashMap` iteration order); output
-  is now byte-identical across runs and thread counts, so baselines and CI diffs are stable.
-- `-o/--output` honours `--format`: `-f json -o out.json` writes JSON (it used to write a
-  Markdown report stamped "v0.8.1"). Machine formats write nothing else: `-f json` / `-f sarif`
-  no longer auto-save a Markdown report under `reports/` (only the text format does).
-- One file can no longer take down a scan: analyzer panics are contained per file, reported
-  on stderr and in the JSON `errors[]`, and reflected in the exit code (**0** clean,
-  **1** findings at/above `--fail-on`, **10** scan error).
-- Non-UTF-8 bytes, BOMs and lone-CR line endings are decoded instead of dropping the file;
-  binaries and UTF-16 are refused with a reason. `files_scanned` now counts every scanned
-  file; `files_with_findings`, `files_errored` and `errors[]` are new (additive) JSON fields.
-- `-f json -v` no longer mixes log lines into stdout; SARIF URIs are relative and
-  percent-encoded, line numbers are &ge; 1; `--threads` is capped at 256; a broken
-  `--config` is a clean fatal error instead of a silent fallback; malformed `import {`
-  lines no longer panic `--project-analysis`.
-
-### Speed
-
-- Regexes that were compiled per file in the DeFi analyzers (a fixed ~2 ms per file) are
-  compiled once; the rule set compiles in parallel at start-up; single-line rules are
-  skipped for files they cannot match (provably equivalent whole-file prefilter).
-- The AST bridge was quadratic in the number of contracts per file: 800 chained contracts
-  in one file went from 13.8 s to 1.8 s, and 20 000 functions in one contract from 64 s to
-  2.7 s.
-- Net on OpenZeppelin 5.4.0 (319 files): about 25% less CPU than v0.12.0 with more analysis
-  running.
-
-### Benchmark
-
-`tests/corpus/baseline.json` was regenerated (a deliberate act, see `docs/BENCHMARKING.md`):
-the v0.11.0 baseline recorded a `CompilerBug` finding on every `0.8.24` file from version
-membership alone; v0.12.0 reserves that category for an exact pin plus a recognised source
-trigger, and `tests/corpus/vuln/20_compiler_bug_trigger.sol` now pins the category with a
-real detection. `scripts/benchmark.sh` was updated for the new `--output` semantics.
-
----
-
-## What's New in v0.8.1
-
-### False Positive Reduction
-
-29 false positives removed across 7 distinct patterns (207 &rarr; 178 findings on test suite, &minus;14%):
-
-| FP Pattern | Root Cause | Fix |
-|-----------|------------|-----|
-| **"Calldata Parameter Detected"** (Critical) | Flagged every `calldata` param | Removed &mdash; standard param location, not a vuln |
-| **"DeFi Function Without Pause Check"** (&times;15) | Regex rule fired per-function | Removed duplicate &mdash; advanced analyzer already reports once per contract |
-| **"Missing Slippage on deposit()"** | `deposit`/`stake` matched swap pattern | Restricted to `swap`, `addLiquidity`, `removeLiquidity`, `zap` |
-| **"Insufficient Balance Validation"** on `withdraw` | Flagged all withdraw functions | Restricted to `removeLiquidity` &mdash; Solidity 0.8+ underflow protects |
-| **CFG reentrancy at wrong lines** | `parse_statements` hardcoded `base_line=0` | Pass actual file-level line offset |
-| **"State Check After External Call"** | Included safe `.transfer()`/`.send()`, never reset | Only `.call()`; skip `require(success`; break after first |
-| **Calldata in advanced analyzer** | Flagged any `calldata` without validation | Only flag `bytes calldata` (arbitrary raw data) |
-
-### Reports Directory
-
-Scan reports are now saved to `reports/` by default (gitignored). Previously they accumulated in the project root.
-
----
-
-## What's New in v0.8.0
-
-### Professional-Grade Output
-
-Every finding now includes:
-
-| Field | Description |
-|-------|-------------|
-| **CVSS 3.1 Score** | Official base score (0.0&ndash;10.0) with full vector string |
-| **Exploit References** | Real-world incidents with loss amounts (e.g., "Cetus DEX, $223M, 2025") |
-| **Attack Path** | 5-step narrative showing how the vulnerability can be exploited |
-| **Priority** | P1 (immediate), P2 (short-term), P3 (monitor) based on CVSS &times; confidence |
-
-### Audit Report Enhancements
-
-The `--audit` report now generates:
-- **Executive Summary** with overall risk rating and average CVSS
-- **Remediation Priority Matrix** sorted by CVSS &times; confidence
-- **Exploit Reference Boxes** linking findings to real losses
-- **Attack Path Sections** with step-by-step exploitation details
-
-### Credibility Fixes
-
-- **FP filter and EIP analysis enabled by default** (opt out with `--no-fp-filter` / `--no-eip-analysis`)
-- **Compiler findings consolidated** &mdash; 11 CVEs per version &rarr; 1 finding per file
-- **Function-scope deduplication** across 6 category groups (reentrancy, access control, oracle, compiler, signature, math)
-- **Threat model suppression** &mdash; architectural findings hidden by default (show with `--show-threat-model`)
-- **Multi-line signature parsing** &mdash; detects `nonReentrant`, `onlyOwner`, `whenNotPaused` across line breaks
-- **Inheritance-aware modifiers** &mdash; resolves Ownable, ReentrancyGuard, Pausable, AccessControl
-- **.transfer()/.send() excluded from reentrancy** &mdash; 2300 gas stipend is safe
-- **Inter-procedural taint analysis** &mdash; tracks taint propagation across internal function calls
-
-### v0.7.0 &mdash; 2025&ndash;2026 Exploit Patterns
-
-18 new detections from $400M+ in real-world exploits:
-
-| Exploit | Loss | What it catches |
-|---------|------|-----------------|
-| Cetus CLMM | $223M | Bit-shift overflow in concentrated liquidity math |
-| Balancer | $128M | Inconsistent rounding (mulDown + divUp mismatch) |
-| Atlas Chain | $112M | Unvalidated cross-chain receiver |
-| GMX | $42M | Receiver callback before state update |
-| Abracadabra | $14.7M | Multicall batch resets solvency flag |
-| Yearn | $9M | Inconsistent state reset |
-| zkSync | $5M | Unprotected admin sweep |
-| Thirdweb | &mdash; | ERC-2771 `_msgSender()` spoofed via multicall |
-| EigenLayer | &mdash; | AVS slashing without dispute period |
-
-**Ethereum Pectra (EIP-7702) readiness:**
-- `tx.origin == msg.sender` no longer reliable for EOA checks
-- `extcodesize` / `isContract()` unreliable for smart wallets
-- `.transfer()` / `.send()` gas assumptions changed by transient storage
-
----
-
-## Usage Reference
+For a CI gate that fails on High or Critical findings:
 
 ```bash
-41 contracts/                         # Scan a directory
-41 MyContract.sol                     # Scan a single file
-41 . -v --stats                       # Verbose with performance stats
-41 . --min-severity high              # Only critical + high
-41 . --confidence-threshold 70        # Only 70%+ confidence
-41 . --defi-analysis                  # Enable DeFi analyzers
-41 . --git-diff                       # Scan only modified files
-41 . --watch                          # Rescan on file changes
-41 . -f json -o results.json          # JSON output with CVSS
-41 . -f sarif -o results.sarif        # SARIF for GitHub Code Scanning
-41 . --audit --project "MyDApp"       # Professional audit report
-41 . --fail-on high -q                # Exit 1 if high/critical found (CI)
-41 . -j 8 --fast                      # 8 threads, regex-only (fastest)
-41 . --show-threat-model              # Include STRIDE threat model findings
-41 . --no-fp-filter                   # Disable false positive filtering
-41 . --no-eip-analysis                # Disable EIP-specific checks
-41 . --config rules.toml              # Load custom rules from TOML
-41 . --baseline prev.json             # Diff against previous scan
-41 --dynamic-list-tools               # Show supported fuzz/symbolic/formal/monitoring tools
-41 . --dynamic-analysis --dynamic-dry-run
-41 . --dynamic-analysis --dynamic-tool echidna,forge-fuzz,halmos
-41 . --dynamic-analysis --dynamic-tool forge-fork --dynamic-fork-url "$RPC_URL"
-41 . --dynamic-analysis --dynamic-tool diffusc --dynamic-diff-target contracts/V2.sol
+41 contracts/ --fail-on high -f sarif -o results.sarif
 ```
 
-Run `41 --help` for the full CLI reference.
+An incomplete scan takes precedence over finding codes. For automation, inspect
+`scan_complete`, `errors`, and the exit status. An empty report does not certify
+security. See [CI examples](docs/REFERENCE.md#cicd).
 
----
+## Update or uninstall
 
-## Dynamic Analysis Orchestration
-
-41Swara can now coordinate external dynamic-analysis tools so the workflow is not limited to static scanning. It does not vendor or reimplement these systems; it discovers local CLIs, runs selected tools, captures stdout/stderr summaries, and reports missing or service-only tools cleanly.
-
-Supported tool families:
-
-| Family | Tools |
-|--------|-------|
-| Fuzzing | Echidna, Foundry forge fuzz, Medusa, Ityfuzz |
-| Symbolic execution | Manticore, Halmos, hevm |
-| Formal verification | Certora Prover, K Framework / KEVM |
-| Runtime monitoring | Tenderly, OpenZeppelin Defender, Forta, BlockSec Phalcon |
-| Differential testing | Diffusc |
-| Exploit simulation | Foundry fork tests, Ape Framework |
-
-Common commands:
+For an installation from GitHub, repeat the install command to pick up changes:
 
 ```bash
-41 --dynamic-list-tools
-41 --dynamic-list-tools -f json
-41 . --dynamic-analysis --dynamic-dry-run
-41 . --dynamic-analysis --dynamic-tool all --dynamic-dry-run
-41 . --dynamic-analysis --dynamic-tool echidna,medusa,halmos
-41 . --dynamic-analysis --dynamic-tool forge-fork --dynamic-fork-url "$RPC_URL"
+cargo install --locked --git https://github.com/smoke-hux/41Swara-tool.git solidity_scanner
 ```
 
-Service integrations such as Tenderly, Defender, Forta, and Phalcon are reported as configuration-required because they need provider-side setup, API keys, bots, or watch rules. Formal tools are similarly skipped until required spec files are present.
+For an installation from a local checkout:
 
----
-
-## Output Formats
-
-### Terminal (default)
-
-```
-[Critical] CVSS 10.0 (P1) — State Change After External Call
-  Line 15: (bool success,) = msg.sender.call{value: balance}("");
-  Exploits: The DAO ($60M, 2016), Curve ($62M, 2023)
-  Recommendation: Move all state changes before external calls
+```bash
+git pull --ff-only
+bash install.sh
 ```
 
-### JSON
+Remove the Cargo-installed commands with:
 
-```json
-{
-  "version": "0.13.0",
-  "files_discovered": 319,
-  "files_scanned": 319,
-  "files_with_findings": 137,
-  "files_errored": 0,
-  "errors": [],
-  "scan_complete": true,
-  "results": [{
-    "vulnerabilities": [{
-      "severity": "Critical",
-      "category": "Reentrancy",
-      "title": "State Change After External Call",
-      "cvss_score": 10.0,
-      "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:N/I:H/A:H",
-      "exploit_references": ["The DAO ($60M, 2016-06)", "Curve ($62M, 2023-07)"],
-      "attack_path": "1. Attacker deploys malicious contract...",
-      "line_number": 15,
-      "confidence": 95
-    }]
-  }],
-  "dynamic_analysis": {
-    "dry_run": true,
-    "pipeline": ["echidna", "forge-fuzz"],
-    "runs": [{
-      "tool_id": "echidna",
-      "status": "Planned",
-      "command": "echidna-test",
-      "args": ["contracts/Vault.sol"]
-    }]
-  }
-}
+```bash
+cargo uninstall solidity_scanner
 ```
 
-### SARIF 2.1.0
+If you chose a custom installation root, pass the same `--root` to uninstall.
+See [installation options](docs/INSTALLATION.md#installer-options).
 
-Includes CVSS scores in the `security-severity` property for GitHub Code Scanning severity mapping.
+## Documentation
 
-### Audit Report (`--audit`)
-
-Professional security audit document with executive summary, priority matrix, per-finding CVSS badges, exploit reference boxes, attack path narratives, and remediation guidance.
-
----
-
-## Custom Rules
-
-Create a `.41swara.toml` in your project root:
-
-```toml
-[[rules]]
-id = "PROJ-001"
-title = "Hardcoded Admin Address"
-description = "Admin address should not be hardcoded"
-severity = "High"
-pattern = "address\\s+admin\\s*=\\s*0x[0-9a-fA-F]{40}"
-recommendation = "Use constructor parameter or upgradeable pattern"
-
-[[overrides]]
-rule_id = "SWC-107"
-severity = "Medium"      # Downgrade reentrancy for this project
-
-[[overrides]]
-rule_id = "41S-058"
-enabled = false           # Disable .transfer() gas warning
-```
-
----
-
-## CI/CD
-
-### GitHub Actions
-
-```yaml
-name: Security Scan
-on: [push, pull_request]
-
-jobs:
-  scan:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install --git https://github.com/41swara/smart-contract-scanner
-      - run: 41 contracts/ --fail-on high -f sarif --cache -o results.sarif
-      - uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: results.sarif
-```
-
-### GitLab CI
-
-```yaml
-security-scan:
-  stage: test
-  script:
-    - cargo install --git https://github.com/41swara/smart-contract-scanner
-    - 41 contracts/ --fail-on critical -f json --cache
-```
-
----
+| Guide | Contents |
+| --- | --- |
+| [Installation](docs/INSTALLATION.md) | Prerequisites, Windows, PATH, updates, and troubleshooting |
+| [Usage reference](docs/REFERENCE.md) | CLI options, JSON/SARIF fields, custom rules, library API, and CI |
+| [Reporting](docs/REPORTING.md) | Review status, scoring, verification, and report examples |
+| [Recent incidents](docs/RECENT_INCIDENTS.md) | Sources, supported patterns, and coverage gaps |
+| [Immunefi workflow](docs/IMMUNEFI_WORKFLOW.md) | Turning candidates into reproducible findings |
+| [AI review](docs/AI_REVIEW.md) | Optional providers, cost controls, and review modes |
+| [Accuracy benchmarks](docs/BENCHMARKING.md) | Clean/vulnerable corpora and regression checks |
+| [Architecture](ARCHITECTURE.md) | Scanner internals |
+| [Release notes](docs/RELEASE_NOTES.md) | Detailed changes and compatibility history |
 
 ## Contributing
 
+From a checkout:
+
 ```bash
-git clone https://github.com/41swara/smart-contract-scanner
-cd smart-contract-scanner
-cargo build --release
-cargo run -- path/to/contracts/ -v --stats
+cargo build --locked
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for internals.
+Run [accuracy benchmarking](docs/BENCHMARKING.md) after detector changes and review
+baseline differences before updating them.
 
----
+Playwright MCP artifacts and browser-test output are ignored. New files under
+`tests/` are also ignored except shared `tests/corpus/` and `tests/contracts/`
+fixtures. Already tracked or staged files stay tracked or staged. Include an
+intended new regression test explicitly, for example
+`git add -f tests/my_regression_tests.rs`.
 
 ## License
 
-MIT &mdash; see [LICENSE](LICENSE).
+MIT, as declared in [Cargo.toml](Cargo.toml).
 
 Built by **41Swara Security Team**.

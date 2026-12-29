@@ -128,7 +128,7 @@ smart-contract-scanner/
 │   │
 │   ├── reporter.rs                (531 lines)  Terminal + markdown output formatting
 │   ├── professional_reporter.rs   (845 lines)  Audit report generation (exec summary, priority matrix)
-│   ├── sarif.rs                   (340 lines)  SARIF 2.1.0 output (GitHub/CI)
+│   ├── sarif_report.rs            (600 lines)  SARIF 2.1.0 data model + output (GitHub/CI)
 │   └── project_scanner.rs         (503 lines)  Cross-file project analysis
 │
 ├── tests/                                      Local/private-only regression assets (not tracked)
@@ -442,8 +442,8 @@ Threat model findings are hidden by default in v0.8.0 (show with `--show-threat-
 | Format | Module | Use Case |
 |--------|--------|----------|
 | Terminal (text) | `reporter.rs` | Color-coded, CVSS scores, priority labels, exploit references |
-| JSON | `main.rs` (inline) | CI/CD pipelines with `cvss_score`, `cvss_vector`, `exploit_references`, `attack_path` |
-| SARIF 2.1.0 | `sarif.rs` | GitHub Code Scanning with actual CVSS `security-severity` |
+| JSON | `cli.rs` (inline) | CI/CD pipelines with `cvss_score`, `cvss_vector`, `exploit_references`, `attack_path`, per-file `compiler_info` |
+| SARIF 2.1.0 | `sarif_report.rs` | GitHub Code Scanning with per-result CVSS `security-severity`, `ruleIndex` and `partialFingerprints` |
 | Audit report | `professional_reporter.rs` | Executive summary, priority matrix, exploit reference boxes |
 | Markdown | `reporter.rs` | Auto-saved report for every scan |
 

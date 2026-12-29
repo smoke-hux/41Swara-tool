@@ -28,6 +28,30 @@ const MAX_FILES: usize = 512;
 const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024; // 32 MiB
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Scanner-owned cleanup metadata. Provider source paths must never occupy it.
+pub(crate) const FETCH_MANIFEST: &str = ".41swara-fetch.json";
+
+fn reject_fetch_metadata_path(root: &Path, path: &Path) -> Result<(), OnchainError> {
+    let reserved = path
+        .strip_prefix(root)
+        .ok()
+        .and_then(|relative| relative.components().next())
+        .and_then(|component| component.as_os_str().to_str())
+        .is_some_and(|name| {
+            // Reserve the aliases Windows resolves to the same filename too,
+            // so a bundle cannot become dangerous when used on another platform.
+            name.trim_end_matches(['.', ' '])
+                .eq_ignore_ascii_case(FETCH_MANIFEST)
+        });
+    if reserved {
+        return Err(OnchainError::UnsafePath(format!(
+            "{} occupies reserved scanner metadata {FETCH_MANIFEST}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Supported chains for verified-source lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chain {
@@ -85,6 +109,9 @@ pub enum OnchainError {
     NetworkUnreachable(String),
     /// Provider returned a response we could not parse.
     MalformedResponse(String),
+    /// The provider itself is unavailable (5xx). Distinct from a malformed answer so the
+    /// fetch can fall back to the next provider instead of giving up.
+    ProviderUnavailable { provider: &'static str, status: u16 },
     /// A source path in the response tried to escape the target directory, or was
     /// otherwise unsafe (absolute, `..`, NUL, empty).
     UnsafePath(String),
@@ -92,6 +119,53 @@ pub enum OnchainError {
     TooLarge(String),
     /// Local filesystem error while writing sources.
     Io(String),
+}
+
+/// Remove query-string secrets from a string that may reach a log or the terminal.
+///
+/// The Etherscan V2 API takes the key as a query parameter, and `ureq`'s transport errors
+/// embed the full request URL, so `t.to_string()` used to carry `apikey=<secret>` straight
+/// to stderr. Anything that can be displayed goes through here first.
+pub(crate) fn scrub_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    // Case-insensitive search for each secret-bearing parameter name.
+    //
+    // ASCII-only lowering, because every needle is ASCII and, unlike `to_lowercase`, it is
+    // BYTE-LENGTH PRESERVING: offsets found here are valid in `text`. Unicode lowercasing is
+    // not -- Turkish `İ` (2 bytes) becomes `i` + combining dot (3 bytes) -- so the two
+    // strings drifted apart on any non-ASCII input and the redaction landed at the wrong
+    // offset, leaking the front of the key (`apikey=S<redacted>`) or panicking mid-character.
+    let lower = text.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    loop {
+        let next = ["apikey=", "api_key=", "key=", "token=", "access_token="]
+            .iter()
+            .filter_map(|needle| {
+                lower[cursor..]
+                    .find(needle)
+                    .map(|at| (cursor + at, needle.len()))
+            })
+            .min_by_key(|(at, _)| *at);
+        let Some((at, name_len)) = next else { break };
+        let value_start = at + name_len;
+        let value_end = text[value_start..]
+            .find(|c: char| c == '&' || c == '"' || c == '\'' || c.is_whitespace())
+            .map_or(text.len(), |off| value_start + off);
+        out.push_str(&text[cursor..value_start]);
+        out.push_str("<redacted>");
+        cursor = value_end;
+        rest = &text[cursor..];
+        if cursor >= text.len() {
+            break;
+        }
+    }
+    out.push_str(rest);
+    if out.is_empty() {
+        text.to_string()
+    } else {
+        out
+    }
 }
 
 impl std::fmt::Display for OnchainError {
@@ -112,8 +186,15 @@ impl std::fmt::Display for OnchainError {
             OnchainError::MissingApiKey(var) => {
                 write!(f, "missing API key: set the {var} environment variable")
             }
-            OnchainError::NetworkUnreachable(e) => write!(f, "network error: {e}"),
-            OnchainError::MalformedResponse(e) => write!(f, "malformed provider response: {e}"),
+            OnchainError::NetworkUnreachable(e) => {
+                write!(f, "network error: {}", scrub_secrets(e))
+            }
+            OnchainError::MalformedResponse(e) => {
+                write!(f, "malformed provider response: {}", scrub_secrets(e))
+            }
+            OnchainError::ProviderUnavailable { provider, status } => {
+                write!(f, "{provider} is unavailable (HTTP {status}); retry later")
+            }
             OnchainError::UnsafePath(p) => {
                 write!(f, "refused unsafe source path from remote response: '{p}'")
             }
@@ -350,16 +431,90 @@ impl SourceFetcher {
                     self.max_total_bytes
                 )));
             }
-            let dest = sanitize_relative_path(out_dir, &f.path)?;
+            let dest = sanitize_relative_path(Path::new(""), &f.path)?;
+            reject_fetch_metadata_path(Path::new(""), &dest)?;
             resolved.push((dest, &f.content));
         }
 
+        // `sanitize_relative_path` rejects `..`/absolute/drive paths LEXICALLY, which is
+        // not enough on its own: a symlinked directory already present inside `out_dir`
+        // would be followed and the write would land outside it. So the root is resolved
+        // once and parents are resolved ONE component at a time. Calling
+        // `create_dir_all` before checking containment can create new directories
+        // through an existing symlink outside the root. The file itself is created
+        // with `create_new` so an existing symlink is never followed.
+        std::fs::create_dir_all(out_dir).map_err(|e| OnchainError::Io(e.to_string()))?;
+        let root = out_dir
+            .canonicalize()
+            .map_err(|e| OnchainError::Io(e.to_string()))?;
+
         let mut written = Vec::with_capacity(resolved.len());
-        for (dest, content) in resolved {
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| OnchainError::Io(e.to_string()))?;
+        for (relative, content) in resolved {
+            let mut parent = root.clone();
+            if let Some(dirs) = relative.parent() {
+                for component in dirs.components() {
+                    let next = parent.join(component.as_os_str());
+                    // An internal directory alias can resolve back to the root.
+                    // Check before creating a directory in the manifest's place.
+                    reject_fetch_metadata_path(&root, &next)?;
+                    match std::fs::create_dir(&next) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(OnchainError::Io(e.to_string())),
+                    }
+                    parent = next
+                        .canonicalize()
+                        .map_err(|e| OnchainError::Io(e.to_string()))?;
+                    if !parent.starts_with(&root) {
+                        return Err(OnchainError::UnsafePath(format!(
+                            "{} resolves outside {}",
+                            next.display(),
+                            root.display()
+                        )));
+                    }
+                }
             }
-            std::fs::write(&dest, content.as_bytes())
+            // Sanitisation guarantees a final normal component and no traversal.
+            let dest = parent.join(relative.file_name().expect("sanitised source filename"));
+            reject_fetch_metadata_path(&root, &dest)?;
+            let mut handle = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+            {
+                Ok(h) => h,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Something is already at `dest`. A *regular file* is this tool's own
+                    // leftover (a fetch that failed part-way writes files but no manifest,
+                    // and a same-named file may simply already be there): unlink it and
+                    // create the destination fresh, so a partial fetch is recoverable
+                    // without the user deleting the directory by hand.
+                    //
+                    // Anything else — a symlink above all, but also a directory or a fifo
+                    // — is refused. `symlink_metadata` does not follow, the unlink removes
+                    // the name rather than the target, and the re-open still uses
+                    // `create_new`, so a symlink planted between the two calls fails the
+                    // open instead of being written through.
+                    let meta = std::fs::symlink_metadata(&dest)
+                        .map_err(|e| OnchainError::Io(e.to_string()))?;
+                    if !meta.file_type().is_file() {
+                        return Err(OnchainError::UnsafePath(format!(
+                            "{} already exists and is not a regular file; remove it and retry",
+                            dest.display()
+                        )));
+                    }
+                    std::fs::remove_file(&dest).map_err(|e| OnchainError::Io(e.to_string()))?;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&dest)
+                        .map_err(|e| OnchainError::Io(e.to_string()))?
+                }
+                Err(e) => return Err(OnchainError::Io(e.to_string())),
+            };
+            use std::io::Write as _;
+            handle
+                .write_all(content.as_bytes())
                 .map_err(|e| OnchainError::Io(e.to_string()))?;
             written.push(dest);
         }
@@ -381,14 +536,21 @@ impl SourceFetcher {
         let addr = validate_address(address)?;
 
         // Provider 1: Sourcify.
+        let mut sourcify_outage = None;
         match self.fetch_sourcify(chain, &addr) {
             Ok(files) => return self.finish(chain, addr, "sourcify", files, out_dir),
             Err(OnchainError::Unverified { .. }) => { /* fall through to Etherscan */ }
+            Err(e @ OnchainError::ProviderUnavailable { .. }) => sourcify_outage = Some(e),
             Err(e) => return Err(e),
         }
 
         // Provider 2: Etherscan V2 (optional, key-gated).
-        let files = self.fetch_etherscan(chain, &addr)?;
+        let files = match self.fetch_etherscan(chain, &addr) {
+            Ok(files) => files,
+            // Without a key there is no fallback, so report why the *first* provider
+            // failed rather than blaming a missing key for a Sourcify outage.
+            Err(e) => return Err(sourcify_outage.unwrap_or(e)),
+        };
         self.finish(chain, addr, "etherscan", files, out_dir)
     }
 
@@ -408,6 +570,34 @@ impl SourceFetcher {
             address,
             files_written,
             total_bytes,
+        })
+    }
+
+    /// Read a response body with an explicit size cap.
+    ///
+    /// `Response::into_string()` has its own 10 MiB limit and reports going over it as a
+    /// plain `io::Error`, which this module turned into `NetworkUnreachable` - "network
+    /// error" for a verified-source bundle that is simply large. The cap is the fetcher's
+    /// own byte budget and going over it is reported as such.
+    fn read_body(
+        &self,
+        resp: ureq::Response,
+        provider: &'static str,
+    ) -> Result<String, OnchainError> {
+        use std::io::Read as _;
+        let cap = self.max_total_bytes;
+        let mut buf = Vec::new();
+        let mut reader = resp.into_reader().take(cap as u64 + 1);
+        reader
+            .read_to_end(&mut buf)
+            .map_err(|e| OnchainError::NetworkUnreachable(scrub_secrets(&e.to_string())))?;
+        if buf.len() > cap {
+            return Err(OnchainError::TooLarge(format!(
+                "{provider} response exceeds the {cap}-byte cap"
+            )));
+        }
+        String::from_utf8(buf).map_err(|e| {
+            OnchainError::MalformedResponse(format!("{provider} body is not UTF-8: {e}"))
         })
     }
 
@@ -434,6 +624,15 @@ impl SourceFetcher {
                 })
             }
             Err(ureq::Error::Status(429, _)) => return Err(OnchainError::RateLimited("sourcify")),
+            Err(ureq::Error::Status(code, _)) if code >= 500 => {
+                // A Sourcify outage is not "this contract is unverified" and not a
+                // malformed answer: it used to abort the whole fetch even though the
+                // Etherscan fallback was available.
+                return Err(OnchainError::ProviderUnavailable {
+                    provider: "sourcify",
+                    status: code,
+                });
+            }
             Err(ureq::Error::Status(code, _)) => {
                 return Err(OnchainError::MalformedResponse(format!(
                     "sourcify HTTP {code}"
@@ -444,9 +643,7 @@ impl SourceFetcher {
             }
         };
 
-        let body = resp
-            .into_string()
-            .map_err(|e| OnchainError::NetworkUnreachable(e.to_string()))?;
+        let body = self.read_body(resp, "sourcify")?;
         self.parse_sourcify_body(&body, address)
     }
 
@@ -538,13 +735,14 @@ impl SourceFetcher {
                 )))
             }
             Err(ureq::Error::Transport(t)) => {
-                return Err(OnchainError::NetworkUnreachable(t.to_string()))
+                // `t.to_string()` embeds the request URL, which carries `apikey=`.
+                return Err(OnchainError::NetworkUnreachable(scrub_secrets(
+                    &t.to_string(),
+                )));
             }
         };
 
-        let body = resp
-            .into_string()
-            .map_err(|e| OnchainError::NetworkUnreachable(e.to_string()))?;
+        let body = self.read_body(resp, "etherscan")?;
         self.parse_etherscan_body(&body, address)
     }
 
@@ -560,7 +758,13 @@ impl SourceFetcher {
         // Rate-limit is often signalled in the message with status "0".
         let status = value.get("status").and_then(|s| s.as_str()).unwrap_or("");
         let message = value.get("message").and_then(|m| m.as_str()).unwrap_or("");
-        if status == "0" && message.to_lowercase().contains("rate limit") {
+        // V2 puts the explanation in `result` ("Max calls per sec rate limit reached")
+        // and leaves `message` as a bare "NOTOK", so both fields have to be consulted.
+        let result_note = value.get("result").and_then(|r| r.as_str()).unwrap_or("");
+        let rate_limited = [message, result_note]
+            .iter()
+            .any(|t| t.to_lowercase().contains("rate limit"));
+        if status == "0" && rate_limited {
             return Err(OnchainError::RateLimited("etherscan"));
         }
 
@@ -595,6 +799,307 @@ impl SourceFetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The offsets were taken from `text.to_lowercase()` and used to slice `text`. Unicode
+    /// lowercasing is not length-preserving -- Turkish dotted capital `İ` (2 bytes) becomes
+    /// `i` + combining dot (3 bytes) -- so on any non-ASCII input the two strings drift
+    /// apart and the redaction lands in the wrong place: either the key survives, or the
+    /// slice falls inside a character and panics. A provider error message quotes the
+    /// request URL, and a host name can carry non-ASCII.
+    #[test]
+    fn scrub_secrets_is_not_thrown_off_by_non_ascii() {
+        let url = "https://İstanbul.example/api?apikey=SECRETKEY123&chainid=1";
+        let scrubbed = scrub_secrets(url);
+        assert!(!scrubbed.contains("SECRETKEY123"), "{scrubbed}");
+        assert!(scrubbed.contains("apikey=<redacted>"), "{scrubbed}");
+        assert!(scrubbed.contains("chainid=1"), "{scrubbed}");
+    }
+
+    #[test]
+    fn scrub_secrets_removes_query_credentials() {
+        let url = "https://api.etherscan.io/v2/api?chainid=1&address=0xabc&apikey=SECRETKEY123";
+        let scrubbed = scrub_secrets(url);
+        assert!(!scrubbed.contains("SECRETKEY123"), "{scrubbed}");
+        assert!(scrubbed.contains("apikey=<redacted>"), "{scrubbed}");
+        // Non-secret parameters survive, so the message is still diagnosable.
+        assert!(scrubbed.contains("chainid=1"), "{scrubbed}");
+        // A transport error wraps the URL in prose; the key must still go.
+        let wrapped = format!("dns error: failed to resolve host for {url}");
+        assert!(!scrub_secrets(&wrapped).contains("SECRETKEY123"));
+        // Nothing to do is a no-op.
+        assert_eq!(scrub_secrets("plain message"), "plain message");
+    }
+
+    #[test]
+    fn network_error_display_never_shows_a_key() {
+        let err = OnchainError::NetworkUnreachable(
+            "https://api.etherscan.io/v2/api?apikey=TOPSECRET: timed out".to_string(),
+        );
+        let shown = err.to_string();
+        assert!(!shown.contains("TOPSECRET"), "{shown}");
+    }
+
+    #[test]
+    fn etherscan_rate_limit_is_recognised_from_the_result_field() {
+        let fetcher = SourceFetcher::default();
+        // V2 answers with a bare "NOTOK" message and the explanation in `result`.
+        let body = r#"{"status":"0","message":"NOTOK","result":"Max calls per sec rate limit reached (5/sec)"}"#;
+        let err = fetcher
+            .parse_etherscan_body(body, "0x0000000000000000000000000000000000000001")
+            .expect_err("rate limit must be an error");
+        assert!(
+            matches!(err, OnchainError::RateLimited("etherscan")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn write_sources_refuses_to_follow_a_symlinked_directory() {
+        let root = std::env::temp_dir().join(format!("41swara-onchain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let out = root.join("out");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        // A symlinked subdirectory planted before the fetch: lexical validation of
+        // "contracts/X.sol" passes, so only the post-creation check catches it.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere, out.join("contracts")).unwrap();
+
+        let fetcher = SourceFetcher::default();
+        let files = vec![SourceFile {
+            path: "contracts/Escape.sol".to_string(),
+            content: "// escaped".to_string(),
+        }];
+        let result = fetcher.write_sources(&out, &files);
+        #[cfg(unix)]
+        {
+            assert!(
+                matches!(result, Err(OnchainError::UnsafePath(_))),
+                "{result:?}"
+            );
+            assert!(!elsewhere.join("Escape.sol").exists());
+        }
+        #[cfg(not(unix))]
+        assert!(result.is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_sources_writes_inside_the_output_directory() {
+        let root = std::env::temp_dir().join(format!("41swara-onchain-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let fetcher = SourceFetcher::default();
+        let files = vec![SourceFile {
+            path: "src/Vault.sol".to_string(),
+            content: "// vault".to_string(),
+        }];
+        let written = fetcher.write_sources(&root, &files).expect("write");
+        assert_eq!(written.len(), 1);
+        assert!(written[0].starts_with(root.canonicalize().unwrap()));
+        assert_eq!(std::fs::read_to_string(&written[0]).unwrap(), "// vault");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_sources_never_creates_directories_through_an_outside_symlink() {
+        for target_exists in [false, true] {
+            let temp = crate::cache::tests::TestDirectory::new();
+            let out = temp.0.join("out");
+            let outside = temp.0.join("outside");
+            std::fs::create_dir(&out).unwrap();
+            if target_exists {
+                std::fs::create_dir(&outside).unwrap();
+            }
+            std::os::unix::fs::symlink(&outside, out.join("contracts")).unwrap();
+            let files = [SourceFile {
+                path: "contracts/new/nested/Escape.sol".into(),
+                content: "// escaped".into(),
+            }];
+
+            assert!(SourceFetcher::default()
+                .write_sources(&out, &files)
+                .is_err());
+            assert!(!outside.join("new").exists());
+            assert_eq!(outside.exists(), target_exists);
+            if target_exists {
+                assert_eq!(std::fs::read_dir(outside).unwrap().count(), 0);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_sources_resolves_internal_aliases_and_explicit_output_symlinks() {
+        let temp = crate::cache::tests::TestDirectory::new();
+        let out = temp.0.join("out");
+        let alias = temp.0.join("alias");
+        std::fs::create_dir_all(out.join("actual")).unwrap();
+        std::os::unix::fs::symlink(&out, &alias).unwrap();
+        std::os::unix::fs::symlink(out.join("actual"), out.join("contracts")).unwrap();
+        let files = [SourceFile {
+            path: "contracts/new/Vault.sol".into(),
+            content: "// vault".into(),
+        }];
+
+        let written = SourceFetcher::default()
+            .write_sources(&alias, &files)
+            .unwrap();
+        assert_eq!(
+            written,
+            vec![out.canonicalize().unwrap().join("actual/new/Vault.sol")]
+        );
+        assert_eq!(std::fs::read_to_string(&written[0]).unwrap(), "// vault");
+    }
+
+    #[test]
+    fn write_sources_reserves_cleanup_manifest_before_writing_any_source() {
+        let temp = crate::cache::tests::TestDirectory::new();
+        let out = temp.0.join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("Keep.sol"), "unrelated source").unwrap();
+        std::fs::write(out.join(FETCH_MANIFEST), "[]").unwrap();
+        for path in [
+            FETCH_MANIFEST,
+            "./.41swara-fetch.json",
+            ".41SWARA-FETCH.JSON",
+            ".41swara-fetch.json.",
+            ".41swara-fetch.json ",
+            ".41swara-fetch.json/Hidden.sol",
+        ] {
+            let files = [
+                SourceFile {
+                    path: "New.sol".into(),
+                    content: "// new".into(),
+                },
+                SourceFile {
+                    path: path.into(),
+                    content: "[\"Keep.sol\"]".into(),
+                },
+            ];
+            assert!(
+                matches!(
+                    SourceFetcher::default().write_sources(&out, &files),
+                    Err(OnchainError::UnsafePath(_))
+                ),
+                "{path}"
+            );
+            assert!(
+                !out.join("New.sol").exists(),
+                "validate the entire bundle first"
+            );
+            assert_eq!(
+                std::fs::read_to_string(out.join(FETCH_MANIFEST)).unwrap(),
+                "[]"
+            );
+            assert_eq!(
+                std::fs::read_to_string(out.join("Keep.sol")).unwrap(),
+                "unrelated source"
+            );
+        }
+        // The same filename below an ordinary directory does not own root metadata.
+        let written = SourceFetcher::default()
+            .write_sources(
+                &out,
+                &[SourceFile {
+                    path: format!("nested/{FETCH_MANIFEST}"),
+                    content: "// ordinary source".into(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(out.join(FETCH_MANIFEST)).unwrap(),
+            "[]"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_sources_rejects_internal_aliases_to_cleanup_metadata() {
+        for manifest_exists in [false, true] {
+            let temp = crate::cache::tests::TestDirectory::new();
+            let out = temp.0.join("out");
+            std::fs::create_dir(&out).unwrap();
+            std::fs::write(out.join("Keep.sol"), "unrelated source").unwrap();
+            if manifest_exists {
+                std::fs::write(out.join(FETCH_MANIFEST), "[]").unwrap();
+            }
+            std::os::unix::fs::symlink(&out, out.join("alias")).unwrap();
+            for path in [
+                format!("alias/{FETCH_MANIFEST}"),
+                format!("alias/{FETCH_MANIFEST}/Hidden.sol"),
+            ] {
+                assert!(matches!(
+                    SourceFetcher::default().write_sources(
+                        &out,
+                        &[SourceFile {
+                            path,
+                            content: "[\"Keep.sol\"]".into(),
+                        }]
+                    ),
+                    Err(OnchainError::UnsafePath(_))
+                ));
+                if manifest_exists {
+                    assert_eq!(
+                        std::fs::read_to_string(out.join(FETCH_MANIFEST)).unwrap(),
+                        "[]"
+                    );
+                } else {
+                    assert!(!out.join(FETCH_MANIFEST).exists());
+                }
+                assert_eq!(
+                    std::fs::read_to_string(out.join("Keep.sol")).unwrap(),
+                    "unrelated source"
+                );
+            }
+        }
+    }
+
+    /// A fetch that failed part-way leaves files behind and no manifest, so the next
+    /// `--fetch` into the same `--fetch-out` has to be able to replace them; but a
+    /// pre-existing *symlink* must still never be written through.
+    #[test]
+    fn write_sources_replaces_a_leftover_file_but_never_a_symlink() {
+        let root = std::env::temp_dir().join(format!(
+            "41swara-onchain-leftover-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let out = root.join("out");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let fetcher = SourceFetcher::default();
+        let files = vec![SourceFile {
+            path: "src/Vault.sol".to_string(),
+            content: "// new".to_string(),
+        }];
+
+        // A leftover from an interrupted fetch: replaced, not a permanent lockout.
+        std::fs::create_dir_all(out.join("src")).unwrap();
+        std::fs::write(out.join("src/Vault.sol"), "// stale partial fetch").unwrap();
+        let written = fetcher.write_sources(&out, &files).expect("recoverable");
+        assert_eq!(std::fs::read_to_string(&written[0]).unwrap(), "// new");
+
+        // A symlink in the same position is refused and its target left untouched.
+        #[cfg(unix)]
+        {
+            let target = elsewhere.join("Target.sol");
+            std::fs::write(&target, "// victim").unwrap();
+            std::fs::remove_file(out.join("src/Vault.sol")).unwrap();
+            std::os::unix::fs::symlink(&target, out.join("src/Vault.sol")).unwrap();
+            let result = fetcher.write_sources(&out, &files);
+            assert!(
+                matches!(result, Err(OnchainError::UnsafePath(_))),
+                "{result:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "// victim");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn chain_parse_by_id_and_name() {

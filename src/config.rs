@@ -66,8 +66,35 @@ pub struct ScanSettings {
     pub exclude: Vec<String>,
 }
 
+/// Identity a custom `[[rules]]` entry carries beyond the regex itself.
+///
+/// `VulnerabilityRule` (in `vulnerabilities.rs`) has no id/confidence fields, so a
+/// custom rule's `id`, `swc_id` and `confidence` used to be dropped on the floor and
+/// every custom finding was reported with the built-in category's id (41S-015) and a
+/// confidence of 95. They are carried here instead, keyed by the rule title — the only
+/// thing a produced `Vulnerability` shares with its rule — and applied to the finding
+/// list by the CLI.
+#[derive(Debug, Clone)]
+pub struct CustomRuleMeta {
+    /// Rule title, used to match findings back to the rule that produced them.
+    pub title: String,
+    /// The config's `id` (e.g. `PROJ-001`).
+    pub id: String,
+    /// Optional explicit `swc_id`; falls back to `id` when absent.
+    pub swc_id: Option<String>,
+    /// Optional confidence percentage override.
+    pub confidence: Option<u8>,
+}
+
+impl CustomRuleMeta {
+    /// The id a finding from this rule should report: explicit `swc_id`, else `id`.
+    pub fn reported_id(&self) -> &str {
+        self.swc_id.as_deref().unwrap_or(&self.id)
+    }
+}
+
 /// Root configuration loaded from `.41swara.toml`.
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct ScanConfig {
     /// Custom detection rules
     #[serde(default)]
@@ -135,9 +162,24 @@ impl ScanConfig {
     pub fn severity_override(&self, rule_id: &str) -> Option<VulnerabilitySeverity> {
         self.overrides
             .iter()
-            .find(|o| o.rule_id == rule_id)
+            .find(|o| o.rule_id.eq_ignore_ascii_case(rule_id))
             .and_then(|o| o.severity.as_ref())
             .and_then(|s| parse_severity(s))
+    }
+
+    /// Identity metadata for every enabled custom rule, in config order.
+    pub fn custom_rule_metadata(&self) -> Vec<CustomRuleMeta> {
+        self.rules
+            .iter()
+            .filter(|r| r.enabled)
+            .filter(|r| r.to_vulnerability_rule().is_ok())
+            .map(|r| CustomRuleMeta {
+                title: r.title.clone(),
+                id: r.id.clone(),
+                swc_id: r.swc_id.clone(),
+                confidence: r.confidence,
+            })
+            .collect()
     }
 }
 
@@ -156,6 +198,9 @@ impl CustomRule {
         let severity = parse_severity(&self.severity).unwrap_or(VulnerabilitySeverity::Medium);
 
         Ok(VulnerabilityRule {
+            // No catalogue position: custom rules come from the user's TOML, not from
+            // `create_vulnerability_rules`, so the liveness sweep never asks about them.
+            id: None,
             category: VulnerabilityCategory::LogicError,
             severity,
             pattern,
@@ -167,13 +212,15 @@ impl CustomRule {
     }
 }
 
-fn parse_severity(s: &str) -> Option<VulnerabilitySeverity> {
-    match s {
-        "Critical" => Some(VulnerabilitySeverity::Critical),
-        "High" => Some(VulnerabilitySeverity::High),
-        "Medium" => Some(VulnerabilitySeverity::Medium),
-        "Low" => Some(VulnerabilitySeverity::Low),
-        "Info" => Some(VulnerabilitySeverity::Info),
+/// Parse a severity name from config. Case-insensitive: `severity = "critical"` in a
+/// hand-written TOML file used to silently fall back to `Medium`.
+pub fn parse_severity(s: &str) -> Option<VulnerabilitySeverity> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "critical" => Some(VulnerabilitySeverity::Critical),
+        "high" => Some(VulnerabilitySeverity::High),
+        "medium" => Some(VulnerabilitySeverity::Medium),
+        "low" => Some(VulnerabilitySeverity::Low),
+        "info" | "informational" => Some(VulnerabilitySeverity::Info),
         _ => None,
     }
 }

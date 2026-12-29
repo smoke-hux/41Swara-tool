@@ -17,9 +17,16 @@ static CONTRACT_NAME_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"contract\s+(\w+
 fn generate_attack_path(vuln: &Vulnerability, content: &str) -> Option<String> {
     let fn_name =
         extract_nearby_function(content, vuln.line_number).unwrap_or("targetFunction".to_string());
-    let contract_name = extract_contract_name(content).unwrap_or("Contract".to_string());
+    let contract_name =
+        extract_contract_name(content, vuln.line_number).unwrap_or("Contract".to_string());
 
     match &vuln.category {
+        VulnerabilityCategory::UnboundedReturndataCopy => Some(format!(
+            "1. Review whether {contract_name}.{fn_name}() calls an untrusted target\n\
+             2. Large return data can exhaust caller gas during copying or decoding\n\
+             3. A callee gas stipend does not cap the caller's memory expansion\n\
+             4. Check whether failure blocks liquidation or settlement, and bound data before copying"
+        )),
         VulnerabilityCategory::Reentrancy
         | VulnerabilityCategory::CallbackReentrancy
         | VulnerabilityCategory::ERC777CallbackReentrancy
@@ -108,6 +115,14 @@ fn generate_attack_path(vuln: &Vulnerability, content: &str) -> Option<String> {
              3. Each iteration skims a small amount from the protocol\n\
              4. Over many transactions, the accumulated rounding error drains significant funds\n\
              5. Attack may be combined with flash loans to amplify per-transaction profit"
+        )),
+
+        VulnerabilityCategory::ArbitraryTokenApprovalSpend => Some(format!(
+            "1. A victim has approved {contract_name} to spend their tokens\n\
+             2. An unrelated caller reaches {fn_name}() with the victim as token owner\n\
+             3. The caller selects their own address as recipient\n\
+             4. If no additional authorization intervenes, the token honors the contract's existing approval\n\
+             5. Verify the victim's balance decrease and caller's balance increase in a local test"
         )),
 
         VulnerabilityCategory::UnvalidatedCrossChainReceiver => Some(format!(
@@ -237,7 +252,7 @@ fn generate_attack_path(vuln: &Vulnerability, content: &str) -> Option<String> {
              2. Attacker DDoSes / isolates that DVN's RPC nodes so honest verification stalls\n\
              3. Attacker feeds the isolated verifier a forged cross-chain message\n\
              4. The single DVN attests the forged message as valid\n\
-             5. {contract_name} releases/mints funds to the attacker (Kelp DAO, $293M, 2026-04)"
+             5. {contract_name} releases/mints funds to the attacker (Kelp DAO, $293M, 2025-11)"
         )),
         VulnerabilityCategory::EIP7702DelegateStorageCollision => Some(format!(
             "1. User's EOA delegates (EIP-7702) to {contract_name}, which uses raw slot-0 storage\n\
@@ -308,10 +323,19 @@ fn extract_nearby_function(content: &str, line_number: usize) -> Option<String> 
     None
 }
 
-/// Extract the contract name from source.
-fn extract_contract_name(content: &str) -> Option<String> {
+/// Extract the name of the contract that CONTAINS `line_number`.
+///
+/// This used to be the first `contract\s+\w+` anywhere in the file, matched on raw text: in
+/// a multi-contract file every narrative named contract #1, and a sentence such as
+/// "// the contract Vault below" named a contract that does not exist. Falls back to the
+/// first declaration in CODE only when the line is inside no contract at all.
+fn extract_contract_name(content: &str, line_number: usize) -> Option<String> {
+    let index = crate::false_positive_filter::SourceIndex::for_source(content);
+    if let Some(name) = index.contract_name_at(line_number) {
+        return Some(name.to_string());
+    }
     CONTRACT_NAME_RE
-        .captures(content)
+        .captures(&index.masked_source())
         .map(|caps| caps[1].to_string())
 }
 

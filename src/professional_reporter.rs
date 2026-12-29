@@ -1,5 +1,5 @@
+use crate::reporting::{FindingReview, ReportContext};
 use crate::vulnerabilities::{Vulnerability, VulnerabilityCategory, VulnerabilitySeverity};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -26,6 +26,10 @@ pub struct FindingSummary {
 pub struct ProfessionalReporter {
     pub audit_info: AuditInfo,
     pub findings: Vec<DetailedFinding>,
+    /// Finding numbering, per severity prefix, across the WHOLE audit. It used to be a
+    /// local of `add_vulnerabilities`, which is called once per file, so a directory audit
+    /// emitted `C-01`/`M-01` again for every file and the report had duplicate ids.
+    finding_counter: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +42,7 @@ pub struct DetailedFinding {
     pub summary: String,
     pub vulnerability_details: String,
     pub impact: String,
+    /// Optional caller-supplied example; the report generator does not execute it.
     pub proof_of_concept: Option<String>,
     pub recommended_mitigation: String,
     pub tools_used: String,
@@ -56,6 +61,8 @@ pub struct DetailedFinding {
     pub priority: String,
     /// Composite risk score (CVSS x confidence x exploit-history), 0.0 - 10.0.
     pub risk_score: f64,
+    pub review: FindingReview,
+    pub file_path: String,
 }
 
 impl ProfessionalReporter {
@@ -63,17 +70,18 @@ impl ProfessionalReporter {
         Self {
             audit_info,
             findings: Vec::new(),
+            finding_counter: HashMap::new(),
         }
     }
 
     pub fn add_vulnerabilities(&mut self, vulnerabilities: Vec<Vulnerability>, file_path: &str) {
-        let mut finding_counter = HashMap::new();
-
         for vuln in vulnerabilities {
             let severity_key = self.get_severity_prefix(&vuln.severity);
-            let counter = finding_counter.entry(severity_key.clone()).or_insert(0);
+            let counter = self
+                .finding_counter
+                .entry(severity_key.clone())
+                .or_insert(0);
             *counter += 1;
-
             let finding_id = format!("{}-{:02}", severity_key, counter);
             let detailed_finding = self.convert_to_detailed_finding(vuln, finding_id, file_path);
             self.findings.push(detailed_finding);
@@ -97,18 +105,17 @@ impl ProfessionalReporter {
         file_path: &str,
     ) -> DetailedFinding {
         let contract_function = self.extract_function_from_code(&vuln.code_snippet);
-        let github_links = if let Some(repo) = &self.audit_info.repository_url {
-            vec![format!("{}#L{}", repo, vuln.line_number)]
-        } else {
-            vec![]
-        };
+        let contract_name = contract_name_for(&vuln, file_path);
+        // A repository URL alone does not locate this file or revision. Preserve
+        // the source path below instead of inventing a repository-root #L link.
+        let github_links = vec![];
 
         let severity = vuln.severity.clone();
-        let title = self.generate_professional_title(&vuln, &contract_function);
-        let summary = self.generate_summary(&vuln);
+        let title = self.generate_professional_title(&vuln, &contract_function, &contract_name);
+        let summary = self.generate_summary(&vuln, &contract_name);
         let vulnerability_details = self.generate_vulnerability_details(&vuln, file_path);
         let impact = self.generate_impact(&vuln);
-        let proof_of_concept = self.generate_proof_of_concept(&vuln);
+        let proof_of_concept = None;
         let recommended_mitigation = self.generate_mitigation(&vuln);
         let line_number = vuln.line_number;
         let code_snippet = vuln.code_snippet.clone();
@@ -121,6 +128,7 @@ impl ProfessionalReporter {
         let attack_path = vuln.attack_path.clone();
         let priority = vuln.priority_label().to_string();
         let risk_score = vuln.risk_score();
+        let review = FindingReview::from_finding(&vuln);
 
         DetailedFinding {
             id,
@@ -147,6 +155,8 @@ impl ProfessionalReporter {
             attack_path,
             priority,
             risk_score,
+            review,
+            file_path: file_path.to_string(),
         }
     }
 
@@ -161,176 +171,40 @@ impl ProfessionalReporter {
         "Unknown".to_string()
     }
 
-    fn generate_professional_title(&self, vuln: &Vulnerability, function: &str) -> String {
+    fn generate_professional_title(
+        &self,
+        vuln: &Vulnerability,
+        function: &str,
+        contract: &str,
+    ) -> String {
         if function != "Unknown" && !function.is_empty() {
-            format!(
-                "{} in {}::{}",
-                vuln.title,
-                self.extract_contract_name(),
-                function
-            )
+            format!("{} in {}::{}", vuln.title, contract, function)
         } else {
-            vuln.title.clone()
+            format!("{} in {}", vuln.title, contract)
         }
     }
 
-    fn extract_contract_name(&self) -> String {
-        if let Some(name) = self.audit_info.project_name.split_whitespace().last() {
-            name.to_string()
-        } else {
-            "Contract".to_string()
-        }
-    }
-
-    fn generate_summary(&self, vuln: &Vulnerability) -> String {
+    fn generate_summary(&self, vuln: &Vulnerability, contract: &str) -> String {
         format!(
-            "The {} contract contains a {} vulnerability. {}",
-            self.extract_contract_name(),
+            "The scanner identified a potential {} issue in {}. {}",
             vuln.category.as_str().to_lowercase(),
+            contract,
             vuln.description
         )
     }
 
     fn generate_vulnerability_details(&self, vuln: &Vulnerability, file_path: &str) -> String {
-        format!("This vulnerability exists in the {}::{} starting on line {}.\n\nThe problematic code is:\n```solidity\n{}\n```\n\n{}",
-                file_path,
-                self.extract_function_from_code(&vuln.code_snippet),
-                vuln.line_number,
-                vuln.code_snippet,
-                vuln.description)
+        format!(
+            "Source evidence at `{}:{}`.\n\n```solidity\n{}\n```\n\n{}",
+            file_path, vuln.line_number, vuln.code_snippet, vuln.description
+        )
     }
 
     fn generate_impact(&self, vuln: &Vulnerability) -> String {
-        match vuln.severity {
-            VulnerabilitySeverity::Critical => {
-                format!("This is a CRITICAL vulnerability that can lead to complete compromise of the contract. {} This vulnerability allows attackers to exploit the contract, potentially resulting in total loss of funds or complete control over the contract's functionality.",
-                        vuln.description)
-            }
-            VulnerabilitySeverity::High => {
-                format!("This vulnerability poses a HIGH risk to the contract's security. {} Exploitation could result in significant financial loss or major disruption to the contract's intended functionality.",
-                        vuln.description)
-            }
-            VulnerabilitySeverity::Medium => {
-                format!("This vulnerability presents a MEDIUM risk. {} While not immediately exploitable for major damage, it could be combined with other vulnerabilities or lead to unexpected contract behavior.",
-                        vuln.description)
-            }
-            VulnerabilitySeverity::Low => {
-                format!("This is a LOW severity issue. {} While not directly exploitable, it may indicate poor coding practices or potential future vulnerabilities.",
-                        vuln.description)
-            }
-            VulnerabilitySeverity::Info => {
-                format!("This is an informational finding. {} It represents a best practice recommendation or code quality improvement.",
-                        vuln.description)
-            }
-        }
-    }
-
-    fn generate_proof_of_concept(&self, vuln: &Vulnerability) -> Option<String> {
-        match &vuln.category {
-            VulnerabilityCategory::AccessControl => Some(format!(
-                r#"**Working Test Case**
-
-The following test demonstrates the vulnerability:
-
-```solidity
-// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.0;
-
-contract ExploitTest {{
-    function testExploit() public {{
-        // Attacker can call the vulnerable function
-        // without proper access control
-        target.{}();
-        console.log("Exploit successful - unauthorized access gained");
-    }}
-}}
-```
-
-**Attack Scenario:**
-1. Attacker identifies the vulnerable function at line {}
-2. Attacker calls the function without authentication
-3. Function executes without proper access control checks
-4. Attacker gains unauthorized access or control"#,
-                self.extract_function_from_code(&vuln.code_snippet),
-                vuln.line_number
-            )),
-            VulnerabilityCategory::Reentrancy => Some(format!(
-                r#"**Reentrancy Attack Scenario**
-
-```solidity
-contract ReentrancyAttack {{
-    function attack() external {{
-        // 1. Call vulnerable function
-        target.{}();
-    }}
-    
-    // 2. Fallback function for reentrancy
-    receive() external payable {{
-        if (address(target).balance > 0) {{
-            target.{}(); // Reentrant call
-        }}
-    }}
-}}
-```
-
-**Steps:**
-1. Attacker deploys malicious contract
-2. Calls vulnerable function at line {}
-3. During external call, fallback triggers reentrancy
-4. State is manipulated before original call completes"#,
-                self.extract_function_from_code(&vuln.code_snippet),
-                self.extract_function_from_code(&vuln.code_snippet),
-                vuln.line_number
-            )),
-            VulnerabilityCategory::PrecisionLoss => Some(format!(
-                r#"**Precision Loss Demonstration**
-
-```solidity
-function testPrecisionLoss() public {{
-    uint256 balance = 1000 wei;
-    uint256 participants = 3;
-    
-    // Vulnerable calculation at line {}
-    uint256 payout = balance / participants; // = 333 wei
-    uint256 total_distributed = payout * participants; // = 999 wei
-    uint256 lost_funds = balance - total_distributed; // = 1 wei lost
-    
-    console.log("Original balance:", balance);
-    console.log("Total distributed:", total_distributed);
-    console.log("Funds lost to precision:", lost_funds);
-}}
-```
-
-This demonstrates how integer division causes fund loss."#,
-                vuln.line_number
-            )),
-            VulnerabilityCategory::StorageDoSAttacks => Some(format!(
-                r#"**DoS Attack Demonstration**
-
-```solidity
-contract DoSAttack {{
-    function spamStorage() external {{
-        // Repeatedly call vulnerable function
-        for (uint i = 0; i < 1000; i++) {{
-            target.{}("spam_data_" + i);
-        }}
-    }}
-}}
-```
-
-**Gas Cost Analysis:**
-- First submission: ~120,451 gas
-- Average spam submission: ~136,591 gas  
-- After 100+ submissions: Contract becomes expensive to interact with
-
-**Attack Impact:**
-1. Attacker floods storage with spam submissions
-2. Legitimate users face high gas costs
-3. Contract becomes unusable due to gas limits"#,
-                self.extract_function_from_code(&vuln.code_snippet)
-            )),
-            _ => None,
-        }
+        format!(
+            "Reported severity: {}. Potential impact depends on reachability, permissions, deployed configuration, and the affected invariant. Validate those prerequisites and record measured impact; an incident's historical loss is not an estimate for this contract.\n\n{}",
+            vuln.severity.as_str(), vuln.description
+        )
     }
 
     fn generate_mitigation(&self, vuln: &Vulnerability) -> String {
@@ -500,6 +374,7 @@ function {}(string memory data) external {{
 
         // Audit Summary
         report.push_str(&self.generate_audit_summary());
+        report.push_str(&ReportContext::current().markdown());
 
         // Executive Summary (new in v0.8.0)
         report.push_str(&self.generate_executive_summary(&summary));
@@ -551,16 +426,18 @@ function {}(string memory data) external {{
             0.0
         };
 
-        let risk_rating = if avg_cvss >= 9.0 {
+        let risk_rating = if summary.critical_count > 0 {
             "CRITICAL"
-        } else if avg_cvss >= 7.0 {
+        } else if summary.high_count > 0 {
             "HIGH"
-        } else if avg_cvss >= 4.0 {
+        } else if summary.medium_count > 0 {
             "MEDIUM"
-        } else if avg_cvss > 0.0 {
+        } else if summary.low_count > 0 {
             "LOW"
-        } else {
+        } else if summary.info_count > 0 {
             "INFORMATIONAL"
+        } else {
+            "NONE REPORTED"
         };
 
         // Top findings ranked by composite risk score (CVSS x confidence x exploit history)
@@ -573,8 +450,9 @@ function {}(string memory data) external {{
 
         let mut exec = String::from("## Executive Summary\n\n");
         exec.push_str(&format!(
-            "The automated security analysis identified **{total} findings** across the audited contracts. \
-             The overall risk rating is **{risk_rating}** (average CVSS: {avg_cvss:.1}/10.0).\n\n"
+            "The report includes **{total} review candidates** after the selected reporting filters. \
+             Highest reported severity: **{risk_rating}**. Mean CVSS: {avg_cvss:.1}/10.0 \
+             (descriptive only; lower-severity findings do not reduce the highest reported severity).\n\n"
         ));
 
         if !sorted.is_empty() {
@@ -598,13 +476,8 @@ function {}(string memory data) external {{
             exec.push('\n');
         }
 
-        // Coverage summary
-        exec.push_str("### Analysis Coverage\n\n");
-        exec.push_str("- Regex-based vulnerability detection (150+ patterns)\n");
-        exec.push_str("- AST-based control flow and taint analysis\n");
-        exec.push_str("- EIP compliance checks (ERC-20/721/777/1155/4626/2771)\n");
-        exec.push_str("- False positive filtering (3-layer pipeline)\n");
-        exec.push_str("- CVSS 3.1 risk scoring with real-world exploit correlation\n\n");
+        exec.push_str("### Interpretation\n\n");
+        exec.push_str("Scores prioritize review. Validate reachable behavior and impact before treating a candidate as a confirmed vulnerability. Analysis coverage depends on the scan configuration and available dependencies.\n\n");
         exec.push_str("---\n\n");
         exec
     }
@@ -613,9 +486,9 @@ function {}(string memory data) external {{
         let mut matrix = String::from("## Remediation Priority Matrix\n\n");
         matrix.push_str(
             "Sorted by composite **Risk Score** (CVSS x Confidence x Exploit-history). \
-             Fix P1 items before deployment.\n\n",
+             Investigate P1 items first and validate impact before selecting a fix.\n\n",
         );
-        matrix.push_str("| Priority | Risk | ID | Finding | CVSS | Exploits Known |\n");
+        matrix.push_str("| Priority | Risk | ID | Finding | CVSS | Incident References |\n");
         matrix.push_str("|----------|------|-----|---------|------|----------------|\n");
 
         let mut sorted = self.findings.clone();
@@ -633,7 +506,7 @@ function {}(string memory data) external {{
             let exploits = if f.exploit_references.is_empty() {
                 "No".to_string()
             } else {
-                format!("Yes ({})", f.exploit_references.len())
+                format!("{} comparisons", f.exploit_references.len())
             };
             let priority_short = if f.priority.starts_with("P1") {
                 "**P1**"
@@ -668,7 +541,7 @@ function {}(string memory data) external {{
 
 ---
 
-This report contains the findings from a comprehensive security analysis of the smart contract codebase using advanced automated vulnerability detection techniques.
+This report presents automated review candidates from the supplied source and selected checks. It does not assert that a manual audit or exploit reproduction was performed.
 
 "#,
             self.audit_info.project_name,
@@ -676,7 +549,7 @@ This report contains the findings from a comprehensive security analysis of the 
             self.audit_info.auditor,
             self.audit_info.start_date,
             self.audit_info.end_date,
-            Utc::now().format("%B %d, %Y"),
+            jiff::Timestamp::now().strftime("%B %d, %Y"),
             env!("CARGO_PKG_VERSION")
         )
     }
@@ -684,6 +557,9 @@ This report contains the findings from a comprehensive security analysis of the 
     fn generate_table_of_contents(&self, summary: &FindingSummary) -> String {
         let mut toc = String::from("## Table of Contents\n\n");
         toc.push_str("• **Audit Summary**\n");
+        toc.push_str("• **Report Context**\n");
+        toc.push_str("• **Executive Summary**\n");
+        toc.push_str("• **Remediation Priority Matrix**\n");
         toc.push_str("• **Results Summary**\n");
 
         if summary.critical_count > 0 {
@@ -755,15 +631,9 @@ The security analysis was conducted using the 41Swara Smart Contract Scanner, wh
 
 ## Scope
 
-The audit covered the complete smart contract codebase, including:
-- Access control mechanisms
-- Reentrancy vulnerabilities  
-- Arithmetic and precision issues
-- Gas optimization concerns
-- Storage DoS attack vectors
-- Role-based permission systems
-- Delegate call security
-- And 200+ additional vulnerability patterns
+Scope is the supplied files and enabled checks. Filtered findings, missing dependencies,
+excluded files, and scan errors limit what can be concluded. A single-file scan does
+not establish coverage of the complete deployed system.
 
 "#,
             self.audit_info.sponsor,
@@ -817,15 +687,15 @@ The audit covered the complete smart contract codebase, including:
 
     fn generate_risk_assessment(&self, summary: &FindingSummary) -> String {
         if summary.critical_count > 0 {
-            "**CRITICAL RISK:** The contract contains critical vulnerabilities that require immediate attention. These issues could lead to total contract compromise or significant fund loss.".to_string()
+            "**CRITICAL candidates:** Investigate these first. Confirm reachability, prerequisites, and impact before treating them as verified vulnerabilities.".to_string()
         } else if summary.high_count > 0 {
-            "**HIGH RISK:** The contract contains high-severity issues that pose significant security risks and should be addressed before deployment.".to_string()
+            "**HIGH candidates:** Prioritize validation and remediation of confirmed issues before deployment.".to_string()
         } else if summary.medium_count > 0 {
-            "**MEDIUM RISK:** The contract has medium-severity issues that should be reviewed and fixed to improve overall security posture.".to_string()
+            "**MEDIUM candidates:** Review the stated prerequisites and validate the affected invariants.".to_string()
         } else if summary.low_count > 0 {
-            "**LOW RISK:** The contract contains low-severity issues and recommendations for improvement.".to_string()
+            "**LOW candidates:** Review these observations for relevance to the supplied implementation.".to_string()
         } else {
-            "**NO MAJOR ISSUES:** No critical, high, or medium severity vulnerabilities were detected. Only informational findings noted.".to_string()
+            "No critical, high, medium, or low findings are included after the selected filters. This does not establish that the deployed system is secure.".to_string()
         }
     }
 
@@ -891,17 +761,22 @@ The audit covered the complete smart contract codebase, including:
             finding.id, finding.title, cvss_badge
         ));
 
-        // Priority and CVSS details
-        content.push_str(&format!("**Priority**: {} | ", finding.priority));
+        // CVSS remains separate from review confidence and the triage priority.
         if let Some(cvss) = finding.cvss_score {
             let vec_str = finding.cvss_vector.as_deref().unwrap_or("-");
             content.push_str(&format!("**CVSS 3.1**: {cvss:.1} (`{vec_str}`)"));
         }
         content.push_str("\n\n");
 
+        content.push_str(&format!(
+            "**Source location:** `{}:{}`\n\n",
+            finding.file_path, finding.line_number
+        ));
+        content.push_str(&finding.review.markdown());
+
         // Exploit references box
-        if !finding.exploit_references.is_empty() {
-            content.push_str("> **Known Real-World Exploits:**\n");
+        if finding.review.recent_incidents.is_empty() && !finding.exploit_references.is_empty() {
+            content.push_str("> **Historical pattern references (not proof of this finding):**\n");
             for exploit_ref in &finding.exploit_references {
                 content.push_str(&format!("> - {exploit_ref}\n"));
             }
@@ -922,7 +797,7 @@ The audit covered the complete smart contract codebase, including:
 
         // Attack Path (new in v0.8.0)
         if let Some(ref attack_path) = finding.attack_path {
-            content.push_str("### Attack Path\n\n");
+            content.push_str("### Potential Attack Path (Requires Validation)\n\n");
             content.push_str(attack_path);
             content.push_str("\n\n");
         }
@@ -937,7 +812,7 @@ The audit covered the complete smart contract codebase, including:
 
         // Proof of Concept (if available)
         if let Some(poc) = &finding.proof_of_concept {
-            content.push_str("### Proof of Concept\n\n");
+            content.push_str("### Supplied Example\n\nThis example was not executed or validated by the report generator.\n\n");
             content.push_str(&format!("{}\n\n", poc));
         }
 
@@ -951,4 +826,33 @@ The audit covered the complete smart contract codebase, including:
 
         content
     }
+}
+
+/// The contract a finding belongs to.
+///
+/// This used to be `audit_info.project_name.split_whitespace().last()` — the last token of
+/// `"<project> - Security Analysis"` — so every finding in every audit was attributed to a
+/// contract called "Analysis". The declaration around the finding is the real answer; the
+/// scanned file's stem is the fallback.
+fn contract_name_for(vuln: &Vulnerability, file_path: &str) -> String {
+    static DECL: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?:abstract\s+)?(?:contract|interface|library)\s+([A-Za-z_$][\w$]*)")
+            .expect("valid contract declaration regex")
+    });
+    for haystack in [
+        vuln.context_before.as_deref().unwrap_or(""),
+        vuln.code_snippet.as_str(),
+        vuln.context_after.as_deref().unwrap_or(""),
+    ] {
+        if let Some(caps) = DECL.captures(haystack) {
+            if let Some(name) = caps.get(1) {
+                return name.as_str().to_string();
+            }
+        }
+    }
+    std::path::Path::new(file_path)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| "Contract".to_string())
 }

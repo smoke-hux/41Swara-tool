@@ -1,0 +1,38 @@
+- generic [active] [ref=e1]:
+  - generic:
+    - region "Notifications-top"
+    - region "Notifications-top-left"
+    - region "Notifications-top-right"
+    - region "Notifications-bottom-left"
+    - region "Notifications-bottom"
+    - region "Notifications-bottom-right"
+  - alertdialog "Notice" [ref=e8]:
+    - generic [ref=e10]:
+      - img "logo" [ref=e12]
+      - button "Close this notice" [ref=e13] [cursor=pointer]: ×
+      - document [ref=e14]:
+        - generic [ref=e15]:
+          - paragraph [ref=e16]:
+            - text: We (GitGuardian) and selected third parties (10) use cookies or similar technologies for technical purposes and, with your consent, for
+            - strong [ref=e17]: functionality, measurement and “marketing (personalized ads)”
+            - text: as specified in the
+            - button "cookie policy" [ref=e18] [cursor=pointer]
+            - text: .
+          - paragraph [ref=e19]: You can freely give, deny, or withdraw your consent at any time by accessing the preferences panel. Denying consent may make related features unavailable.
+          - paragraph
+          - paragraph [ref=e20]: Use the “Accept all” button to consent. Use the “Reject all” button or close this notice to continue without accepting.
+      - generic [ref=e21]:
+        - generic [ref=e22]:
+          - checkbox "Functionality" [ref=e23] [cursor=pointer]
+          - generic [ref=e24]: Functionality
+        - generic [ref=e25]:
+          - checkbox "Measurement" [ref=e26] [cursor=pointer]
+          - generic [ref=e27]: Measurement
+        - generic [ref=e28]:
+          - checkbox "Marketing" [ref=e29] [cursor=pointer]
+          - generic [ref=e30]: Marketing
+      - generic [ref=e31]:
+        - button "Learn more" [ref=e33] [cursor=pointer]
+        - generic [ref=e34]:
+          - button "Reject all" [ref=e35] [cursor=pointer]
+          - button "Accept all" [ref=e36] [cursor=pointer]

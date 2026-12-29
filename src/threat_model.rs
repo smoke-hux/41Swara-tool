@@ -353,8 +353,6 @@ impl ThreatModelGenerator {
     /// dependencies, and low-level external calls. Also extracts the names of public
     /// entry point functions (up to 20).
     fn analyze_attack_surface(&self, content: &str) -> AttackSurface {
-        // Match functions with `public` or `external` visibility
-        let public_pattern = re!(r"function\s+\w+\s*\([^)]*\)\s*(?:public|external)");
         // Match functions with the `payable` modifier (accepts ETH)
         let payable_pattern = re!(r"function\s+\w+\s*\([^)]*\)[^{]*payable");
         // Match admin-like functions by common naming prefixes
@@ -382,20 +380,23 @@ impl ThreatModelGenerator {
         let external_call_pattern = re!(r"\.call\{|\.delegatecall\(|\.staticcall\(");
         let external_calls = external_call_pattern.captures_iter(content).count();
 
-        // Extract function names that serve as public entry points.
-        // Note: This currently re-captures from the start of content for each match,
-        // so it may return the same name repeatedly. Limited to 20 entries.
-        let entry_points: Vec<String> = public_pattern
-            .captures_iter(content)
-            .filter_map(|_| {
-                let func_name_pattern = re!(r"function\s+(\w+)");
-                func_name_pattern
-                    .captures(content)
-                    .and_then(|c| c.get(1))
-                    .map(|m| m.as_str().to_string())
-            })
-            .take(20)
-            .collect();
+        // The names of the public/external functions, taken from each MATCH rather than from
+        // a fresh search of the whole file: the previous version re-captured
+        // `function\s+(\w+)` from offset 0 for every match, so a contract with 12 entry
+        // points was reported as the first function's name, twelve times over.
+        let named_public = re!(r"function\s+(\w+)\s*\([^)]*\)\s*(?:public|external)");
+        let mut entry_points: Vec<String> = Vec::new();
+        for caps in named_public.captures_iter(content) {
+            let Some(name) = caps.get(1).map(|m| m.as_str().to_string()) else {
+                continue;
+            };
+            if !entry_points.contains(&name) {
+                entry_points.push(name);
+            }
+            if entry_points.len() == 20 {
+                break;
+            }
+        }
 
         AttackSurface {
             payable_functions: payable_count,

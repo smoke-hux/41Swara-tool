@@ -17,6 +17,11 @@ static LARGE_SWAP_PATTERNS: Lazy<[Regex; 3]> = Lazy::new(|| {
     ]
 });
 
+/// A swap argument that is the LITERAL zero (`, 0,` / `(0,` / `, 0)`), as opposed to any
+/// number whose last digit happens to be zero. The previous substring test `contains("0,")`
+/// matched `1000,` and `500,`.
+static ZERO_ARG_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[(,]\s*0\s*[,)]").unwrap());
+
 /// AMM-specific vulnerability analyzer
 pub struct AMMAnalyzer {
     // Uniswap V2 patterns
@@ -50,7 +55,13 @@ impl AMMAnalyzer {
             )
             .unwrap(),
             curve_read_only: Regex::new(r"ICurve\w*\([^)]*\)\.(get_virtual_price|get_dy)").unwrap(),
-            swap_function: Regex::new(r"function\s+swap\w*\s*\([^)]*\)").unwrap(),
+            // `function swap\w*` also matched Gnosis Safe's `swapOwner(address,address,address)`
+            // -- an owner rotation, not a trade. A trade moves an AMOUNT, so require a
+            // numeric/array parameter.
+            swap_function: Regex::new(
+                r"function\s+swap\w*\s*\([^)]*\b(?:uint\d*|int\d*|address\[\]|uint\d*\[\])\s",
+            )
+            .unwrap(),
             slippage_param: Regex::new(r"(minAmount|amountOutMin|minReturn|slippage|minOut)")
                 .unwrap(),
             deadline_param: Regex::new(r"(deadline|expiry|validUntil|timestamp)").unwrap(),
@@ -213,6 +224,10 @@ impl AMMAnalyzer {
 
         for (idx, line) in content.lines().enumerate() {
             if self.swap_function.is_match(line) {
+                // A `view`/`pure` quote helper changes no state and cannot be sandwiched.
+                if line.contains(" view") || line.contains(" pure") {
+                    continue;
+                }
                 // Check if function has slippage parameter
                 if !self.slippage_param.is_match(line) {
                     // Check function body for slippage check
@@ -245,6 +260,12 @@ impl AMMAnalyzer {
                 || line.contains("addLiquidity")
                 || line.contains("removeLiquidity")
             {
+                // A `view`/`pure` quote helper cannot be "held and executed at an unfavorable
+                // price": it changes nothing. (`swapExactForFee(uint256) external pure` used
+                // to draw a High from here.)
+                if line.contains(" view") || line.contains(" pure") {
+                    continue;
+                }
                 // Check if function has deadline parameter
                 if !self.deadline_param.is_match(line) {
                     let func_body = self.extract_function_body(content, idx);
@@ -279,14 +300,26 @@ impl AMMAnalyzer {
                     // Check if the swap is protected
                     let func_context = self.get_function_context(content, idx);
 
-                    // Check for commit-reveal or private mempool patterns
+                    // Check for commit-reveal or private mempool patterns.
+                    //
+                    // `private` is gone: rules run on comment-stripped source, so the
+                    // "private mempool" this was reaching for is never visible here, and
+                    // `private` is a reserved word that cannot be an identifier either. The
+                    // only thing it could ever match was the VISIBILITY keyword -- so an
+                    // ordinary `uint256 private lastTrade;` above the function suppressed
+                    // "Zero Slippage Swap - Extreme Sandwich Risk" (Critical) on a swap
+                    // passing a literal 0 as `amountOutMin`. The alternative could produce
+                    // false negatives and nothing else.
                     if !func_context.contains("commit")
                         && !func_context.contains("reveal")
                         && !func_context.contains("flashbots")
-                        && !func_context.contains("private")
                     {
                         // Check slippage
-                        if line.contains("0,") || line.contains(", 0,") || line.contains(",0)") {
+                        // `contains("0,")` also matched `1000,`, `500,`, `type(uint256).max,`
+                        // -- any number ending in a zero -- so a swap with a perfectly good
+                        // minimum output was reported as "zero slippage". Require the argument
+                        // to BE the literal 0.
+                        if ZERO_ARG_RE.is_match(line) {
                             vulnerabilities.push(Vulnerability::high_confidence(
                                 VulnerabilitySeverity::Critical,
                                 VulnerabilityCategory::MEVExploitable,
@@ -444,7 +477,23 @@ impl AMMAnalyzer {
         body
     }
 
+    /// The text from the enclosing callable's declaration down to `line_idx`.
+    ///
+    /// The window deliberately looks BACKWARDS: what both callers ask is "which function am
+    /// I inside, and what did it establish before this line?", and a declaration always
+    /// precedes its body. It used to be a flat 30 lines, which is the same defect the
+    /// forward windows had -- it reached past the declaration into the PREVIOUS function,
+    /// so that function's text answered this one's question: a neighbour's `commit`/`reveal`
+    /// suppressed a zero-slippage swap, and a neighbour's `receive`/`fallback` made an
+    /// unrelated Curve price read look like a callback. Stopping at the declaration keeps
+    /// the evidence local; 30 lines remains the cap when no declaration is in reach.
     fn get_function_context(&self, content: &str, line_idx: usize) -> String {
+        static CALLABLE_DECL: Lazy<Regex> = Lazy::new(|| {
+            Regex::new(
+                r"^\s*(?:function\s+\w+|constructor\s*\(|receive\s*\(|fallback\s*\(|modifier\s+\w+)",
+            )
+            .expect("invalid callable declaration regex")
+        });
         let lines: Vec<&str> = content.lines().collect();
         // `lines.len() - 1` underflows on empty input, and an out-of-range `line_idx`
         // would invert the range and panic. Both are guarded rather than assumed.
@@ -452,19 +501,51 @@ impl AMMAnalyzer {
             return String::new();
         }
         let end = line_idx.min(lines.len() - 1);
-        let start = line_idx.saturating_sub(30).min(end);
+        let floor = end.saturating_sub(30);
+        let start = (floor..=end)
+            .rev()
+            .find(|&i| CALLABLE_DECL.is_match(lines[i]))
+            .unwrap_or(floor);
         lines[start..=end].join("\n")
     }
 
+    /// Does this function body WRITE state?
+    ///
+    /// The previous test was `contains("=") && !contains("==")`, which is self-defeating: the
+    /// recommended guard `require(msg.sender == pair)` contains `==`, so adding the correct
+    /// caller check switched the whole detector off. Look for an actual assignment instead --
+    /// a compound assignment, an `++`/`--`, a `delete`, or a single `=` that is not part of a
+    /// comparison operator.
     fn has_state_changes(&self, body: &str) -> bool {
-        // Check for common state change patterns
-        body.contains("=")
-            && !body.contains("==")
-            && (body.contains("balance")
-                || body.contains("amount")
-                || body.contains("total")
-                || body.contains("[")
-                || body.contains("mapping"))
+        // `[^=]` after the single `=` also admits `>`, so a mapping arrow (`=>`) read as an
+        // assignment. It never is one, so the tail excludes it.
+        static ASSIGN_RE: Lazy<Regex> = Lazy::new(|| {
+            Regex::new(r"(?:\+=|-=|\*=|/=|\|=|&=|\^=|\+\+|--|\bdelete\s+\w|[^=!<>+\-*/|&^]=[^=>])")
+                .unwrap()
+        });
+        body.lines().any(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") || trimmed.starts_with('*') {
+                return false;
+            }
+            // A loop header's `uint256 i = 0` and `i++` are its counter, not state -- the
+            // same exclusion `scanner.rs` applies in its own state-write lookahead. Only the
+            // header is skipped, so a loop BODY that writes state still counts.
+            if trimmed.starts_with("for (") || trimmed.starts_with("for(") {
+                return false;
+            }
+            // A local declaration is not a state write.
+            static LOCAL_DECL_RE: Lazy<Regex> = Lazy::new(|| {
+                Regex::new(
+                    r"^\s*(?:u?int\d*|bool|address|bytes\d*|string|\w+)\s+(?:memory\s+|calldata\s+|payable\s+)?\w+\s*=[^=]",
+                )
+                .unwrap()
+            });
+            if LOCAL_DECL_RE.is_match(line) {
+                return false;
+            }
+            ASSIGN_RE.is_match(line)
+        })
     }
 }
 

@@ -8,13 +8,23 @@
 //! - report service/spec-only tools as configuration-required.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const OUTPUT_LIMIT: usize = 8_000;
+
+/// Wall-clock cap for one external tool. Fuzzers and monitors (`medusa fuzz`,
+/// `forta run`) run until interrupted by design, so without a deadline
+/// `--dynamic-analysis` never returned.
+const TOOL_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How deep the tree walks that look for `.conf`/`.spec`/`.k` files may go. Combined
+/// with the visited set this bounds work on a deep or symlinked tree.
+const MAX_SCAN_DEPTH: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DynamicToolCategory {
@@ -398,13 +408,28 @@ impl DynamicAnalysisRunner {
         let args = tool_args(tool, target, &self.options);
         run.args = args.clone();
 
+        // A tool that is not installed is not a finding. Checking this before the
+        // dry-run branch means `--dynamic-dry-run` no longer reports `Planned` for a
+        // command the machine does not have.
+        let available = find_command(command).is_some();
+
         if self.options.dry_run {
-            run.status = DynamicRunStatus::Planned;
-            run.message = format!("Dry run: would execute {} {}", command, args.join(" "));
+            if available {
+                run.status = DynamicRunStatus::Planned;
+                run.message = format!("Dry run: would execute {} {}", command, args.join(" "));
+            } else {
+                run.status = DynamicRunStatus::Skipped;
+                run.message = format!(
+                    "Dry run: would execute {} {}, but '{}' was not found in PATH.",
+                    command,
+                    args.join(" "),
+                    command
+                );
+            }
             return run;
         }
 
-        if find_command(command).is_none() {
+        if !available {
             run.status = DynamicRunStatus::Skipped;
             run.message = format!(
                 "{} executable '{}' was not found in PATH.",
@@ -415,21 +440,21 @@ impl DynamicAnalysisRunner {
         }
 
         let start = Instant::now();
-        let output = Command::new(command)
-            .args(&args)
-            .current_dir(working_dir(target))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output();
+        let output = run_with_timeout(command, &args, &working_dir(target), TOOL_TIMEOUT);
 
         run.duration_ms = Some(start.elapsed().as_millis());
 
         match output {
-            Ok(output) => {
-                run.exit_code = output.status.code();
-                run.stdout = non_empty_truncated(String::from_utf8_lossy(&output.stdout).as_ref());
-                run.stderr = non_empty_truncated(String::from_utf8_lossy(&output.stderr).as_ref());
-                if output.status.success() {
+            Ok(ToolOutput::Completed {
+                code,
+                success,
+                stdout,
+                stderr,
+            }) => {
+                run.exit_code = code;
+                run.stdout = non_empty_truncated(&stdout);
+                run.stderr = non_empty_truncated(&stderr);
+                if success {
                     run.status = DynamicRunStatus::Passed;
                     run.message = format!("{} completed successfully.", tool.name());
                 } else {
@@ -437,18 +462,106 @@ impl DynamicAnalysisRunner {
                     run.message = format!(
                         "{} exited with code {:?}. Review tool output for failing invariants, counterexamples, or proof obligations.",
                         tool.name(),
-                        output.status.code()
+                        code
                     );
                 }
             }
+            Ok(ToolOutput::TimedOut { stdout, stderr }) => {
+                run.stdout = non_empty_truncated(&stdout);
+                run.stderr = non_empty_truncated(&stderr);
+                run.status = DynamicRunStatus::Failed;
+                run.message = format!(
+                    "{} did not finish within {}s and was terminated. Long-running fuzzers/monitors need their own bounded configuration.",
+                    tool.name(),
+                    TOOL_TIMEOUT.as_secs()
+                );
+            }
             Err(err) => {
-                run.status = DynamicRunStatus::Error;
-                run.message = format!("Failed to execute {}: {err}", tool.name());
+                // A tool that cannot be executed at all (removed between the PATH
+                // lookup and the spawn, or not actually executable) is unavailable, not
+                // a failed analysis: `Error` counts towards `failed_count()`, which the
+                // CLI turns into exit 1 - the same code as "critical findings".
+                run.status = DynamicRunStatus::Skipped;
+                run.message = format!("{} could not be executed: {err}", tool.name());
             }
         }
 
         run
     }
+}
+
+/// What one external tool produced.
+enum ToolOutput {
+    Completed {
+        code: Option<i32>,
+        success: bool,
+        stdout: String,
+        stderr: String,
+    },
+    TimedOut {
+        stdout: String,
+        stderr: String,
+    },
+}
+
+/// Run a tool with a wall-clock deadline, draining both pipes on threads so a chatty
+/// tool cannot deadlock on a full pipe buffer. No extra dependency: `try_wait` is polled
+/// and the child is killed when the deadline passes.
+fn run_with_timeout(
+    command: &str,
+    args: &[String],
+    cwd: &Path,
+    timeout: Duration,
+) -> std::io::Result<ToolOutput> {
+    let mut child = Command::new(command)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout_reader = super::spawn_reader(child.stdout.take());
+    let stderr_reader = super::spawn_reader(child.stderr.take());
+
+    let start = Instant::now();
+    let mut status = None;
+    let mut timed_out = false;
+    loop {
+        match child.try_wait()? {
+            Some(exit) => {
+                status = Some(exit);
+                break;
+            }
+            None => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    timed_out = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    // A killed tool can leave a grandchild holding the pipe, so the drain is only waited
+    // for briefly after a timeout; a tool that exited cleanly gets the full wait.
+    if timed_out {
+        return Ok(ToolOutput::TimedOut {
+            stdout: super::collect_reader(&stdout_reader),
+            stderr: super::collect_reader(&stderr_reader),
+        });
+    }
+    let stdout = super::collect_reader_completed(&stdout_reader);
+    let stderr = super::collect_reader_completed(&stderr_reader);
+    let status = status.expect("loop only exits with a status or a timeout");
+    Ok(ToolOutput::Completed {
+        code: status.code(),
+        success: status.success(),
+        stdout,
+        stderr,
+    })
 }
 
 fn normalize_id(id: &str) -> String {
@@ -554,6 +667,12 @@ fn find_command(command: &str) -> Option<PathBuf> {
     })
 }
 
+/// A PATH candidate that could be the tool.
+///
+/// Deliberately only a file-existence check (no execute-bit test): the point is to tell
+/// "this tool is not installed" from "this tool ran and failed" without second-guessing
+/// the OS. A candidate that exists but cannot actually be executed surfaces as a spawn
+/// error, which `run_tool` also treats as unavailable rather than as a failed analysis.
 fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path)
         .map(|metadata| metadata.is_file())
@@ -567,11 +686,22 @@ fn has_any_extension(target: &Path, extensions: &[&str]) -> bool {
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| extensions.contains(&ext));
     }
+    let mut visited = HashSet::new();
+    has_any_extension_inner(target, extensions, &mut visited, 0)
+}
 
-    if !target.is_dir() {
+/// Depth- and cycle-bounded tree walk. The recursion followed directory symlinks with no
+/// visited set, so a link pointing at an ancestor (`lib/self -> ..`) recursed until the
+/// stack ran out — even for `--dynamic-dry-run`, which touches no tool at all.
+fn has_any_extension_inner(
+    target: &Path,
+    extensions: &[&str],
+    visited: &mut HashSet<PathBuf>,
+    depth: usize,
+) -> bool {
+    if depth > MAX_SCAN_DEPTH || !mark_visited(target, visited) {
         return false;
     }
-
     let Ok(entries) = fs::read_dir(target) else {
         return false;
     };
@@ -579,7 +709,7 @@ fn has_any_extension(target: &Path, extensions: &[&str]) -> bool {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if has_any_extension(&path, extensions) {
+            if has_any_extension_inner(&path, extensions, visited, depth + 1) {
                 return true;
             }
         } else if path
@@ -595,12 +725,27 @@ fn has_any_extension(target: &Path, extensions: &[&str]) -> bool {
 }
 
 fn find_first_with_extension(target: &Path, extension: &str) -> Option<PathBuf> {
+    let mut visited = HashSet::new();
+    find_first_with_extension_inner(target, extension, &mut visited, 0)
+}
+
+fn find_first_with_extension_inner(
+    target: &Path,
+    extension: &str,
+    visited: &mut HashSet<PathBuf>,
+    depth: usize,
+) -> Option<PathBuf> {
+    if depth > MAX_SCAN_DEPTH || !mark_visited(target, visited) {
+        return None;
+    }
     let entries = fs::read_dir(target).ok()?;
 
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if let Some(found) = find_first_with_extension(&path, extension) {
+            if let Some(found) =
+                find_first_with_extension_inner(&path, extension, visited, depth + 1)
+            {
                 return Some(found);
             }
         } else if path
@@ -615,15 +760,29 @@ fn find_first_with_extension(target: &Path, extension: &str) -> Option<PathBuf> 
     None
 }
 
+/// Record a directory as visited by its canonical path; returns false when it has been
+/// seen before (i.e. a symlink loop).
+fn mark_visited(dir: &Path, visited: &mut HashSet<PathBuf>) -> bool {
+    let key = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    visited.insert(key)
+}
+
+/// Trim tool output to a byte budget **on a character boundary**: slicing lossy UTF-8
+/// output at a fixed byte index panicked whenever byte `OUTPUT_LIMIT` landed inside a
+/// multi-byte character.
 fn non_empty_truncated(output: &str) -> Option<String> {
     let trimmed = output.trim();
     if trimmed.is_empty() {
-        None
-    } else if trimmed.len() > OUTPUT_LIMIT {
-        Some(format!("{}... [truncated]", &trimmed[..OUTPUT_LIMIT]))
-    } else {
-        Some(trimmed.to_string())
+        return None;
     }
+    if trimmed.len() <= OUTPUT_LIMIT {
+        return Some(trimmed.to_string());
+    }
+    let mut end = OUTPUT_LIMIT;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}... [truncated]", &trimmed[..end]))
 }
 
 #[cfg(test)]
@@ -666,6 +825,104 @@ mod tests {
             "ape",
         ] {
             assert!(ids.contains(&expected), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn output_truncation_is_char_boundary_safe() {
+        // A multi-byte character straddling the limit used to panic the whole scan.
+        let long = "é".repeat(OUTPUT_LIMIT);
+        let truncated = non_empty_truncated(&long).expect("some output");
+        assert!(truncated.ends_with("... [truncated]"));
+        assert!(truncated.len() <= OUTPUT_LIMIT + "... [truncated]".len());
+        assert_eq!(non_empty_truncated("   "), None);
+    }
+
+    #[test]
+    fn symlink_loops_do_not_recurse_forever() {
+        let root = env::temp_dir().join(format!("41swara-dyn-loop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, root.join("a/b/loop")).unwrap();
+        // Terminates (and finds nothing) instead of blowing the stack.
+        assert!(!has_any_extension(&root, &["conf"]));
+        fs::write(root.join("a/b/x.conf"), "x").unwrap();
+        assert!(has_any_extension(&root, &["conf"]));
+        assert!(find_first_with_extension(&root, "conf").is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_tool_is_skipped_not_failed() {
+        assert!(find_command("definitely-not-a-real-binary-41swara").is_none());
+        // Whatever is or is not installed here, an unavailable tool is Skipped, and
+        // Skipped must never count towards the failure exit code (1 = critical findings).
+        let options = DynamicAnalysisOptions {
+            selected_tools: vec![DynamicTool::Medusa, DynamicTool::Ityfuzz],
+            dry_run: true,
+            fork_url: None,
+            diff_target: None,
+        };
+        let report = DynamicAnalysisRunner::new(options).run(Path::new("."));
+        assert_eq!(report.failed_count(), 0);
+        for run in &report.runs {
+            assert!(matches!(
+                run.status,
+                DynamicRunStatus::Planned | DynamicRunStatus::Skipped
+            ));
+            if run.status == DynamicRunStatus::Skipped {
+                assert!(run.message.contains("not found in PATH"), "{}", run.message);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_that_never_exits_is_killed_at_the_deadline() {
+        // `medusa fuzz` and `forta run` run until interrupted by design; without a
+        // deadline `--dynamic-analysis` never returned.
+        let start = Instant::now();
+        let outcome = run_with_timeout(
+            "sh",
+            &["-c".to_string(), "printf start; sleep 30".to_string()],
+            Path::new("."),
+            Duration::from_millis(500),
+        )
+        .expect("spawn sh");
+        assert!(matches!(outcome, ToolOutput::TimedOut { .. }), "not killed");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "deadline ignored"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chatty_tool_does_not_deadlock_on_a_full_pipe() {
+        // More than one pipe buffer (64 KiB on Linux): polling `try_wait` without
+        // draining stdout blocked the child on write forever.
+        let outcome = run_with_timeout(
+            "sh",
+            &[
+                "-c".to_string(),
+                "i=0; while [ $i -lt 4000 ]; do printf '%s\\n' \
+                 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'; \
+                 i=$((i+1)); done"
+                    .to_string(),
+            ],
+            Path::new("."),
+            Duration::from_secs(60),
+        )
+        .expect("spawn sh");
+        match outcome {
+            ToolOutput::Completed {
+                success, stdout, ..
+            } => {
+                assert!(success);
+                assert!(stdout.len() > 200_000, "only got {} bytes", stdout.len());
+            }
+            ToolOutput::TimedOut { .. } => panic!("deadlocked on a full pipe"),
         }
     }
 

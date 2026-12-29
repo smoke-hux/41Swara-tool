@@ -32,7 +32,7 @@ impl OracleAnalyzer {
     pub fn new() -> Self {
         Self {
             chainlink_pattern: Regex::new(r"AggregatorV3|priceFeed|PriceFeed|Chainlink").unwrap(),
-            latest_round_pattern: Regex::new(r"latestRoundData\(\)").unwrap(),
+            latest_round_pattern: Regex::new(r"\.\s*latestRoundData\s*\(\s*\)").unwrap(),
             twap_pattern: Regex::new(r"TWAP|twap|timeWeightedAverage|observe\(").unwrap(),
             uniswap_oracle_pattern: Regex::new(r"consult|IUniswapV\dOracle").unwrap(),
         }
@@ -70,57 +70,51 @@ impl OracleAnalyzer {
     fn check_chainlink_staleness(&self, content: &str) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
 
-        if !self.chainlink_pattern.is_match(content) {
+        if !self.latest_round_pattern.is_match(content) {
             return vulnerabilities;
         }
 
-        for (idx, line) in content.lines().enumerate() {
-            if self.latest_round_pattern.is_match(line) {
-                let func_context = self.get_function_context(content, idx);
-
-                // Check for updatedAt validation
-                if !func_context.contains("updatedAt")
-                    || (!func_context.contains("block.timestamp")
-                        && !func_context.contains("heartbeat")
-                        && !func_context.contains("STALENESS"))
-                {
-                    vulnerabilities.push(Vulnerability::high_confidence(
-                        VulnerabilitySeverity::Critical,
-                        VulnerabilityCategory::OracleManipulation,
-                        "Chainlink Staleness Check Missing".to_string(),
-                        "latestRoundData() called without checking updatedAt timestamp".to_string(),
-                        idx + 1,
-                        line.to_string(),
-                        "Add: require(block.timestamp - updatedAt <= HEARTBEAT_SECONDS, 'Stale price')".to_string(),
-                    ));
-                }
-
-                // Check for roundId validation
-                if !func_context.contains("roundId") || !func_context.contains("answeredInRound") {
+        let src = crate::detections_2026::Source::new(content, content);
+        for func in src.funcs() {
+            for call in self.latest_round_pattern.find_iter(&func.body) {
+                let start = func.body[..call.start()]
+                    .rfind([';', '{', '}'])
+                    .map_or(0, |i| i + 1);
+                let assignment = &func.body[start..call.start()];
+                let tuple = re!(r"\(([^()]*)\)\s*=").captures(assignment);
+                let fields = tuple
+                    .as_ref()
+                    .map(|c| crate::detections_2026::split_params(&c[1]));
+                let timestamp = fields
+                    .as_ref()
+                    .and_then(|f| f.get(3))
+                    .and_then(|s| s.split_whitespace().last());
+                let answer = fields
+                    .as_ref()
+                    .and_then(|f| f.get(1))
+                    .and_then(|s| s.split_whitespace().last());
+                let after = &func.body[call.end()..];
+                let line = src.line_of(func.body_off + call.start());
+                if !timestamp.is_some_and(|name| validated_oracle_value(after, name, true)) {
                     vulnerabilities.push(Vulnerability::new(
                         VulnerabilitySeverity::High,
                         VulnerabilityCategory::OracleManipulation,
-                        "Chainlink Round Validation Missing".to_string(),
-                        "latestRoundData() doesn't validate answeredInRound >= roundId".to_string(),
-                        idx + 1,
-                        line.to_string(),
-                        "Add: require(answeredInRound >= roundId, 'Stale round')".to_string(),
+                        "Chainlink Staleness Check Missing".to_string(),
+                        "This price read has no recognized freshness check on the timestamp returned by this call. Stale data may affect pricing; verify any delegated validation and the impact at the consumer.".to_string(),
+                        line,
+                        src.snippet(line),
+                        "Validate this call's updatedAt against block.timestamp and a feed-appropriate maximum age before using the price.".to_string(),
                     ));
                 }
-
-                // Check for price > 0 validation
-                if !func_context.contains("> 0")
-                    && !func_context.contains("!= 0")
-                    && !func_context.contains(">0")
-                {
+                if !answer.is_some_and(|name| validated_oracle_value(after, name, false)) {
                     vulnerabilities.push(Vulnerability::new(
                         VulnerabilitySeverity::High,
                         VulnerabilityCategory::OracleManipulation,
                         "Chainlink Zero Price Not Checked".to_string(),
-                        "latestRoundData() doesn't validate price > 0".to_string(),
-                        idx + 1,
-                        line.to_string(),
-                        "Add: require(price > 0, 'Invalid price')".to_string(),
+                        "The returned answer has no recognized positive-price check in this function.".to_string(),
+                        line,
+                        src.snippet(line),
+                        "Reject a nonpositive answer before casting it to an unsigned value or using it in pricing.".to_string(),
                     ));
                 }
             }
@@ -378,31 +372,40 @@ impl OracleAnalyzer {
     fn check_decimal_handling(&self, content: &str) -> Vec<Vulnerability> {
         let mut vulnerabilities = Vec::new();
 
-        // Check for mixed decimal handling
-        let has_1e18 = content.contains("1e18") || content.contains("10**18");
-        let has_1e8 = content.contains("1e8") || content.contains("10**8");
-        let has_1e6 = content.contains("1e6") || content.contains("10**6");
-
-        let decimal_count = [has_1e18, has_1e8, has_1e6].iter().filter(|&&x| x).count();
-
-        if decimal_count > 1 {
-            // Check for explicit decimal normalization
-            if !content.contains("decimals()")
-                && !content.contains("_decimals")
-                && !content.contains("normaliz")
-                && !content.contains("scale")
-            {
-                vulnerabilities.push(Vulnerability::high_confidence(
-                    VulnerabilitySeverity::Critical,
-                    VulnerabilityCategory::DecimalPrecisionMismatch,
-                    "Mixed Decimals Without Normalization".to_string(),
-                    "Contract mixes different decimal precisions without explicit normalization"
-                        .to_string(),
-                    1,
-                    "Multiple decimal standards detected".to_string(),
-                    "Normalize all prices to same decimal precision before arithmetic operations"
-                        .to_string(),
-                ));
+        // Mixed decimal handling.
+        //
+        // The old check reported a Critical at LINE 1 whenever two different scale literals
+        // appeared anywhere in the file -- `1e18` in one contract and `1e6` in another, or a
+        // perfectly correct `answer * 1e18 / 1e8` conversion. Co-presence of two scales is
+        // the norm in any multi-token protocol and says nothing about a mismatch.
+        //
+        // Report the actual defect instead: two different scales ADDED or SUBTRACTED in one
+        // expression (a conversion uses `*` and `/`, never `+`), and on the offending line.
+        let mixed_add_re = re!(
+            r"(?:1e18\b|10\s*\*\*\s*18\b)[^;]*[+\-][^;]*(?:1e8\b|1e6\b|10\s*\*\*\s*8\b|10\s*\*\*\s*6\b)|(?:1e8\b|1e6\b|10\s*\*\*\s*8\b|10\s*\*\*\s*6\b)[^;]*[+\-][^;]*(?:1e18\b|10\s*\*\*\s*18\b)"
+        );
+        let normalizes = content.contains("decimals()")
+            || content.contains("_decimals")
+            || content.contains("normaliz")
+            || content.contains("scale");
+        if !normalizes {
+            for (idx, line) in content.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                if mixed_add_re.is_match(line) {
+                    vulnerabilities.push(Vulnerability::high_confidence(
+                        VulnerabilitySeverity::High,
+                        VulnerabilityCategory::DecimalPrecisionMismatch,
+                        "Mixed Decimals Without Normalization".to_string(),
+                        "Two different decimal scales are combined additively in one expression, so the smaller-scale value is off by orders of magnitude"
+                            .to_string(),
+                        idx + 1,
+                        line.trim().to_string(),
+                        "Normalize both operands to the same precision (multiply the lower-precision value by 10**(d1-d2)) before adding or subtracting"
+                            .to_string(),
+                    ));
+                }
             }
         }
 
@@ -443,4 +446,89 @@ impl Default for OracleAnalyzer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Recognize enforcing checks on the actual tuple variable, not a keyword or
+/// an unrelated comparison elsewhere in the file. Nested branches are left for
+/// review unless the check is unconditional at this function level.
+fn validated_oracle_value(after: &str, name: &str, timestamp: bool) -> bool {
+    use crate::detections_2026::{match_delim, split_params};
+    let name = regex::escape(name);
+    for guard in re!(r"\b(require|assert|if)\s*\(").captures_iter(after) {
+        let matched = guard.get(0).unwrap();
+        let prefix = &after[..matched.start()];
+        if re!(r"(?:^|[;}])\s*return\b").is_match(prefix) {
+            continue;
+        }
+        if crate::advanced_analysis::cached_regex(&format!(r"\b{name}\s*=(?:[^=]|$)"))
+            .is_some_and(|re| re.is_match(prefix))
+        {
+            continue;
+        }
+        if prefix.bytes().filter(|b| *b == b'{').count()
+            != prefix.bytes().filter(|b| *b == b'}').count()
+        {
+            continue;
+        }
+        // The read ends before its semicolon; a preceding unbraced condition is
+        // not a mandatory guard, even if its body contains require(...).
+        if !prefix
+            .rsplit([';', '{', '}'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+        {
+            continue;
+        }
+        let Some(close) = match_delim(after.as_bytes(), matched.end() - 1, b'(', b')') else {
+            continue;
+        };
+        let args = split_params(&after[matched.end()..close]);
+        let Some(condition) = args.first() else {
+            continue;
+        };
+        let condition: String = condition.chars().filter(|c| !c.is_whitespace()).collect();
+        if condition.contains("==") || condition.contains("!=") || condition.contains('?') {
+            continue;
+        }
+        let rejecting = &guard[1] == "if";
+        if rejecting {
+            let tail = after[close + 1..]
+                .trim_start()
+                .trim_start_matches('{')
+                .trim_start();
+            if !tail.starts_with("revert(") && !tail.starts_with("revert ") {
+                continue;
+            }
+        }
+        if (rejecting && condition.contains("&&")) || (!rejecting && condition.contains("||")) {
+            continue;
+        }
+        let (less, greater) = if rejecting {
+            (">", "<")
+        } else {
+            ("<=?", ">=?")
+        };
+        let pattern = if timestamp {
+            format!(
+                r"^(?:block\.timestamp-{name}{less}.+|block\.timestamp{less}{name}\+.+|{name}\+.+{greater}block\.timestamp|{name}{greater}block\.timestamp-.+)$"
+            )
+        } else if rejecting {
+            format!(r"^(?:{name}<=0|0>={name})$")
+        } else {
+            format!(r"^(?:{name}>0|0<{name})$")
+        };
+        let Some(check) = crate::advanced_analysis::cached_regex(&pattern) else {
+            continue;
+        };
+        let separator = if rejecting { "||" } else { "&&" };
+        if condition
+            .split(separator)
+            .any(|s| check.is_match(s.trim_matches(['(', ')'])))
+        {
+            return true;
+        }
+    }
+    false
 }

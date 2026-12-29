@@ -876,7 +876,9 @@ fn malformed_abi_is_a_clean_error_and_abi_json_output_is_parseable() {
     // Used to print "Scanning ABI: ..." before the JSON document.
     let out = run_in(scratch.path(), &["weird.json", "--abi", "-f", "json"], &[]);
     assert_no_crash(&out);
-    assert!(parse_json(&stdout(&out)).is_array());
+    // Since the ABI envelope fix the document is the same object shape as a source scan.
+    let abi = parse_json(&stdout(&out));
+    assert!(abi["results"][0]["vulnerabilities"].is_array());
 
     let out = run_in(scratch.path(), &["weird.json", "--abi", "-f", "sarif"], &[]);
     let sarif = parse_json(&stdout(&out));

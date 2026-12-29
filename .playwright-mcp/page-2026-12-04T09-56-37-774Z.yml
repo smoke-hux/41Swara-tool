@@ -1,0 +1,54 @@
+- generic [active] [ref=f2e1]:
+  - generic [ref=f2e8]:
+    - generic [ref=f2e12]:
+      - heading "Welcome back" [level=2] [ref=f2e13]
+      - paragraph [ref=f2e14]: Log in to your account
+      - link "Log in with GitHub" [ref=f2e15] [cursor=pointer]:
+        - /url: /api/v1/auth/user/github_login/authorize/?flow_type=sso&redirect_uri=https%3A%2F%2Fdashboard.gitguardian.com%2Fworkspace%2F356641%2Fincidents%2F37451892&redirect_error_uri=&utm_source=website&utm_campaign=direct
+      - generic [ref=f2e19]:
+        - separator [ref=f2e20]
+        - paragraph [ref=f2e21]: or
+        - separator [ref=f2e22]
+      - generic [ref=f2e23]:
+        - group [ref=f2e24]:
+          - generic [ref=f2e25]:
+            - generic [ref=f2e26]: Email*
+            - textbox "Email" [ref=f2e29]:
+              - /placeholder: Enter your email address…
+        - group [ref=f2e30]:
+          - generic [ref=f2e31]:
+            - generic [ref=f2e32]: Password*
+            - generic [ref=f2e34]:
+              - textbox "Password" [ref=f2e35]:
+                - /placeholder: ""
+              - button "View password" [ref=f2e37] [cursor=pointer]: View
+        - link "Forgot password?" [ref=f2e38] [cursor=pointer]:
+          - /url: /auth/reset
+        - button "Log in" [ref=f2e39] [cursor=pointer]
+      - separator [ref=f2e40]
+      - generic [ref=f2e41]:
+        - paragraph [ref=f2e42]:
+          - link "Log in with SSO" [ref=f2e43] [cursor=pointer]:
+            - /url: /auth/sso?redirect_url=%2Fworkspace%2F356641%2Fincidents%2F37451892
+        - separator [ref=f2e44]
+        - paragraph [ref=f2e45]:
+          - text: Don't have an account?
+          - link "Sign up" [ref=f2e46] [cursor=pointer]:
+            - /url: /auth/signup?redirect_url=%2Fworkspace%2F356641%2Fincidents%2F37451892
+    - generic [ref=f2e47]:
+      - paragraph [ref=f2e48]: Trusted by 700K+ developers, engineered for the enterprise
+      - generic [ref=f2e49]:
+        - img "Logo Align" [ref=f2e50]
+        - img "Logo Maven Wave" [ref=f2e51]
+        - img "Logo Mirantis" [ref=f2e52]
+        - img "Logo BSH" [ref=f2e53]
+        - img "Logo Datadog" [ref=f2e54]
+        - img "Logo Snowflake" [ref=f2e55]
+        - img "Logo Iress" [ref=f2e56]
+  - generic:
+    - region "Notifications-top"
+    - region "Notifications-top-left"
+    - region "Notifications-top-right"
+    - region "Notifications-bottom-left"
+    - region "Notifications-bottom"
+    - region "Notifications-bottom-right"

@@ -6,13 +6,18 @@
 use super::parser::{ContractDefinition, FunctionDefinition, SolidityAST, Statement, Visibility};
 use once_cell::sync::Lazy;
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 static IDENTIFIER_PATTERN: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\b").unwrap());
 
-/// Taint sources - origins of potentially malicious data
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Taint sources - origins of potentially malicious data.
+///
+/// `Ord` because the set of sources reaching a sink is iterated to build finding
+/// descriptions: with a `HashSet` the order was the random per-process hash order, so the
+/// same file produced `FunctionParameter("a")` on one run and `("b")` on the next. The
+/// derived order is declaration order, then the parameter name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TaintSource {
     MsgSender,
     MsgValue,
@@ -26,7 +31,7 @@ pub enum TaintSource {
 }
 
 /// Taint sinks - dangerous operations where tainted data should be validated
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TaintSink {
     ExternalCall,
     DelegateCall,
@@ -37,6 +42,24 @@ pub enum TaintSink {
     Assembly,
     Transfer,
     RequireCondition,
+}
+
+impl std::fmt::Display for TaintSource {
+    /// Stable, human-readable spelling. `{:?}` of an enum is a debug detail; these strings
+    /// are part of finding descriptions, which are compared across runs and in baselines.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TaintSource::MsgSender => f.write_str("msg.sender"),
+            TaintSource::MsgValue => f.write_str("msg.value"),
+            TaintSource::MsgData => f.write_str("msg.data"),
+            TaintSource::Calldata => f.write_str("calldata"),
+            TaintSource::StorageRead => f.write_str("a storage read"),
+            TaintSource::BlockTimestamp => f.write_str("block.timestamp"),
+            TaintSource::BlockNumber => f.write_str("block.number"),
+            TaintSource::TxOrigin => f.write_str("tx.origin"),
+            TaintSource::FunctionParameter(name) => write!(f, "parameter '{}'", name),
+        }
+    }
 }
 
 /// Result of taint analysis
@@ -53,7 +76,7 @@ pub struct TaintResult {
 #[derive(Debug, Clone)]
 struct TaintState {
     is_tainted: bool,
-    sources: HashSet<TaintSource>,
+    sources: BTreeSet<TaintSource>,
     propagation_path: Vec<String>,
 }
 
@@ -61,7 +84,7 @@ impl TaintState {
     fn new() -> Self {
         Self {
             is_tainted: false,
-            sources: HashSet::new(),
+            sources: BTreeSet::new(),
             propagation_path: vec![],
         }
     }
@@ -194,6 +217,7 @@ impl DataFlowAnalyzer {
                     target,
                     value,
                     line,
+                    ..
                 } => {
                     let taint = self.compute_expression_taint(value, taint_map);
                     if taint.is_tainted {
@@ -208,7 +232,7 @@ impl DataFlowAnalyzer {
                                     path: propagated.propagation_path.clone(),
                                     sink_line: *line,
                                     description: format!(
-                                        "Tainted data from {:?} flows to state variable '{}'",
+                                        "Tainted data from {} flows to state variable '{}'",
                                         source, target
                                     ),
                                 });
@@ -225,8 +249,14 @@ impl DataFlowAnalyzer {
                     value_transfer,
                     line,
                 } => {
-                    // Check if call target is tainted (dangerous!)
-                    if let Some(target_taint) = taint_map.get(target) {
+                    // Check if call target is tainted (dangerous!). Not for `staticcall`:
+                    // it can neither change state nor re-enter, so an attacker-chosen target
+                    // controls only the returned data. SecondSwap's view
+                    // `doesFunctionExist(target, sig)` probe was reported High.
+                    let target_taint = (function != "staticcall")
+                        .then(|| taint_map.get(target))
+                        .flatten();
+                    if let Some(target_taint) = target_taint {
                         if target_taint.is_tainted {
                             for source in &target_taint.sources {
                                 self.results.push(TaintResult {
@@ -239,7 +269,7 @@ impl DataFlowAnalyzer {
                                     path: target_taint.propagation_path.clone(),
                                     sink_line: *line,
                                     description: format!(
-                                        "CRITICAL: Tainted address used in external call - {:?} flows to {}.{}()",
+                                        "CRITICAL: Tainted address used in external call - {} flows to {}.{}()",
                                         source, target, function
                                     ),
                                 });
@@ -259,7 +289,7 @@ impl DataFlowAnalyzer {
                                         path: value_taint.propagation_path.clone(),
                                         sink_line: *line,
                                         description: format!(
-                                            "External call with value transfer involving {:?}",
+                                            "External call with value transfer involving {}",
                                             source
                                         ),
                                     });
@@ -282,7 +312,7 @@ impl DataFlowAnalyzer {
                                 path: taint.propagation_path.clone(),
                                 sink_line: *line,
                                 description: format!(
-                                    "Tainted data from {:?} validated in require (good pattern)",
+                                    "Tainted data from {} validated in require (good pattern)",
                                     source
                                 ),
                             });
